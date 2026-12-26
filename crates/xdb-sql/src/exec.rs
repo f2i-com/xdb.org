@@ -261,6 +261,16 @@ struct QueryExec<'a> {
     validate_only: bool,
 }
 
+impl OrderEvalContext {
+    /// Row `ridx` of FROM.
+    fn row_scope(&self, ridx: usize) -> EvalScope<'_> {
+        let mut scope = EvalScope::simple(&self.from_columns, &self.from_rows[ridx]);
+        scope.hidden_unqualified = Some(&self.from_using_hidden);
+        scope.source_ids = Some(&self.from_source_ids);
+        scope
+    }
+}
+
 fn compile_all<'ast, 'env>(
     exprs: impl IntoIterator<Item = &'ast Expr>,
     scopes: &[EvalScope<'_>],
@@ -7779,6 +7789,41 @@ impl<'a> QueryExec<'a> {
                 });
 
                 if rows.len() > 1 {
+                    // Terms that need only the row of FROM.
+                    let row_terms: Vec<Option<RowExpr>> = terms
+                        .iter()
+                        .zip(&term_plans)
+                        .map(|(term, plan)| match (plan, order_ctx) {
+                            (OrderTermPlan::Expr { needs_aliases: false }, Some(ctx))
+                                if outer_scopes.is_empty()
+                                    && ctx.precomputed.iter().all(|p| p.slots.is_empty())
+                                    && bare_unqualified_col_and_coll(&term.expr).is_none() =>
+                            {
+                                Some(RowExpr::new(&term.expr, &[ctx.row_scope(0)], &env))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    let term_value = |tidx: usize, ridx: usize, row, needs_aliases| {
+                        if let (Some(e), Some(ctx)) = (&row_terms[tidx], order_ctx) {
+                            match e.eval(&[ctx.row_scope(ridx)], &env) {
+                                // It may be a result column.
+                                Err(SqlError::Runtime(m)) if m.starts_with("no such column:") => {}
+                                result => return result,
+                            }
+                        }
+                        let term = &terms[tidx].expr;
+                        self.eval_order_term(
+                            term,
+                            out_cols,
+                            row,
+                            order_ctx,
+                            ridx,
+                            outer_scopes,
+                            &env,
+                            needs_aliases,
+                        )
+                    };
                     let mut mem = self.make_mem_guard();
                     if terms.len() == 1 {
                         // Fast single-key ORDER BY path: no inner `Vec<SqlValue>` per row.
@@ -7813,16 +7858,7 @@ impl<'a> QueryExec<'a> {
                             OrderTermPlan::Expr { needs_aliases } => {
                                 for (ridx, row) in rows.iter().enumerate() {
                                     self.charge_steps(1)?;
-                                    let val = self.eval_order_term(
-                                        &term.expr,
-                                        out_cols,
-                                        row,
-                                        order_ctx,
-                                        ridx,
-                                        outer_scopes,
-                                        &env,
-                                        *needs_aliases,
-                                    )?;
+                                    let val = term_value(0, ridx, row, *needs_aliases)?;
                                     if has_meter {
                                         mem.reserve(estimate_value_bytes(&val).saturating_add(16))?;
                                     }
@@ -7866,24 +7902,17 @@ impl<'a> QueryExec<'a> {
                         for (ridx, row) in rows.iter().enumerate() {
                             self.charge_steps(1)?;
                             let mut keys = Vec::with_capacity(terms.len());
-                            for (tidx, term) in terms.iter().enumerate() {
-                                let val = match &term_plans[tidx] {
+                            for (tidx, plan) in term_plans.iter().enumerate() {
+                                let val = match plan {
                                     OrderTermPlan::OutCol(pos) => row[*pos].clone(),
                                     OrderTermPlan::FromCol(fidx) => {
                                         order_ctx.expect("FromCol requires order_ctx").from_rows
                                             [ridx][*fidx]
                                             .clone()
                                     }
-                                    OrderTermPlan::Expr { needs_aliases } => self.eval_order_term(
-                                        &term.expr,
-                                        out_cols,
-                                        row,
-                                        order_ctx,
-                                        ridx,
-                                        outer_scopes,
-                                        &env,
-                                        *needs_aliases,
-                                    )?,
+                                    OrderTermPlan::Expr { needs_aliases } => {
+                                        term_value(tidx, ridx, row, *needs_aliases)?
+                                    }
                                 };
                                 keys.push(val);
                             }
