@@ -29,6 +29,8 @@ use crate::utf8::{text_bytes_of, MemoryGuard};
 
 mod pred;
 pub(crate) use pred::{find_column, is_row_local, CompiledRowPred, OuterRef};
+mod row_expr;
+pub(crate) use row_expr::RowExpr;
 
 /// One column binding inside an evaluation row scope.
 #[derive(Debug, Clone)]
@@ -1145,18 +1147,9 @@ pub fn eval_expr_tagged(
                 }
             }
             let (v, _) = eval_expr_tagged(operand, scopes, env)?;
-            let enc = env.options.collations.encoding();
             let out = match op {
                 UnaryOp::Pos => v,
-                UnaryOp::Neg => negate_enc(&v, enc),
-                UnaryOp::BitNot => bit_not_enc(&v, enc),
-                UnaryOp::Not => {
-                    if v.is_null() {
-                        SqlValue::Null
-                    } else {
-                        SqlValue::Int(i64::from(!boolean_value_enc(&v, false, enc)))
-                    }
-                }
+                _ => unary_value(*op, &v, env),
             };
             Ok((out, false))
         }
@@ -1232,15 +1225,7 @@ pub fn eval_expr_tagged(
                 }
             };
             let out = if *not {
-                match matched {
-                    SqlValue::Null => SqlValue::Null,
-                    SqlValue::Int(i) => SqlValue::Int(i64::from(i == 0)),
-                    other => SqlValue::Int(i64::from(!boolean_value_enc(
-                        &other,
-                        false,
-                        env.options.collations.encoding(),
-                    ))),
-                }
+                negate_match(matched, env)
             } else {
                 matched
             };
@@ -1541,32 +1526,7 @@ pub fn eval_expr_tagged(
             }
             // Short-circuit built-in conditional functions (SQLite evaluates only taken branches).
             let fn_name = f.name.name.as_str();
-            if fn_name.eq_ignore_ascii_case("likelihood")
-                && f.args.len() == 2
-                && !env.options.functions.has_custom_scalar(fn_name, 2)
-            {
-                let mut prob_expr = &f.args[1];
-                while let Expr::Unary {
-                    op: UnaryOp::Pos,
-                    operand,
-                    ..
-                } = prob_expr
-                {
-                    prob_expr = operand;
-                }
-                let ok_lit = match prob_expr {
-                    Expr::Number(n) if n.is_float => {
-                        let p = xdb_core::value::atof(n.text.as_bytes()).value;
-                        (0.0..=1.0).contains(&p)
-                    }
-                    _ => false,
-                };
-                if !ok_lit {
-                    return Err(SqlError::runtime(
-                        "second argument of likelihood() must be a constant between 0.0 and 1.0",
-                    ));
-                }
-            }
+            check_likelihood(f, env.options)?;
             let is_coalesce = fn_name.eq_ignore_ascii_case("coalesce");
             let is_ifnull = !is_coalesce && fn_name.eq_ignore_ascii_case("ifnull");
             let is_iif = !is_coalesce
@@ -1779,6 +1739,10 @@ fn eval_binary(
                 BinaryOp::IsNot => CompareOp::IsNot,
                 _ => unreachable!(),
             };
+            if let Some(want) = truth_test(op, right, scopes) {
+                let (v, _) = eval_expr_tagged(left, scopes, env)?;
+                return Ok((truth_test_value(op, &v, want, env), false));
+            }
             // Row-value vector comparisons: `(a, b) = (c, d)`, `(a, b) = (SELECT x, y)`,
             // or `(SELECT 1, 2) = (SELECT 1, 2)`
             if is_row_value_expr(left)
@@ -1828,19 +1792,113 @@ fn eval_binary(
 
     let (lv, _) = eval_expr_tagged(left, scopes, env)?;
     let (rv, _) = eval_expr_tagged(right, scopes, env)?;
+    binary_values(op, &lv, &rv, env)
+}
 
+/// The second argument of `likelihood()` has to be written as a number.
+pub(crate) fn check_likelihood(
+    f: &xdb_parser::FunctionExpr,
+    options: &QueryOptions,
+) -> SqlResult<()> {
+    let [_, probability] = f.args.as_slice() else {
+        return Ok(());
+    };
+    if !f.name.name.eq_ignore_ascii_case("likelihood")
+        || options.functions.has_custom_scalar("likelihood", 2)
+    {
+        return Ok(());
+    }
+    let mut e = probability;
+    while let Expr::Unary {
+        op: UnaryOp::Pos,
+        operand,
+        ..
+    } = e
+    {
+        e = operand;
+    }
+    let ok = matches!(e, Expr::Number(n) if n.is_float
+        && (0.0..=1.0).contains(&xdb_core::value::atof(n.text.as_bytes()).value));
+    if ok {
+        Ok(())
+    } else {
+        Err(SqlError::runtime(
+            "second argument to likelihood() must be a constant between 0.0 and 1.0",
+        ))
+    }
+}
+
+/// `TRUE` or `FALSE` written without quotes, which may still be the name of a column.
+pub(crate) fn truth_keyword(e: &Expr) -> Option<(bool, Option<&ColumnRef>)> {
+    match e {
+        Expr::Boolean { value, .. } => Some((*value, None)),
+        Expr::Column(c)
+            if c.schema.is_none() && c.table.is_none() && c.column.quote == QuoteStyle::None =>
+        {
+            let is = |word| c.column.name.eq_ignore_ascii_case(word);
+            (is("true") || is("false")).then(|| (is("true"), Some(c)))
+        }
+        Expr::Collate { operand, .. } => truth_keyword(operand),
+        _ => None,
+    }
+}
+
+/// `x IS TRUE` and the like do not compare: they ask whether `x` is true, as 5 is. Returns the
+/// truth value asked for.
+fn truth_test(op: BinaryOp, right: &Expr, scopes: &[EvalScope<'_>]) -> Option<bool> {
+    if !matches!(op, BinaryOp::Is | BinaryOp::IsNot) {
+        return None;
+    }
+    let (want, name) = truth_keyword(right)?;
+    let is_keyword =
+        name.is_none_or(|c| matches!(resolve_column_ref(c, scopes, false), Ok((_, None, _))));
+    is_keyword.then_some(want)
+}
+
+/// The answer to a [`truth_test`]. NULL is neither true nor false.
+fn truth_test_value(op: BinaryOp, v: &SqlValue, want: bool, env: &EvalEnv<'_>) -> SqlValue {
+    let enc = env.options.collations.encoding();
+    let is = !v.is_null() && boolean_value_enc(v, false, enc) == want;
+    SqlValue::Int(i64::from(is == (op == BinaryOp::Is)))
+}
+
+fn unary_value(op: UnaryOp, v: &SqlValue, env: &EvalEnv<'_>) -> SqlValue {
+    let enc = env.options.collations.encoding();
+    match op {
+        UnaryOp::Pos => v.clone(),
+        UnaryOp::Neg => negate_enc(v, enc),
+        UnaryOp::BitNot => bit_not_enc(v, enc),
+        UnaryOp::Not if v.is_null() => SqlValue::Null,
+        UnaryOp::Not => SqlValue::Int(i64::from(!boolean_value_enc(v, false, enc))),
+    }
+}
+
+/// The result of `NOT LIKE` and the like from that of `LIKE`.
+fn negate_match(matched: SqlValue, env: &EvalEnv<'_>) -> SqlValue {
+    unary_value(UnaryOp::Not, &matched, env)
+}
+
+/// Apply an operator that is neither logical nor a comparison. Also tells whether the result has
+/// the JSON subtype.
+fn binary_values(
+    op: BinaryOp,
+    lv: &SqlValue,
+    rv: &SqlValue,
+    env: &EvalEnv<'_>,
+) -> SqlResult<(SqlValue, bool)> {
+    let enc = env.options.collations.encoding();
     let out = match op {
-        BinaryOp::Add => arith_enc(ArithOp::Add, &lv, &rv, enc),
-        BinaryOp::Sub => arith_enc(ArithOp::Subtract, &lv, &rv, enc),
-        BinaryOp::Mul => arith_enc(ArithOp::Multiply, &lv, &rv, enc),
-        BinaryOp::Div => arith_enc(ArithOp::Divide, &lv, &rv, enc),
-        BinaryOp::Rem => arith_enc(ArithOp::Remainder, &lv, &rv, enc),
-        BinaryOp::BitAnd => bitwise_enc(BitOp::And, &lv, &rv, enc),
-        BinaryOp::BitOr => bitwise_enc(BitOp::Or, &lv, &rv, enc),
-        BinaryOp::LShift => bitwise_enc(BitOp::ShiftLeft, &lv, &rv, enc),
-        BinaryOp::RShift => bitwise_enc(BitOp::ShiftRight, &lv, &rv, enc),
+        BinaryOp::Add => arith_enc(ArithOp::Add, lv, rv, enc),
+        BinaryOp::Sub => arith_enc(ArithOp::Subtract, lv, rv, enc),
+        BinaryOp::Mul => arith_enc(ArithOp::Multiply, lv, rv, enc),
+        BinaryOp::Div => arith_enc(ArithOp::Divide, lv, rv, enc),
+        BinaryOp::Rem => arith_enc(ArithOp::Remainder, lv, rv, enc),
+        BinaryOp::BitAnd => bitwise_enc(BitOp::And, lv, rv, enc),
+        BinaryOp::BitOr => bitwise_enc(BitOp::Or, lv, rv, enc),
+        BinaryOp::LShift => bitwise_enc(BitOp::ShiftLeft, lv, rv, enc),
+        BinaryOp::RShift => bitwise_enc(BitOp::ShiftRight, lv, rv, enc),
         BinaryOp::Concat => {
-            let (Some(lb), Some(rb)) = (text_bytes_of(&lv), text_bytes_of(&rv)) else {
+            let (Some(lb), Some(rb)) = (text_bytes_of(lv), text_bytes_of(rv)) else {
                 return Ok((SqlValue::Null, false));
             };
             let total = lb
@@ -1861,12 +1919,12 @@ fn eval_binary(
             SqlValue::Text(buf.into_boxed_slice())
         }
         BinaryOp::Ptr => {
-            let v = eval_json_arrow_metered(&lv, &rv, false, &env.fn_ctx)?;
+            let v = eval_json_arrow_metered(lv, rv, false, &env.fn_ctx)?;
             let is_j = !v.is_null();
             return Ok((v, is_j));
         }
         BinaryOp::Ptr2 => {
-            return Ok((eval_json_arrow_metered(&lv, &rv, true, &env.fn_ctx)?, false));
+            return Ok((eval_json_arrow_metered(lv, rv, true, &env.fn_ctx)?, false));
         }
         _ => unreachable!(),
     };

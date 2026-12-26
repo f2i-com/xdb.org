@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 use std::rc::Rc;
 
 use xdb_core::value::{
-    apply_affinity, apply_comparison_affinity, boolean_value_enc, compare_op, comparison_affinity,
+    apply_affinity, apply_comparison_affinity, compare_op, comparison_affinity,
     comparison_collation_name, in_affinity, integer_literal_value, mem_compare,
     real_literal_value, Collation, CompareOp, OperandCollation,
 };
@@ -14,8 +14,8 @@ use xdb_core::{Affinity, SqlValue};
 use xdb_parser::{BinaryOp, ColumnRef, Expr, LikeOperator, NumberLiteral, SelectStmt, UnaryOp};
 
 use super::{
-    build_1col_lookup_from_vals, eval_expr, is_valid_schema_name, EvalEnv, EvalScope,
-    ExprCollation, InLookupIndex, ScopeColumn, SortedInLookup,
+    build_1col_lookup_from_vals, is_valid_schema_name, EvalEnv, EvalScope, ExprCollation,
+    InLookupIndex, RowExpr, ScopeColumn, SortedInLookup,
 };
 use crate::catalog::QueryOptions;
 use crate::errors::{SqlError, SqlResult};
@@ -26,7 +26,7 @@ use crate::functions::{
 /// A `WHERE` condition prepared for testing many rows.
 ///
 /// Columns are looked up and constants converted once. Whatever has no form of its own is evaluated
-/// by [`eval_expr`]; only conditions with (most) subqueries, aggregates or row values are not
+/// by a [`RowExpr`]; only conditions with (most) subqueries, aggregates or row values are not
 /// compiled at all.
 pub(crate) struct CompiledRowPred<'ast, 'env>(CompiledRowPredKind<'ast, 'env>);
 
@@ -89,6 +89,8 @@ enum CompiledRowPredKind<'ast, 'env> {
     Other {
         expr: Cow<'ast, Expr>,
         shape: Rc<RowShape>,
+        /// Made for the first row.
+        prepared: Box<OnceCell<RowExpr<'static, 'env>>>,
     },
 }
 
@@ -546,9 +548,14 @@ impl<'ast, 'env> CompiledRowPredKind<'ast, 'env> {
                 escape,
                 info,
             },
-            K::Other { expr, shape } => K::Other {
+            K::Other {
+                expr,
+                shape,
+                prepared,
+            } => K::Other {
                 expr: Cow::Owned(expr.into_owned()),
                 shape,
+                prepared,
             },
             K::ColInSelect { .. } => return None,
         })
@@ -653,21 +660,28 @@ impl<'ast, 'env> CompiledRowPredKind<'ast, 'env> {
                     },
                 )
             }
-            CompiledRowPredKind::Other { expr, shape } => {
+            CompiledRowPredKind::Other {
+                expr,
+                shape,
+                prepared,
+            } => {
                 let mut scope = EvalScope::simple(&shape.columns, values);
                 scope.hidden_unqualified = Some(&shape.using_hidden);
                 scope.source_ids = Some(&shape.source_ids);
-                let v = match outer {
-                    [] => eval_expr(expr, &[scope], env)?,
-                    [o] => eval_expr(expr, &[o.clone(), scope], env)?,
+                let test = |scopes: &[EvalScope<'_>]| {
+                    prepared
+                        .get_or_init(|| RowExpr::detached(expr, scopes, env))
+                        .is_true(scopes, env)
+                };
+                match outer {
+                    [] => test(&[scope]),
+                    [o] => test(&[o.clone(), scope]),
                     _ => {
                         let mut scopes = outer.to_vec();
                         scopes.push(scope);
-                        eval_expr(expr, &scopes, env)?
+                        test(&scopes)
                     }
-                };
-                let encoding = env.options.collations.encoding();
-                Ok(boolean_value_enc(&v, false, encoding))
+                }
             }
             CompiledRowPredKind::ColCmpInt {
                 col,
@@ -1063,6 +1077,7 @@ impl<'env> Compiler<'_, '_, 'env> {
         Ok(Some(CompiledRowPredKind::Other {
             expr: Cow::Borrowed(expr),
             shape: Rc::clone(shape),
+            prepared: Box::default(),
         }))
     }
 

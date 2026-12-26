@@ -8,7 +8,7 @@ use super::{
     comparison_collation_name, eval_expr, expr_affinity, expr_collation, flip_cmp, mem_compare,
     real_to_exact_i64, tighten_high_bound, tighten_low_bound, Affinity, BinaryOp, Bound,
     CatalogSubqueryRunner, Collation, EvalEnv, EvalScope, Expr, ExprCollation, FromSource,
-    OperandCollation, Ordering, QueryExec, QueryOptions, ScopeColumn, SelectBody, SelectStmt,
+    truth_keyword, OperandCollation, Ordering, QueryExec, QueryOptions, ScopeColumn, SelectBody, SelectStmt,
     SqlResult, SqlValue, TableScanHint,
 };
 use crate::catalog::{IndexMeta, ScannedRow, TableMeta};
@@ -755,6 +755,10 @@ impl QueryExec<'_> {
                         let col = column(col_e, tag)?;
                         Some((col, op, seek_val(val_e, tag, on_left)?))
                     };
+                    // `x IS TRUE` holds for more than one value.
+                    if *op == BinaryOp::Is && truth_keyword(right).is_some() {
+                        continue;
+                    }
                     let Some((col, op, mut val)) = as_term(left, right, *op, true)
                         .or_else(|| as_term(right, left, flip_cmp(*op), false))
                     else {

@@ -1385,6 +1385,12 @@ fn match_index_prefix(
 
         for conj in conjs {
             match conj {
+                // `x IS TRUE` holds for more than one value.
+                Expr::Binary {
+                    op: BinaryOp::Is,
+                    right,
+                    ..
+                } if crate::eval::truth_keyword(right).is_some() => {}
                 Expr::Binary {
                     op, left, right, ..
                 } => {

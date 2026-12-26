@@ -52,6 +52,28 @@ fn wrong_arity(name: &str) -> SqlError {
     SqlError::runtime(format!("wrong number of arguments to function {name}()"))
 }
 
+pub(crate) type ScalarFn = fn(&[SqlValue], &FunctionContext<'_>) -> SqlResult<SqlValue>;
+
+/// The functions queries most often call for every row, so that they need not be found by name each
+/// time. `None` for all others, which [`call_core_scalar`] and its like know.
+pub(crate) fn common_scalar(lower_name: &str, arity: usize) -> Option<ScalarFn> {
+    Some(match (lower_name, arity) {
+        ("abs", 1) => |a, _| abs_fn(&a[0]),
+        ("instr", 2) => |a, ctx| instr_fn(&a[0], &a[1], ctx),
+        ("length", 1) => |a, _| Ok(length_fn(&a[0])),
+        ("lower", 1) => |a, ctx| ascii_case_fn(&a[0], false, ctx),
+        ("max", 2..) => |a, ctx| Ok(minmax_scalar(a, ctx, true)),
+        ("min", 2..) => |a, ctx| Ok(minmax_scalar(a, ctx, false)),
+        ("nullif", 2) => |a, ctx| Ok(nullif_fn(&a[0], &a[1], ctx)),
+        ("replace", 3) => |a, ctx| replace_fn(&a[0], &a[1], &a[2], ctx),
+        ("substr" | "substring", 2 | 3) => substr_fn,
+        ("trim", 1 | 2) => |a, ctx| trim_fn(a, true, true, ctx),
+        ("typeof", 1) => |a, _| Ok(typeof_fn(&a[0])),
+        ("upper", 1) => |a, ctx| ascii_case_fn(&a[0], true, ctx),
+        _ => return None,
+    })
+}
+
 /// Dispatch any SQLite core scalar function by lowercase ASCII name.
 /// Returns `Ok(None)` if not a core scalar function.
 pub fn call_core_scalar(
@@ -89,11 +111,7 @@ pub fn call_core_scalar(
             if args.len() != 2 {
                 return Err(wrong_arity("nullif"));
             }
-            if mem_compare(&args[0], &args[1], ctx.collation) == std::cmp::Ordering::Equal {
-                SqlValue::Null
-            } else {
-                args[0].clone()
-            }
+            nullif_fn(&args[0], &args[1], ctx)
         }
         "iif" | "if" => {
             // SQLite 3.48+: iif(c1, v1, c2, v2, ..., [default]) with >= 2 args
@@ -119,14 +137,7 @@ pub fn call_core_scalar(
             if args.len() != 1 {
                 return Err(wrong_arity("typeof"));
             }
-            let t = match &args[0] {
-                SqlValue::Null => "null",
-                SqlValue::Int(_) => "integer",
-                SqlValue::Real(_) => "real",
-                SqlValue::Text(_) => "text",
-                SqlValue::Blob(_) => "blob",
-            };
-            SqlValue::text(t)
+            typeof_fn(&args[0])
         }
         "length" => {
             if args.len() != 1 {
@@ -350,7 +361,7 @@ pub fn call_core_scalar(
                 SqlValue::Real(p) if (0.0..=1.0).contains(&p) => args[0].clone(),
                 _ => {
                     return Err(SqlError::runtime(
-                        "second argument of likelihood() must be a constant between 0.0 and 1.0",
+                        "second argument to likelihood() must be a constant between 0.0 and 1.0",
                     ));
                 }
             }
@@ -421,6 +432,24 @@ pub fn call_core_scalar(
         _ => return Ok(None),
     };
     Ok(Some(val))
+}
+
+fn nullif_fn(a: &SqlValue, b: &SqlValue, ctx: &FunctionContext<'_>) -> SqlValue {
+    if mem_compare(a, b, ctx.collation) == std::cmp::Ordering::Equal {
+        SqlValue::Null
+    } else {
+        a.clone()
+    }
+}
+
+fn typeof_fn(v: &SqlValue) -> SqlValue {
+    SqlValue::text(match v {
+        SqlValue::Null => "null",
+        SqlValue::Int(_) => "integer",
+        SqlValue::Real(_) => "real",
+        SqlValue::Text(_) => "text",
+        SqlValue::Blob(_) => "blob",
+    })
 }
 
 fn abs_fn(v: &SqlValue) -> SqlResult<SqlValue> {

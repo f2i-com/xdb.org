@@ -24,7 +24,7 @@ use crate::errors::{SqlError, SqlResult};
 use crate::eval::{
     collect_aggregates, collect_windows, eval_expr, expr_affinity, expr_collation,
     expr_contains_aggregate, expr_contains_non_window_aggregate, expr_contains_window,
-    is_valid_schema_name, resolve_column, CompiledRowPred, EvalEnv, EvalScope, ExprCollation,
+    is_valid_schema_name, resolve_column, check_likelihood, truth_keyword, CompiledRowPred, EvalEnv, EvalScope, ExprCollation, RowExpr,
     ScopeColumn, SelectWithMeta, SubqueryRunner, TableRowsWithMeta,
 };
 use crate::functions::{
@@ -259,6 +259,33 @@ struct QueryExec<'a> {
     now_julian_ms: i64,
     in_trigger: bool,
     validate_only: bool,
+}
+
+fn compile_all<'ast, 'env>(
+    exprs: impl IntoIterator<Item = &'ast Expr>,
+    scopes: &[EvalScope<'_>],
+    env: &EvalEnv<'env>,
+) -> Vec<RowExpr<'ast, 'env>> {
+    let compile = |e| RowExpr::new(e, scopes, env);
+    exprs.into_iter().map(compile).collect()
+}
+
+/// What an aggregate function evaluates for each row.
+struct AggregateInputs<'ast, 'env> {
+    filter: Option<RowExpr<'ast, 'env>>,
+    args: Vec<RowExpr<'ast, 'env>>,
+    order_by: Vec<RowExpr<'ast, 'env>>,
+}
+
+impl<'ast, 'env> AggregateInputs<'ast, 'env> {
+    fn new(call: &'ast FunctionExpr, scopes: &[EvalScope<'_>], env: &EvalEnv<'env>) -> Self {
+        let order_by = call.order_by.as_deref().unwrap_or(&[]);
+        Self {
+            filter: call.filter.as_deref().map(|f| RowExpr::new(f, scopes, env)),
+            args: compile_all(&call.args, scopes, env),
+            order_by: compile_all(order_by.iter().map(|t| &t.expr), scopes, env),
+        }
+    }
 }
 
 impl<'a> QueryExec<'a> {
@@ -1504,6 +1531,8 @@ impl<'a> QueryExec<'a> {
                 projected_rows.push(out_row);
             }
         } else {
+            // One for each result column, unless aggregates or windows were computed before.
+            let mut compiled: Vec<RowExpr> = Vec::new();
             for row in work_rows {
                 self.charge_steps(1)?;
                 let pre = if has_pre {
@@ -1524,12 +1553,17 @@ impl<'a> QueryExec<'a> {
                         no_rowid_aliases: false,
                     };
                     let sslice = [sc];
-                    for p in &expanded {
-                        if let Some(didx) = p.direct_col {
-                            out_row.push(row[didx].clone());
+                    if compiled.is_empty() && !has_pre {
+                        compiled = compile_all(expanded.iter().map(|p| &p.expr), &sslice, &env);
+                    }
+                    for (i, p) in expanded.iter().enumerate() {
+                        out_row.push(if let Some(didx) = p.direct_col {
+                            row[didx].clone()
+                        } else if let Some(e) = compiled.get(i) {
+                            e.eval(&sslice, &env)?
                         } else {
-                            out_row.push(eval_expr(&p.expr, &sslice, &env)?);
-                        }
+                            eval_expr(&p.expr, &sslice, &env)?
+                        });
                     }
                 } else {
                     let mut scopes = outer_scopes.to_vec();
@@ -4745,6 +4779,7 @@ impl<'a> QueryExec<'a> {
             combined_source_ids.push(rrel.source_ids[ri].saturating_add(sid_offset));
         }
 
+        let compiled_on: std::cell::OnceCell<RowExpr> = std::cell::OnceCell::new();
         let assemble_row = |lrow: Option<&[SqlValue]>, rrow: Option<&[SqlValue]>| -> Vec<SqlValue> {
             let mut row = Vec::with_capacity(combined_cols.len());
             for li in 0..lwidth {
@@ -4860,8 +4895,8 @@ impl<'a> QueryExec<'a> {
                     sc.hidden_unqualified = Some(&combined_using_hidden);
                     sc.source_ids = Some(&combined_source_ids);
                     scopes.push(sc);
-                    let cond = eval_expr(on_expr, &scopes, &env)?;
-                    if !xdb_core::value::boolean_value_enc(&cond, false, self.options.collations.encoding()) {
+                    let on = compiled_on.get_or_init(|| RowExpr::new(on_expr, &scopes, &env));
+                    if !on.is_true(&scopes, &env)? {
                         continue;
                     }
                 }
@@ -5645,7 +5680,12 @@ impl<'a> QueryExec<'a> {
             sample_scope.aliases = Some(&sample_aliases);
             let mut scopes = outer_scopes.to_vec();
             scopes.push(sample_scope);
-            if rel.rows.is_empty() {
+            let evaluated = group_exprs.iter().chain(core.having.as_ref());
+            let evaluated = evaluated.chain(agg_calls.iter().flat_map(|c| {
+                let order_by = c.order_by.iter().flatten().map(|t| &t.expr);
+                c.args.iter().chain(c.filter.as_deref()).chain(order_by)
+            }));
+            if rel.rows.is_empty() || { evaluated }.any(may_leave_parts_out) {
                 for g in &group_exprs {
                     self.validate_expr_and_subqueries(g, &scopes)?;
                 }
@@ -5947,6 +5987,7 @@ impl<'a> QueryExec<'a> {
                 }
             } else {
                 let mut group_index: HashMap<Vec<GroupKey>, usize> = HashMap::new();
+                let mut key_exprs: Vec<RowExpr> = Vec::new();
 
                 for (ridx, row) in rel.rows.iter().enumerate() {
                     self.charge_steps(1)?;
@@ -5956,8 +5997,11 @@ impl<'a> QueryExec<'a> {
                         sc.hidden_unqualified = Some(&rel.using_hidden);
                         sc.source_ids = Some(&rel.source_ids);
                         let sslice = [sc];
-                        for g in &group_exprs {
-                            key_vals.push(eval_expr(g, &sslice, &env)?);
+                        if ridx == 0 {
+                            key_exprs = compile_all(&group_exprs, &sslice, &env);
+                        }
+                        for g in &key_exprs {
+                            key_vals.push(g.eval(&sslice, &env)?);
                         }
                     } else {
                         let mut scopes = outer_scopes.to_vec();
@@ -6090,6 +6134,16 @@ impl<'a> QueryExec<'a> {
         let mut out_rows = Vec::with_capacity(groups.len());
         let mut out_pre = Vec::with_capacity(groups.len());
 
+        let mut no_row = EvalScope::simple(&rel.columns, &[]);
+        no_row.hidden_unqualified = Some(&rel.using_hidden);
+        no_row.source_ids = Some(&rel.source_ids);
+        let mut row_scopes = outer_scopes.to_vec();
+        row_scopes.push(no_row);
+        let agg_inputs: Vec<AggregateInputs> = agg_calls
+            .iter()
+            .map(|call| AggregateInputs::new(call, &row_scopes, &env))
+            .collect();
+
         for (_, row_indices) in groups {
             self.charge_steps(1)?;
             let mut pre = PrecomputedRow::with_capacity(agg_calls.len());
@@ -6098,6 +6152,7 @@ impl<'a> QueryExec<'a> {
             for (aidx, fcall) in agg_calls.iter().enumerate() {
                 let (val, winner) = self.eval_single_aggregate(
                     fcall,
+                    &agg_inputs[aidx],
                     &rel.columns,
                     &rel.using_hidden,
                     &rel.source_ids,
@@ -6185,16 +6240,17 @@ impl<'a> QueryExec<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn eval_single_aggregate(
+    fn eval_single_aggregate<'env>(
         &self,
         fcall: &FunctionExpr,
+        inputs: &AggregateInputs<'_, 'env>,
         columns: &[ScopeColumn],
         using_hidden: &[bool],
         source_ids: &[u32],
         all_rows: &[Vec<SqlValue>],
         row_indices: &[usize],
         outer_scopes: &[EvalScope<'_>],
-        env: &EvalEnv<'_>,
+        env: &EvalEnv<'env>,
     ) -> SqlResult<(SqlValue, Option<usize>)> {
         let mut acc = self
             .options
@@ -6285,17 +6341,16 @@ impl<'a> QueryExec<'a> {
                 sc.source_ids = Some(source_ids);
                 scopes_buf.push(sc);
 
-                if let Some(ref flt) = fcall.filter {
-                    let cond = eval_expr(flt, &scopes_buf, env)?;
-                    if !xdb_core::value::boolean_value_enc(&cond, false, self.options.collations.encoding()) {
+                if let Some(filter) = &inputs.filter {
+                    if !filter.is_true(&scopes_buf, env)? {
                         scopes_buf.pop();
                         continue;
                     }
                 }
                 arg_vals.clear();
                 let mut jmask = 0u64;
-                for (i, a) in fcall.args.iter().enumerate() {
-                    let (v, is_j) = crate::eval::eval_expr_tagged(a, &scopes_buf, env)?;
+                for (i, a) in inputs.args.iter().enumerate() {
+                    let (v, is_j) = a.eval_tagged(&scopes_buf, env)?;
                     if is_j && i < 64 {
                         jmask |= 1u64 << i;
                     }
@@ -6339,25 +6394,24 @@ impl<'a> QueryExec<'a> {
             sc.source_ids = Some(source_ids);
             scopes_buf.push(sc);
 
-            if let Some(ref flt) = fcall.filter {
-                let cond = eval_expr(flt, &scopes_buf, env)?;
-                if !xdb_core::value::boolean_value_enc(&cond, false, self.options.collations.encoding()) {
+            if let Some(filter) = &inputs.filter {
+                if !filter.is_true(&scopes_buf, env)? {
                     scopes_buf.pop();
                     continue;
                 }
             }
             let mut arg_vals = Vec::with_capacity(fcall.args.len());
             let mut jmask = 0u64;
-            for (i, a) in fcall.args.iter().enumerate() {
-                let (v, is_j) = crate::eval::eval_expr_tagged(a, &scopes_buf, env)?;
+            for (i, a) in inputs.args.iter().enumerate() {
+                let (v, is_j) = a.eval_tagged(&scopes_buf, env)?;
                 if is_j && i < 64 {
                     jmask |= 1u64 << i;
                 }
                 arg_vals.push(v);
             }
             let mut skeys = Vec::with_capacity(ob_terms.len());
-            for ot in ob_terms {
-                skeys.push(eval_expr(&ot.expr, &scopes_buf, env)?);
+            for key in &inputs.order_by {
+                skeys.push(key.eval(&scopes_buf, env)?);
             }
             scopes_buf.pop();
             if has_meter {
@@ -7634,7 +7688,7 @@ impl<'a> QueryExec<'a> {
                         term_plans.push(resolved_plan);
 
                         let by_result = matches!(term_plans.last(), Some(OrderTermPlan::OutCol(_)));
-                        if rows.is_empty() && !by_result {
+                        if (rows.is_empty() || may_leave_parts_out(&term.expr)) && !by_result {
                             let dummy_row = vec![SqlValue::Null; out_cols.len()];
                             self.eval_order_term_validate(
                                 &term.expr,
@@ -7940,6 +7994,7 @@ impl<'a> QueryExec<'a> {
             .zip(dummy_out_row.iter())
             .map(|(c, v)| (c.name.clone(), v.clone(), c.affinity, c.collation.clone()))
             .collect();
+        let mut error = None;
         if let Some(ctx) = order_ctx {
             let dummy_from = vec![SqlValue::Null; ctx.from_columns.len()];
             let mut scopes = outer_scopes.to_vec();
@@ -7953,13 +8008,15 @@ impl<'a> QueryExec<'a> {
                 aliases: Some(&aliases),
                 no_rowid_aliases: false,
             });
-            if self.validate_expr_and_subqueries(expr, &scopes).is_ok() {
-                return Ok(());
+            match self.validate_expr_and_subqueries(expr, &scopes) {
+                Ok(()) => return Ok(()),
+                Err(e) => error = Some(e),
             }
         }
         let mut scopes = outer_scopes.to_vec();
         scopes.push(EvalScope::simple(out_cols, dummy_out_row));
         self.validate_expr_and_subqueries(expr, &scopes)
+            .map_err(|e| error.unwrap_or(e))
     }
 
     fn validate_expr_and_subqueries(
@@ -8223,6 +8280,7 @@ impl<'a> QueryExec<'a> {
                 Ok(())
             }
             Expr::Function(f) => {
+                check_likelihood(f, self.options)?;
                 self.options.functions.validate_function_call(
                     &f.name.name,
                     f.args.len(),
@@ -9231,6 +9289,20 @@ fn collect_unqualified_col_names_from(src: &FromSource, out: &mut HashSet<String
 /// Dry-run validation of all column references inside `expr` for 0-row queries so
 /// `SELECT nonexistent FROM empty_t`, `WHERE nonexistent = 1`, `GROUP BY nonexistent`, etc.
 /// still raise SQLite's exact `"no such column"` / `"ambiguous column name"` errors.
+/// Can evaluating `e` for a row leave part of it unevaluated, so that an error there, like the name
+/// of an unknown column, may go unnoticed?
+fn may_leave_parts_out(e: &Expr) -> bool {
+    let lazy = match e {
+        Expr::Binary { op, .. } => matches!(op, BinaryOp::And | BinaryOp::Or),
+        Expr::Case { .. } => true,
+        Expr::Function(f) => ["coalesce", "ifnull", "iif", "if"]
+            .iter()
+            .any(|n| f.name.name.eq_ignore_ascii_case(n)),
+        _ => false,
+    };
+    lazy || xdb_parser::expr_children(e).into_iter().any(may_leave_parts_out)
+}
+
 fn validate_expr_columns(expr: &Expr, scopes: &[EvalScope<'_>], dqs: bool) -> SqlResult<()> {
     match expr {
         Expr::Column(c) => {

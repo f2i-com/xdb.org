@@ -1984,6 +1984,229 @@ fn correlated_subqueries_match_sqlite() {
     check(&setup, &cases, None);
 }
 
+/// `x IS TRUE` holds for any true value, not only for 1.
+#[test]
+fn is_true_tests_for_truth() {
+    let setup = [
+        r#"CREATE TABLE t(id INTEGER PRIMARY KEY, f, g INT, h TEXT COLLATE NOCASE)"#,
+        r#"INSERT INTO t(f, g, h) VALUES(1,1,'1'),(0,0,'0'),(5,5,'5'),(NULL,NULL,NULL),(-1,-1,'abc'),(0.0,2,'ABC'),(2.5,NULL,'2x'),('',3,''),('1',4,'true')"#,
+        r#"CREATE TABLE i AS SELECT * FROM t"#,
+        r#"CREATE INDEX i_f ON i(f)"#,
+        r#"CREATE INDEX i_g ON i(g)"#,
+        r#"CREATE TABLE named(true INT, x INT)"#,
+        r#"INSERT INTO named VALUES(5,5),(1,5),(NULL,NULL)"#,
+        r#"CREATE TABLE checked(a CHECK(a IS TRUE), b AS (a IS NOT FALSE))"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT id, f IS TRUE, g IS TRUE, h IS TRUE FROM t ORDER BY id"#,
+            r#"1,1,1,1; 2,0,0,0; 3,1,1,1; 4,0,0,0; 5,1,1,0; 6,0,1,0; 7,1,0,1; 8,0,1,0; 9,1,1,0"#,
+        ),
+        (
+            r#"SELECT id FROM i WHERE g IS TRUE ORDER BY id"#,
+            r#"1; 3; 5; 6; 8; 9"#,
+        ),
+        (
+            r#"SELECT count(*) FROM i WHERE f IS TRUE AND id > 2"#,
+            r#"4"#,
+        ),
+        (
+            r#"SELECT a.id, b.id FROM t a LEFT JOIN i b ON b.id = a.g AND b.f IS TRUE ORDER BY 1"#,
+            r#"1,1; 2,NULL; 3,5; 4,NULL; 5,NULL; 6,NULL; 7,NULL; 8,3; 9,NULL"#,
+        ),
+        (
+            r#"SELECT x IS TRUE FROM named ORDER BY rowid"#,
+            r#"1; 0; 1"#,
+        ),
+        (
+            r#"SELECT id, f IS FALSE, g IS FALSE, h IS FALSE FROM t ORDER BY id"#,
+            r#"1,0,0,0; 2,1,1,1; 3,0,0,0; 4,0,0,0; 5,0,0,1; 6,1,0,1; 7,0,0,0; 8,1,0,1; 9,0,0,1"#,
+        ),
+        (r#"SELECT id FROM i WHERE g IS FALSE ORDER BY id"#, r#"2"#),
+        (
+            r#"SELECT count(*) FROM i WHERE f IS FALSE AND id > 2"#,
+            r#"2"#,
+        ),
+        (
+            r#"SELECT a.id, b.id FROM t a LEFT JOIN i b ON b.id = a.g AND b.f IS FALSE ORDER BY 1"#,
+            r#"1,NULL; 2,NULL; 3,NULL; 4,NULL; 5,NULL; 6,2; 7,NULL; 8,NULL; 9,NULL"#,
+        ),
+        (
+            r#"SELECT x IS FALSE FROM named ORDER BY rowid"#,
+            r#"0; 0; 0"#,
+        ),
+        (
+            r#"SELECT id, f IS NOT TRUE, g IS NOT TRUE, h IS NOT TRUE FROM t ORDER BY id"#,
+            r#"1,0,0,0; 2,1,1,1; 3,0,0,0; 4,1,1,1; 5,0,0,1; 6,1,0,1; 7,0,1,0; 8,1,0,1; 9,0,0,1"#,
+        ),
+        (
+            r#"SELECT id FROM i WHERE g IS NOT TRUE ORDER BY id"#,
+            r#"2; 4; 7"#,
+        ),
+        (
+            r#"SELECT count(*) FROM i WHERE f IS NOT TRUE AND id > 2"#,
+            r#"3"#,
+        ),
+        (
+            r#"SELECT a.id, b.id FROM t a LEFT JOIN i b ON b.id = a.g AND b.f IS NOT TRUE ORDER BY 1"#,
+            r#"1,NULL; 2,NULL; 3,NULL; 4,NULL; 5,NULL; 6,2; 7,NULL; 8,NULL; 9,4"#,
+        ),
+        (
+            r#"SELECT x IS NOT TRUE FROM named ORDER BY rowid"#,
+            r#"0; 1; 0"#,
+        ),
+        (
+            r#"SELECT id, f IS NOT FALSE, g IS NOT FALSE, h IS NOT FALSE FROM t ORDER BY id"#,
+            r#"1,1,1,1; 2,0,0,0; 3,1,1,1; 4,1,1,1; 5,1,1,0; 6,0,1,0; 7,1,1,1; 8,0,1,0; 9,1,1,0"#,
+        ),
+        (
+            r#"SELECT id FROM i WHERE g IS NOT FALSE ORDER BY id"#,
+            r#"1; 3; 4; 5; 6; 7; 8; 9"#,
+        ),
+        (
+            r#"SELECT count(*) FROM i WHERE f IS NOT FALSE AND id > 2"#,
+            r#"5"#,
+        ),
+        (
+            r#"SELECT a.id, b.id FROM t a LEFT JOIN i b ON b.id = a.g AND b.f IS NOT FALSE ORDER BY 1"#,
+            r#"1,1; 2,NULL; 3,5; 4,NULL; 5,NULL; 6,NULL; 7,NULL; 8,3; 9,4"#,
+        ),
+        (
+            r#"SELECT x IS NOT FALSE FROM named ORDER BY rowid"#,
+            r#"1; 1; 1"#,
+        ),
+        (
+            r#"SELECT id, f = TRUE, TRUE IS f, f IS (TRUE), f IS +TRUE, f IS likely(TRUE) FROM t ORDER BY id"#,
+            r#"1,1,1,1,1,1; 2,0,0,0,0,0; 3,0,0,1,0,0; 4,NULL,0,0,0,0; 5,0,0,1,0,0; 6,0,0,0,0,0; 7,0,0,1,0,0; 8,0,0,0,0,0; 9,0,0,1,0,0"#,
+        ),
+        (
+            r#"SELECT id, f IS NOT DISTINCT FROM TRUE, f IS DISTINCT FROM FALSE FROM t ORDER BY id"#,
+            r#"1,1,1; 2,0,0; 3,1,1; 4,0,1; 5,1,1; 6,0,0; 7,1,1; 8,0,0; 9,1,1"#,
+        ),
+        (
+            r#"SELECT sum(g) FILTER (WHERE f IS TRUE), sum(CASE WHEN f IS TRUE THEN 1 ELSE 10 END) FROM t"#,
+            r#"9,45"#,
+        ),
+        (r#"INSERT INTO checked(a) VALUES(5)"#, r#""#),
+        (
+            r#"INSERT INTO checked(a) VALUES(0)"#,
+            r#"error: CHECK constraint failed: a IS TRUE"#,
+        ),
+        (r#"SELECT * FROM checked"#, r#""#),
+    ];
+    check(&setup, &cases, None);
+}
+
+/// Expressions evaluated for each row of a table, a join or a group.
+#[test]
+fn expressions_over_rows_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b TEXT COLLATE NOCASE, c REAL, d)"#,
+        r#"INSERT INTO t(a, b, c, d) VALUES(1,'abc',1.5,NULL),(2,'ABC',2,'x'),(NULL,'12',-0.5,3),(4,NULL,1e18,'2.0'),(-5,'a%c',NULL,x'6162'),(9223372036854775807,'',0,'')"#,
+        r#"CREATE TABLE u(k INTEGER PRIMARY KEY, a TEXT, e)"#,
+        r#"INSERT INTO u(a, e) VALUES('1',1),('2','abc'),(NULL,2.0)"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT id, a + c, a * 2 - 1, a / 2, a % 3, -c, ~a, +b, a || b, a << 2, a & 6 FROM t WHERE id < 4 ORDER BY id"#,
+            r#"1,2.5,1,0,1,-1.5,-2,'abc','1abc',4,0; 2,4.0,3,1,2,-2.0,-3,'ABC','2ABC',8,2; 3,NULL,NULL,NULL,NULL,0.5,NULL,'12',NULL,NULL,NULL"#,
+        ),
+        (
+            r#"SELECT id, a + 1, typeof(a + 1), typeof(a * c), typeof(d + 0) FROM t WHERE id <> 6 ORDER BY id"#,
+            r#"1,2,'integer','real','null'; 2,3,'integer','real','integer'; 3,NULL,'null','null','integer'; 4,5,'integer','real','real'; 5,-4,'integer','null','integer'"#,
+        ),
+        (
+            r#"SELECT id, typeof(a + 1), typeof(-a), typeof(a * 2) FROM t WHERE id = 6"#,
+            r#"6,'real','integer','real'"#,
+        ),
+        (
+            r#"SELECT id, CAST(b AS INTEGER), CAST(d AS NUMERIC), CAST(a AS BLOB) IS NULL FROM t ORDER BY id"#,
+            r#"1,0,NULL,0; 2,0,0,0; 3,12,3,1; 4,NULL,2,0; 5,0,0,0; 6,0,0,0"#,
+        ),
+        (
+            r#"SELECT id, b = 'ABC', b < 'b', a = '1', d = 3, d > 'a', c BETWEEN a AND 5, a NOT BETWEEN 1 AND c FROM t ORDER BY id"#,
+            r#"1,1,1,1,NULL,NULL,1,0; 2,1,1,0,0,1,1,0; 3,0,1,NULL,1,0,NULL,NULL; 4,NULL,NULL,0,0,0,0,0; 5,0,1,0,0,1,NULL,1; 6,0,1,0,0,0,0,1"#,
+        ),
+        (
+            r#"SELECT id, a > 1 AND c > 1, a > 1 OR c > 1, NOT a, a IS NULL, b IS NOT NULL FROM t ORDER BY id"#,
+            r#"1,0,1,0,0,1; 2,1,1,0,0,1; 3,0,NULL,NULL,1,1; 4,1,1,0,0,0; 5,0,NULL,0,0,1; 6,0,1,0,0,1"#,
+        ),
+        (
+            r#"SELECT id, CASE WHEN a > 2 THEN 'big' WHEN a THEN b END, CASE b WHEN 'abc' THEN 1 WHEN d THEN 2 ELSE a END FROM t ORDER BY id"#,
+            r#"1,'abc',1; 2,'ABC',1; 3,NULL,NULL; 4,'big',4; 5,'a%c',-5; 6,'big',2"#,
+        ),
+        (
+            r#"SELECT id, coalesce(a, c, 'none'), quote(ifnull(b, d)), nullif(b, 'ABC'), iif(a > 1, b, a), iif(a, 1) FROM t ORDER BY id"#,
+            r#"1,1,''abc'',NULL,1,1; 2,2,''ABC'',NULL,'ABC',1; 3,-0.5,''12'','12',NULL,NULL; 4,4,''2.0'',NULL,NULL,1; 5,-5,''a%c'','a%c',-5,1; 6,9223372036854775807,'''','','',1"#,
+        ),
+        (
+            r#"SELECT id, length(b), upper(b), quote(lower(d)), substr(b, 2), substr(b, -2, 1), instr(b, 'c'), replace(b, 'a', a), trim(b, 'a') FROM t ORDER BY id"#,
+            r#"1,3,'ABC','NULL','bc','b',3,'1bc','bc'; 2,3,'ABC',''x'','BC','B',0,'ABC','ABC'; 3,2,'12',''3'','2','1',0,NULL,'12'; 4,NULL,NULL,''2.0'',NULL,NULL,NULL,NULL,NULL; 5,3,'A%C',''ab'','%c','%',3,'-5%c','%c'; 6,0,'','''','','',0,'',''"#,
+        ),
+        (
+            r#"SELECT id, min(b, 'B'), max(b COLLATE BINARY, 'B'), abs(a), typeof(d), hex(d) FROM t ORDER BY id"#,
+            r#"1,'abc','abc',1,'null',''; 2,'ABC','B',2,'text','78'; 3,'12','B',NULL,'integer','33'; 4,NULL,NULL,4,'text','322E30'; 5,'a%c','a%c',5,'blob','6162'; 6,'','B',9223372036854775807,'text',''"#,
+        ),
+        (
+            r#"SELECT id, b LIKE 'AB%', b GLOB 'a*', b LIKE 'a!%%' ESCAPE '!', b NOT LIKE '%c' FROM t ORDER BY id"#,
+            r#"1,1,1,0,0; 2,1,0,0,0; 3,0,0,0,1; 4,NULL,NULL,NULL,NULL; 5,0,1,1,0; 6,0,0,0,1"#,
+        ),
+        (
+            r#"SELECT json_array(json(json_array(a, b)), iif(a > 1, json('[1]'), '[1]'), coalesce(NULL, json('{}'))) FROM t WHERE id < 4 ORDER BY id"#,
+            r#"'[[1,"abc"],"[1]",{}]'; '[[2,"ABC"],[1],{}]'; '[[null,"12"],"[1]",{}]'"#,
+        ),
+        (
+            r#"SELECT sum(a * 2.0), total(length(b)), group_concat(b || '-' || id, ','), max(abs(a)), count(nullif(a, 2)) FROM t WHERE id < 6"#,
+            r#"4.0,11.0,'abc-1,ABC-2,12-3,a%c-5',5,3"#,
+        ),
+        (
+            r#"SELECT sum(id * 10) FILTER (WHERE a > 1 OR b = 'abc') FROM t"#,
+            r#"130"#,
+        ),
+        (
+            r#"SELECT length(b) + 0, count(*), min(id) FROM t GROUP BY length(b), a > 1 ORDER BY 1, 3"#,
+            r#"NULL,1,4; 0,1,6; 2,1,3; 3,2,1; 3,1,2"#,
+        ),
+        (
+            r#"SELECT t.id, u.k FROM t LEFT JOIN u ON u.e = t.a OR lower(t.b) = u.e ORDER BY 1, 2"#,
+            r#"1,1; 1,2; 2,2; 2,3; 3,NULL; 4,NULL; 5,NULL; 6,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT group_concat(k * t.id + 1) FROM u WHERE e <> t.id + 1) FROM t ORDER BY id"#,
+            r#"1,'2,3'; 2,'3,5,7'; 3,'4,7,10'; 4,'5,9,13'; 5,'6,11,16'; 6,'7,13,19'"#,
+        ),
+        (
+            r#"SELECT id, a IN (SELECT e FROM u) OR EXISTS (SELECT 1 FROM u WHERE u.a = t.id) FROM t ORDER BY id"#,
+            r#"1,1; 2,1; 3,NULL; 4,0; 5,0; 6,0"#,
+        ),
+        (
+            r#"SELECT typeof(a - 9223372036854775807), typeof(abs(a)) FROM t WHERE id = 5"#,
+            r#"'real','integer'"#,
+        ),
+        (
+            r#"SELECT id FROM t ORDER BY a OR nope"#,
+            r#"error: no such column: nope"#,
+        ),
+        (
+            r#"SELECT id FROM t ORDER BY CASE WHEN id THEN 1 ELSE nofn(a) END"#,
+            r#"error: no such function: nofn"#,
+        ),
+        (
+            r#"SELECT count(*) FROM t GROUP BY coalesce(id, nope)"#,
+            r#"error: no such column: nope"#,
+        ),
+        (
+            r#"SELECT count(*) FROM t GROUP BY a HAVING count(*) OR nope"#,
+            r#"error: no such column: nope"#,
+        ),
+        (
+            r#"SELECT count(*) FROM t WHERE id OR likelihood(a, 2)"#,
+            r#"error: second argument to likelihood() must be a constant between 0.0 and 1.0"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
 /// Queries that an index can answer without the table.
 #[test]
 fn rows_read_from_an_index_match_sqlite() {
