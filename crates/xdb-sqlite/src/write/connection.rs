@@ -864,7 +864,7 @@ impl SqliteConnection {
             local_tz_offset_minutes: 0,
             dqs: false,
             case_sensitive_like: self.case_sensitive_like,
-            max_cte_iterations: 100_000,
+            max_cte_iterations: xdb_sql::DEFAULT_MAX_CTE_ITERATIONS,
             changes: self.changes,
             total_changes: self.total_changes,
             last_insert_rowid: self.last_insert_rowid,

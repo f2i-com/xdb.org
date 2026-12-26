@@ -1,8 +1,8 @@
 //! Full SQLite 3.54.1 + XDB dialect `SELECT` query planner and executor.
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use xdb_core::value::{
     apply_affinity, apply_numeric_affinity, compare_op, comparison_affinity,
@@ -10,7 +10,7 @@ use xdb_core::value::{
     real_to_text, BuiltinCollation, Collation, CompareOp, OperandCollation, TextEncoding,
     DEFAULT_FP_DIGITS,
 };
-use xdb_core::{Affinity, Meter, SqlValue};
+use xdb_core::{Affinity, SqlValue};
 use xdb_parser::{
     join_flag, parse_statement_metered, BinaryOp, CommonTableExpr, CompoundOperator, DistinctKind,
     Expr, FrameBoundType, FrameExclude, FrameUnits, FromSource, FunctionExpr, LikeOperator,
@@ -36,9 +36,11 @@ use crate::functions::{
 use crate::utf8::{estimate_value_bytes, MemoryGuard};
 
 mod aliases;
+mod cte;
 mod joins;
 mod planner;
 
+use cte::CteMap;
 use planner::expr_is_seek_const;
 
 /// Maximum nested query/compound/join recursion depth to prevent host stack overflow.
@@ -109,84 +111,6 @@ impl Relation {
             using_hidden: Vec::new(),
             source_ids: Vec::new(),
             rows: vec![Vec::new()],
-        }
-    }
-}
-
-/// Materialized CTE entry visible in the current query scope.
-#[derive(Debug, Clone)]
-struct OwnedMemGuard {
-    meter: Option<Arc<dyn Meter>>,
-    reserved: u64,
-}
-
-impl OwnedMemGuard {
-    fn new(meter: Option<&Arc<dyn Meter>>, bytes: u64) -> SqlResult<Self> {
-        if bytes > 0 {
-            if let Some(m) = meter {
-                m.reserve_memory(bytes)?;
-                return Ok(Self {
-                    meter: Some(Arc::clone(m)),
-                    reserved: bytes,
-                });
-            }
-        }
-        Ok(Self {
-            meter: None,
-            reserved: 0,
-        })
-    }
-
-    fn empty() -> Self {
-        Self {
-            meter: None,
-            reserved: 0,
-        }
-    }
-}
-
-impl Drop for OwnedMemGuard {
-    fn drop(&mut self) {
-        if self.reserved > 0 {
-            if let Some(ref m) = self.meter {
-                m.release_memory(self.reserved);
-            }
-            self.reserved = 0;
-        }
-    }
-}
-
-struct CteTable {
-    columns: Vec<ScopeColumn>,
-    rows: Vec<Vec<SqlValue>>,
-    _mem: OwnedMemGuard,
-}
-
-impl CteTable {
-    fn new_metered(
-        columns: Vec<ScopeColumn>,
-        rows: Vec<Vec<SqlValue>>,
-        meter: Option<&Arc<dyn Meter>>,
-    ) -> SqlResult<Self> {
-        let bytes = if meter.is_some() {
-            rows.iter()
-                .fold(0u64, |acc, r| acc.saturating_add(estimate_row_bytes(r)))
-        } else {
-            0
-        };
-        let _mem = OwnedMemGuard::new(meter, bytes)?;
-        Ok(Self {
-            columns,
-            rows,
-            _mem,
-        })
-    }
-
-    fn untracked(columns: Vec<ScopeColumn>, rows: Vec<Vec<SqlValue>>) -> Self {
-        Self {
-            columns,
-            rows,
-            _mem: OwnedMemGuard::empty(),
         }
     }
 }
@@ -323,7 +247,7 @@ struct QueryExec<'a> {
     catalog: &'a dyn SqlCatalog,
     options: &'a QueryOptions,
     params: &'a QueryParams,
-    ctes: HashMap<String, Arc<CteTable>>,
+    ctes: CteMap<'a>,
     view_depth: usize,
     active_views: Vec<String>,
     query_depth: usize,
@@ -357,7 +281,7 @@ impl<'a> QueryExec<'a> {
         self
     }
 
-    fn child_with_ctes(&self, ctes: HashMap<String, Arc<CteTable>>) -> Self {
+    fn child_with_ctes(&self, ctes: CteMap<'a>) -> Self {
         Self {
             catalog: self.catalog,
             options: self.options,
@@ -457,582 +381,10 @@ impl<'a> QueryExec<'a> {
             }
             // SQLite treats `WITH` and `WITH RECURSIVE` identically: any CTE whose UNION / UNION ALL
             // branch references itself is evaluated recursively, while invalid self-references error.
-            let cte_table = self.eval_recursive_cte(cte, &map, outer_scopes)?;
-            map.insert(lower, Arc::new(cte_table));
+            let cte_table = self.eval_cte(cte, &map, outer_scopes)?;
+            map.insert(lower, Rc::new(cte_table));
         }
         Ok(self.child_with_ctes(map))
-    }
-
-    fn eval_recursive_cte(
-        &self,
-        cte: &CommonTableExpr,
-        existing: &HashMap<String, Arc<CteTable>>,
-        outer_scopes: &[EvalScope<'_>],
-    ) -> SqlResult<CteTable> {
-        // If an inner `WITH` inside `cte.select` defines the same CTE name, it shadows the outer
-        // CTE name so `cte` is non-recursive and evaluates normally.
-        let shadowed_by_inner_with = cte.select.with.as_ref().is_some_and(|w| {
-            w.ctes
-                .iter()
-                .any(|ic| ic.name.name.eq_ignore_ascii_case(&cte.name.name))
-        });
-        if shadowed_by_inner_with {
-            let runner = self.child_with_ctes(existing.clone());
-            let (cols, rows) = runner.execute_select_stmt(&cte.select, outer_scopes)?;
-            let cte_cols = apply_cte_column_names(cte, &cols)?;
-            return CteTable::new_metered(cte_cols, rows, self.options.meter.as_ref());
-        }
-
-        // Flatten left-associative compound branches so we handle BOTH single and multiple
-        // recursive terms (`base UNION ALL rec1 UNION ALL rec2`), while treating non-self-referencing
-        // compound CTEs as normal non-recursive queries!
-        let mut flat: Vec<(Option<CompoundOperator>, &SelectBody)> = Vec::new();
-        flatten_compound_branches(&cte.select.body, &mut flat);
-
-        // Reject EXCEPT / INTERSECT on any self-referencing recursive branch (SQLite forbids them).
-        for (op, b) in flat.iter().skip(1) {
-            if matches!(
-                op,
-                Some(CompoundOperator::Except | CompoundOperator::Intersect)
-            ) && select_body_references_table(b, &cte.name.name)
-            {
-                return Err(SqlError::runtime(format!(
-                    "recursive reference in a subquery: {}",
-                    cte.name.name
-                )));
-            }
-        }
-
-        let first_rec = flat
-            .iter()
-            .enumerate()
-            .skip(1)
-            .find(|(_, (op, b))| {
-                matches!(
-                    op,
-                    Some(CompoundOperator::Union | CompoundOperator::UnionAll)
-                ) && select_body_references_table(b, &cte.name.name)
-            })
-            .map(|(i, _)| i);
-
-        if let Some(rec_start) = first_rec {
-            if flat[..rec_start]
-                .iter()
-                .any(|(_, b)| select_body_references_table(b, &cte.name.name))
-            {
-                return Err(SqlError::runtime(format!(
-                    "circular reference: {}",
-                    cte.name.name
-                )));
-            }
-            if flat[rec_start..].iter().any(|(op, _)| {
-                matches!(
-                    op,
-                    Some(CompoundOperator::Except | CompoundOperator::Intersect)
-                )
-            }) {
-                return Err(SqlError::runtime(format!(
-                    "recursive reference in a subquery: {}",
-                    cte.name.name
-                )));
-            }
-            if flat[rec_start..]
-                .iter()
-                .any(|(_, b)| !select_body_references_table(b, &cte.name.name))
-            {
-                return Err(SqlError::runtime(format!(
-                    "circular reference: {}",
-                    cte.name.name
-                )));
-            }
-            if flat[rec_start..]
-                .iter()
-                .any(|(_, b)| select_body_references_table_in_subquery(b, &cte.name.name))
-            {
-                return Err(SqlError::runtime(format!(
-                    "recursive reference in a subquery: {}",
-                    cte.name.name
-                )));
-            }
-            for (_, b) in &flat[rec_start..] {
-                if select_body_count_direct_table_refs(b, &cte.name.name) > 1 {
-                    return Err(SqlError::runtime(format!(
-                        "multiple references to recursive table: {}",
-                        cte.name.name
-                    )));
-                }
-                if let SelectBody::Core(core) = b {
-                    let has_agg = core.group_by.is_some()
-                        || core.group_by_all
-                        || core.having.is_some()
-                        || core.columns.iter().any(|rc| match rc {
-                            ResultColumn::Expr(re) => {
-                                expr_contains_aggregate(&re.expr, self.options)
-                            }
-                            ResultColumn::Star(s) => s.replace.as_deref().is_some_and(|rs| {
-                                rs.iter()
-                                    .any(|r| expr_contains_aggregate(&r.expr, self.options))
-                            }),
-                        });
-                    if has_agg {
-                        return Err(SqlError::runtime(
-                            "recursive aggregate queries not supported",
-                        ));
-                    }
-                    let has_win = core.windows.is_some()
-                        || core.columns.iter().any(|rc| match rc {
-                            ResultColumn::Expr(re) => expr_contains_window(&re.expr),
-                            ResultColumn::Star(s) => s
-                                .replace
-                                .as_deref()
-                                .is_some_and(|rs| rs.iter().any(|r| expr_contains_window(&r.expr))),
-                        });
-                    if has_win {
-                        return Err(SqlError::runtime(
-                            "cannot use window functions in recursive queries",
-                        ));
-                    }
-                }
-            }
-            let base_existing = if let Some(ref inner_with) = cte.select.with {
-                if inner_with
-                    .ctes
-                    .iter()
-                    .any(|ic| select_stmt_references_table(&ic.select, &cte.name.name))
-                {
-                    return Err(SqlError::runtime(format!(
-                        "circular reference: {}",
-                        cte.name.name
-                    )));
-                }
-                let inner_runner = self
-                    .child_with_ctes(existing.clone())
-                    .materialize_with(inner_with, outer_scopes)?;
-                inner_runner.ctes
-            } else {
-                existing.clone()
-            };
-            let mut base_body = flat[0].1.clone();
-            for (op, b) in &flat[1..rec_start] {
-                base_body = SelectBody::Compound {
-                    span: base_body.span(),
-                    op: op.unwrap(),
-                    left: Box::new(base_body),
-                    right: Box::new((*b).clone()),
-                };
-            }
-            let base_stmt = SelectStmt {
-                span: base_body.span(),
-                with: None,
-                body: base_body,
-                order_by: None,
-                order_by_all: None,
-                limit: None,
-            };
-            let rec_branches: Vec<(bool, SelectStmt)> = flat[rec_start..]
-                .iter()
-                .map(|(op, b)| {
-                    (
-                        *op == Some(CompoundOperator::Union),
-                        SelectStmt {
-                            span: b.span(),
-                            with: None,
-                            body: (*b).clone(),
-                            order_by: None,
-                            order_by_all: None,
-                            limit: None,
-                        },
-                    )
-                })
-                .collect();
-            let any_distinct = rec_branches.iter().any(|(d, _)| *d);
-
-            let base_runner = self.child_with_ctes(base_existing.clone());
-            let (base_cols, base_rows) =
-                base_runner.execute_select_stmt(&base_stmt, outer_scopes)?;
-            let cte_cols = apply_cte_column_names(cte, &base_cols)?;
-            let width = cte_cols.len();
-            // Always validate every recursive branch's schema and column count upfront, even when
-            // `base_rows` is empty, `LIMIT` stops on base rows, or we are in `validate_only` mode.
-            {
-                let mut val_map = base_existing.clone();
-                val_map.insert(
-                    cte.name.name.to_ascii_lowercase(),
-                    Arc::new(CteTable::untracked(cte_cols.clone(), Vec::new())),
-                );
-                let val_runner = self.child_with_ctes(val_map).with_validate_only();
-                for (_, step_stmt) in &rec_branches {
-                    let (new_cols, _) =
-                        val_runner.execute_select_stmt(step_stmt, outer_scopes)?;
-                    if new_cols.len() != width {
-                        return Err(SqlError::runtime(
-                            "SELECTs to the left and right of UNION do not have the same number of result columns",
-                        ));
-                    }
-                }
-            }
-            if self.validate_only {
-                let _ = self.apply_order_and_limit(
-                    &cte_cols,
-                    Vec::new(),
-                    None,
-                    None,
-                    cte.select.order_by.as_deref(),
-                    cte.select.order_by_all.as_ref(),
-                    cte.select.limit.as_ref(),
-                    outer_scopes,
-                )?;
-                return Ok(CteTable::untracked(cte_cols, Vec::new()));
-            }
-            let env = self.make_env();
-            let colls: Vec<&Collation> = cte_cols
-                .iter()
-                .map(|c| env.lookup_collation(&c.collation))
-                .collect::<SqlResult<Vec<_>>>()?;
-            let coll_names: Vec<&str> = cte_cols.iter().map(|c| c.collation.as_str()).collect();
-            let mut dedup = RowDedup::new(&coll_names, &colls, self.options.meter.as_deref());
-            let mut mem = self.make_mem_guard();
-
-            let mut all_rows: Vec<Vec<SqlValue>> = Vec::new();
-            let mut frontier: Vec<Vec<SqlValue>> = Vec::new();
-
-            let early_stop_rows = if cte.select.order_by_all.is_some() {
-                None
-            } else if let Some(ref lim) = cte.select.limit {
-                let count = eval_limit_int(&lim.count, outer_scopes, &env)?;
-                let offset = match &lim.offset {
-                    Some(o) => eval_limit_int(o, outer_scopes, &env)?.max(0),
-                    None => 0,
-                };
-                if count == 0 {
-                    Some(0)
-                } else if count > 0 {
-                    Some(usize::try_from(count.saturating_add(offset)).unwrap_or(usize::MAX))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            let key = cte.name.name.to_ascii_lowercase();
-
-            if let Some(ref ord_terms) = cte.select.order_by {
-                // Collect output column names (and qualified source `(table, col)` pairs) across
-                // ALL compound branches (initial + recursive) so `ORDER BY <col>` or `ORDER BY t.col`
-                // resolves per SQLite compound ORDER BY rules, while invalid qualifiers or
-                // arbitrary expressions (e.g. `ORDER BY -a`, `ORDER BY bogus.a`) are rejected!
-                let mut branch_col_names: Vec<CompoundBranchNames> = Vec::new();
-                record_compound_branch_names(&mut branch_col_names, &base_cols, match &base_stmt.body {
-                    SelectBody::Core(c) => Some(c),
-                    _ => None,
-                });
-                for (_, rb) in &rec_branches {
-                    if let SelectBody::Core(rcore) = &rb.body {
-                        if branch_col_names.len() < width {
-                            branch_col_names.resize_with(width, CompoundBranchNames::default);
-                        }
-                        let single_tbl = single_from_source_alias(rcore.from.as_ref());
-                        for (idx, rc) in rcore.columns.iter().enumerate() {
-                            if idx < width {
-                                if let ResultColumn::Expr(re) = rc {
-                                    let nm = re
-                                        .alias
-                                        .as_ref()
-                                        .map(|a| a.name.clone())
-                                        .unwrap_or_else(|| derive_column_name(&re.expr, &re.text));
-                                    branch_col_names[idx].push_unqualified(nm);
-                                    if let Some((t, c)) =
-                                        extract_bare_col_source(&re.expr, single_tbl)
-                                    {
-                                        branch_col_names[idx].push_qualified(t, c);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                // SQLite recursive CTE `ORDER BY`: min-heap priority-queue traversal popping the
-                // minimum frontier row per step in O(log N) time.
-                let mut term_colls: Vec<&Collation> = Vec::with_capacity(ord_terms.len());
-                let mut term_indices: Vec<usize> = Vec::with_capacity(ord_terms.len());
-                for (tidx, term) in ord_terms.iter().enumerate() {
-                    let mut coll_walk = &term.expr;
-                    while let Expr::Collate {
-                        operand, collation, ..
-                    } = coll_walk
-                    {
-                        let _ = env.lookup_collation(&collation.name)?;
-                        coll_walk = operand;
-                    }
-                    if let Some((ord, ov_coll)) = integer_ordinal_with_collation(&term.expr) {
-                        if ord < 1 || ord > width {
-                            return Err(SqlError::runtime(format!(
-                                "{} ORDER BY term out of range - should be between 1 and {width}",
-                                ordinal_label(tidx + 1)
-                            )));
-                        }
-                        let cname = ov_coll.unwrap_or(&cte_cols[ord - 1].collation);
-                        term_colls.push(env.lookup_collation(cname)?);
-                        term_indices.push(ord - 1);
-                    } else if let Expr::Column(c) = coll_walk {
-                        let ov_coll = if let Expr::Collate { collation, .. } = &term.expr {
-                            Some(collation.name.as_str())
-                        } else {
-                            None
-                        };
-                        let col_name = c.column.name.as_str();
-                        let pos = resolve_compound_order_col(
-                            c.schema.as_ref().map(|s| s.name.as_str()),
-                            c.table.as_ref().map(|t| t.name.as_str()),
-                            col_name,
-                            &base_cols,
-                            &branch_col_names,
-                        );
-                        let Some(pos) = pos else {
-                            return Err(SqlError::runtime(format!(
-                                "{} ORDER BY term does not match any column in the result set",
-                                ordinal_label(tidx + 1)
-                            )));
-                        };
-                        let cname = ov_coll.unwrap_or(&cte_cols[pos].collation);
-                        term_colls.push(env.lookup_collation(cname)?);
-                        term_indices.push(pos);
-                    } else {
-                        return Err(SqlError::runtime(format!(
-                            "{} ORDER BY term does not match any column in the result set",
-                            ordinal_label(tidx + 1)
-                        )));
-                    }
-                }
-                let compute_keys = |row: &[SqlValue]| -> SqlResult<Vec<SqlValue>> {
-                    let mut ks = Vec::with_capacity(term_indices.len());
-                    for &pos in &term_indices {
-                        ks.push(row[pos].clone());
-                    }
-                    Ok(ks)
-                };
-
-                struct PqEntry<'p> {
-                    keys: Vec<SqlValue>,
-                    row: Vec<SqlValue>,
-                    seq: u64,
-                    ord_terms: &'p [OrderingTerm],
-                    term_colls: &'p [&'p Collation],
-                }
-                impl PartialEq for PqEntry<'_> {
-                    fn eq(&self, other: &Self) -> bool {
-                        self.cmp(other) == Ordering::Equal
-                    }
-                }
-                impl Eq for PqEntry<'_> {}
-                impl PartialOrd for PqEntry<'_> {
-                    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-                        Some(self.cmp(other))
-                    }
-                }
-                impl Ord for PqEntry<'_> {
-                    fn cmp(&self, other: &Self) -> Ordering {
-                        // Reverse for min-heap in Rust's max `BinaryHeap`.
-                        compare_sort_keys(&other.keys, &self.keys, self.ord_terms, self.term_colls)
-                            .then_with(|| other.seq.cmp(&self.seq))
-                    }
-                }
-
-                let mut pq: BinaryHeap<PqEntry<'_>> = BinaryHeap::new();
-                let mut next_seq: u64 = 0;
-                for row in base_rows {
-                    self.charge_steps(1)?;
-                    if row.len() != width {
-                        return Err(SqlError::runtime(
-                            "SELECTs to the left and right of UNION do not have the same number of result columns",
-                        ));
-                    }
-                    if any_distinct && !dedup.insert(&row, self)? {
-                        continue;
-                    }
-                    mem.reserve(estimate_row_bytes(&row))?;
-                    let ks = compute_keys(&row)?;
-                    pq.push(PqEntry {
-                        keys: ks,
-                        row,
-                        seq: next_seq,
-                        ord_terms,
-                        term_colls: &term_colls,
-                    });
-                    next_seq += 1;
-                }
-
-                let mut iter = 0usize;
-                while let Some(entry) = pq.pop() {
-                    if let Some(cap) = early_stop_rows {
-                        if all_rows.len() >= cap {
-                            break;
-                        }
-                    }
-                    iter += 1;
-                    if iter > self.options.max_cte_iterations {
-                        return Err(SqlError::runtime("recursive CTE iteration limit exceeded"));
-                    }
-                    self.charge_steps(1)?;
-                    let popped = entry.row;
-                    all_rows.push(popped.clone());
-                    if let Some(cap) = early_stop_rows {
-                        if all_rows.len() >= cap {
-                            break;
-                        }
-                    }
-                    let mut step_map = base_existing.clone();
-                    step_map.insert(
-                        key.clone(),
-                        Arc::new(CteTable::untracked(cte_cols.clone(), vec![popped])),
-                    );
-                    let step_runner = self.child_with_ctes(step_map);
-                    for (is_dist, step_stmt) in &rec_branches {
-                        let (new_cols, new_rows) =
-                            step_runner.execute_select_stmt(step_stmt, outer_scopes)?;
-                        if new_cols.len() != width {
-                            return Err(SqlError::runtime(
-                                "SELECTs to the left and right of UNION do not have the same number of result columns",
-                            ));
-                        }
-                        for row in new_rows {
-                            self.charge_steps(1)?;
-                            if *is_dist {
-                                if !dedup.insert(&row, self)? {
-                                    continue;
-                                }
-                            } else if any_distinct {
-                                let _ = dedup.insert(&row, self)?;
-                            }
-                            mem.reserve(estimate_row_bytes(&row))?;
-                            let ks = compute_keys(&row)?;
-                            pq.push(PqEntry {
-                                keys: ks,
-                                row,
-                                seq: next_seq,
-                                ord_terms,
-                                term_colls: &term_colls,
-                            });
-                            next_seq += 1;
-                        }
-                    }
-                }
-                drop(dedup);
-                drop(pq);
-                let final_rows = self.apply_order_and_limit(
-                    &cte_cols,
-                    all_rows,
-                    None,
-                    None,
-                    None,
-                    None,
-                    cte.select.limit.as_ref(),
-                    outer_scopes,
-                )?;
-                drop(mem);
-                return CteTable::new_metered(cte_cols, final_rows, self.options.meter.as_ref());
-            }
-
-            // Standard breadth-first recursive evaluation (no ORDER BY on CTE).
-            for row in base_rows {
-                self.charge_steps(1)?;
-                if row.len() != width {
-                    return Err(SqlError::runtime(
-                        "SELECTs to the left and right of UNION do not have the same number of result columns",
-                    ));
-                }
-                if any_distinct && !dedup.insert(&row, self)? {
-                    continue;
-                }
-                mem.reserve(estimate_row_bytes(&row))?;
-                frontier.push(row.clone());
-                all_rows.push(row);
-            }
-
-            let mut iter = 0usize;
-            while !frontier.is_empty() {
-                if let Some(cap) = early_stop_rows {
-                    if all_rows.len() >= cap {
-                        break;
-                    }
-                }
-                iter += 1;
-                if iter > self.options.max_cte_iterations {
-                    return Err(SqlError::runtime("recursive CTE iteration limit exceeded"));
-                }
-                self.charge_steps(1)?;
-
-                let mut step_map = base_existing.clone();
-                step_map.insert(
-                    key.clone(),
-                    Arc::new(CteTable::untracked(
-                        cte_cols.clone(),
-                        std::mem::take(&mut frontier),
-                    )),
-                );
-                let step_runner = self.child_with_ctes(step_map);
-                for (is_dist, step_stmt) in &rec_branches {
-                    let (new_cols, new_rows) =
-                        step_runner.execute_select_stmt(step_stmt, outer_scopes)?;
-                    if new_cols.len() != width {
-                        return Err(SqlError::runtime(
-                            "SELECTs to the left and right of UNION do not have the same number of result columns",
-                        ));
-                    }
-                    for row in new_rows {
-                        self.charge_steps(1)?;
-                        if *is_dist {
-                            if !dedup.insert(&row, self)? {
-                                continue;
-                            }
-                        } else if any_distinct {
-                            let _ = dedup.insert(&row, self)?;
-                        }
-                        mem.reserve(estimate_row_bytes(&row))?;
-                        frontier.push(row.clone());
-                        all_rows.push(row);
-                        if let Some(cap) = early_stop_rows {
-                            if all_rows.len() >= cap {
-                                break;
-                            }
-                        }
-                    }
-                    if let Some(cap) = early_stop_rows {
-                        if all_rows.len() >= cap {
-                            break;
-                        }
-                    }
-                }
-            }
-
-            drop(dedup);
-            drop(frontier);
-            let final_rows = self.apply_order_and_limit(
-                &cte_cols,
-                all_rows,
-                None,
-                None,
-                None,
-                cte.select.order_by_all.as_ref(),
-                cte.select.limit.as_ref(),
-                outer_scopes,
-            )?;
-            drop(mem);
-            return CteTable::new_metered(cte_cols, final_rows, self.options.meter.as_ref());
-        }
-
-        // Non-recursive CTE: reject any self-reference as a circular reference.
-        if select_stmt_references_table(&cte.select, &cte.name.name) {
-            return Err(SqlError::runtime(format!(
-                "circular reference: {}",
-                cte.name.name
-            )));
-        }
-        let runner = self.child_with_ctes(existing.clone());
-        let (cols, rows) = runner.execute_select_stmt(&cte.select, outer_scopes)?;
-        let cte_cols = apply_cte_column_names(cte, &cols)?;
-        CteTable::new_metered(cte_cols, rows, self.options.meter.as_ref())
     }
 
     fn execute_select_no_with(
@@ -1082,18 +434,18 @@ impl<'a> QueryExec<'a> {
                 Ok((out_cols, out_expl, final_rows))
             }
             SelectBody::Compound { .. } => {
-                let mut branch_col_names: Vec<CompoundBranchNames> = Vec::new();
+                let mut branches: Vec<Vec<CompoundColumn<'_>>> = Vec::new();
                 let (out_cols, out_expl, out_rows) = self.execute_select_body_depth(
                     &stmt.body,
                     outer_scopes,
                     self.query_depth,
-                    Some(&mut branch_col_names),
+                    stmt.order_by.is_some().then_some(&mut branches),
                 )?;
                 let final_rows = self.apply_order_and_limit(
                     &out_cols,
                     out_rows,
                     None,
-                    Some(&branch_col_names),
+                    Some(&branches),
                     stmt.order_by.as_deref(),
                     stmt.order_by_all.as_ref(),
                     stmt.limit.as_ref(),
@@ -1112,20 +464,21 @@ impl<'a> QueryExec<'a> {
         self.execute_select_body_depth(body, outer_scopes, self.query_depth, None)
     }
 
-    fn execute_select_body_depth(
+    /// `branches` receives the columns of each `SELECT` in `body`, for `ORDER BY`.
+    fn execute_select_body_depth<'s>(
         &self,
-        body: &SelectBody,
+        body: &'s SelectBody,
         outer_scopes: &[EvalScope<'_>],
         depth: usize,
-        mut branch_names: Option<&mut Vec<CompoundBranchNames>>,
+        mut branches: Option<&mut Vec<Vec<CompoundColumn<'s>>>>,
     ) -> SqlResult<SelectRowsMeta> {
         self.check_depth(depth)?;
         match body {
             SelectBody::Core(core) => {
                 let (cols, expl, rows, _) =
                     self.execute_select_core(core, outer_scopes, None, None, None, None)?;
-                if let Some(ref mut bn) = branch_names {
-                    record_compound_branch_names(bn, &cols, Some(core));
+                if let Some(b) = &mut branches {
+                    b.push(compound_columns(&cols, Some(core)));
                 }
                 Ok((cols, expl, rows))
             }
@@ -1168,8 +521,8 @@ impl<'a> QueryExec<'a> {
                         is_rowid_alias: false,
                     })
                     .collect();
-                if let Some(ref mut bn) = branch_names {
-                    record_compound_branch_names(bn, &cols, None);
+                if let Some(b) = &mut branches {
+                    b.push(compound_columns(&cols, None));
                 }
                 Ok((cols, vec![ExprCollation::none(); w], rows))
             }
@@ -1198,7 +551,7 @@ impl<'a> QueryExec<'a> {
                     chain[0].1,
                     outer_scopes,
                     depth + 1,
-                    branch_names.as_deref_mut(),
+                    branches.as_deref_mut(),
                 )?;
                 let env = self.make_env();
                 let mut mem = self.make_mem_guard();
@@ -1209,7 +562,7 @@ impl<'a> QueryExec<'a> {
                         branch,
                         outer_scopes,
                         depth + 1,
-                        branch_names.as_deref_mut(),
+                        branches.as_deref_mut(),
                     )?;
                     if lcols.len() != rcols.len() {
                         return Err(SqlError::runtime(format!(
@@ -1623,6 +976,16 @@ impl<'a> QueryExec<'a> {
                         )? {
                             where_enforced = planned.where_enforced;
                             planned.rel
+                        } else if let Some(rel) = self.try_filtered_cte(
+                            from_src,
+                            core.where_clause.as_ref(),
+                            outer_scopes,
+                            &env,
+                            row_cap,
+                        )? {
+                            where_enforced = true;
+                            where_validated = true;
+                            rel
                         } else if let Some(rel) = self.try_filtered_scan(
                             from_src,
                             core.where_clause.as_ref(),
@@ -1640,7 +1003,10 @@ impl<'a> QueryExec<'a> {
                                 from_src,
                                 core.where_clause.as_ref(),
                                 true,
-                                order_limit_ctx,
+                                order_limit_ctx.or_else(|| {
+                                    let cap = row_cap.filter(|_| core.where_clause.is_none())?;
+                                    Some((core, None, cap))
+                                }),
                                 table_needed_names.as_deref(),
                                 outer_scopes,
                                 self.query_depth,
@@ -4431,25 +3797,7 @@ impl<'a> QueryExec<'a> {
         let needed = Self::needed_column_indices(&tmeta, needed_col_names);
         let (mut rel, slots) = Self::table_relation(&tmeta, alias, needed_col_names);
 
-        let mut compiled = if outer_scopes.is_empty() {
-            CompiledRowPred::try_compile(
-                where_expr,
-                &rel.columns,
-                &rel.using_hidden,
-                &rel.source_ids,
-                env,
-            )?
-        } else {
-            None
-        };
-        if compiled.as_ref().is_none_or(CompiledRowPred::has_subquery) {
-            let mut scopes = outer_scopes.to_vec();
-            let mut sc = EvalScope::simple(&rel.columns, &[]);
-            sc.hidden_unqualified = Some(&rel.using_hidden);
-            sc.source_ids = Some(&rel.source_ids);
-            scopes.push(sc);
-            self.validate_expr_and_subqueries(where_expr, &scopes)?;
-        }
+        let mut compiled = self.row_filter(&rel, where_expr, outer_scopes, env)?;
         let hint = if ft.not_indexed {
             TableScanHint::FullScan
         } else {
@@ -4474,7 +3822,6 @@ impl<'a> QueryExec<'a> {
         if cap.get() == 0 {
             return Ok(Some(rel));
         }
-        let encoding = self.options.collations.encoding();
         let mut with_rowid: Vec<SqlValue> = Vec::new();
         let mut visit = |rowid: Option<i64>, vals: &[SqlValue]| -> SqlResult<bool> {
             self.charge_steps(1)?;
@@ -4487,24 +3834,7 @@ impl<'a> QueryExec<'a> {
                 with_rowid.extend(std::iter::repeat_n(rid, slots));
                 &with_rowid
             };
-            let keep = if let Some(pred) = &mut compiled {
-                pred.eval_row(row, env)?
-            } else {
-                let mut sc = EvalScope::simple(&rel.columns, row);
-                sc.hidden_unqualified = Some(&rel.using_hidden);
-                sc.source_ids = Some(&rel.source_ids);
-                let v = match outer_scopes {
-                    [] => eval_expr(where_expr, &[sc], env)?,
-                    [o] => eval_expr(where_expr, &[o.clone(), sc], env)?,
-                    _ => {
-                        let mut scopes = outer_scopes.to_vec();
-                        scopes.push(sc);
-                        eval_expr(where_expr, &scopes, env)?
-                    }
-                };
-                xdb_core::value::boolean_value_enc(&v, false, encoding)
-            };
-            if keep {
+            if self.keep_row(&rel, &mut compiled, where_expr, row, outer_scopes, env)? {
                 rows.push(row.to_vec());
             }
             Ok(rows.len() < cap.get())
@@ -4530,6 +3860,66 @@ impl<'a> QueryExec<'a> {
         }
         rel.rows = rows;
         Ok(Some(rel))
+    }
+
+    /// Check `where_expr` against the columns of `rel` and compile it if it is simple enough, for
+    /// use with [`Self::keep_row`].
+    fn row_filter<'e, 'env>(
+        &self,
+        rel: &Relation,
+        where_expr: &'e Expr,
+        outer_scopes: &[EvalScope<'_>],
+        env: &EvalEnv<'env>,
+    ) -> SqlResult<Option<CompiledRowPred<'e, 'env>>> {
+        let compiled = if outer_scopes.is_empty() {
+            CompiledRowPred::try_compile(
+                where_expr,
+                &rel.columns,
+                &rel.using_hidden,
+                &rel.source_ids,
+                env,
+            )?
+        } else {
+            None
+        };
+        if compiled.as_ref().is_none_or(CompiledRowPred::has_subquery) {
+            let mut scopes = outer_scopes.to_vec();
+            let mut sc = EvalScope::simple(&rel.columns, &[]);
+            sc.hidden_unqualified = Some(&rel.using_hidden);
+            sc.source_ids = Some(&rel.source_ids);
+            scopes.push(sc);
+            self.validate_expr_and_subqueries(where_expr, &scopes)?;
+        }
+        Ok(compiled)
+    }
+
+    /// Does `row` of `rel` pass `where_expr`?
+    fn keep_row<'env>(
+        &self,
+        rel: &Relation,
+        compiled: &mut Option<CompiledRowPred<'_, 'env>>,
+        where_expr: &Expr,
+        row: &[SqlValue],
+        outer_scopes: &[EvalScope<'_>],
+        env: &EvalEnv<'env>,
+    ) -> SqlResult<bool> {
+        if let Some(pred) = compiled {
+            return pred.eval_row(row, env);
+        }
+        let mut sc = EvalScope::simple(&rel.columns, row);
+        sc.hidden_unqualified = Some(&rel.using_hidden);
+        sc.source_ids = Some(&rel.source_ids);
+        let v = match outer_scopes {
+            [] => eval_expr(where_expr, &[sc], env)?,
+            [o] => eval_expr(where_expr, &[o.clone(), sc], env)?,
+            _ => {
+                let mut scopes = outer_scopes.to_vec();
+                scopes.push(sc);
+                eval_expr(where_expr, &scopes, env)?
+            }
+        };
+        let encoding = self.options.collations.encoding();
+        Ok(xdb_core::value::boolean_value_enc(&v, false, encoding))
     }
 
     fn needed_column_indices(
@@ -4645,6 +4035,9 @@ impl<'a> QueryExec<'a> {
         depth: usize,
     ) -> SqlResult<Relation> {
         self.check_depth(depth)?;
+        // Rows of `source` that will be looked at, if fewer than all.
+        let row_cap =
+            order_limit_ctx.and_then(|(_, order_by, k)| order_by.is_none().then_some(k));
         match source {
             FromSource::Table(ft) => {
                 let schema = ft.schema.as_ref().map(|n| n.name.as_str());
@@ -4659,39 +4052,7 @@ impl<'a> QueryExec<'a> {
                                 idx_name.name
                             )));
                         }
-                        let columns: Vec<ScopeColumn> = cte
-                            .columns
-                            .iter()
-                            .map(|c| ScopeColumn {
-                                table: Some(alias.clone()),
-                                name: c.name.clone(),
-                                affinity: c.affinity,
-                                collation: c.collation.clone(),
-                                is_rowid_alias: false,
-                            })
-                            .collect();
-                        let star_hidden = vec![false; columns.len()];
-                        let using_hidden = vec![false; columns.len()];
-                        let source_ids = vec![0u32; columns.len()];
-                        let rows = if self.validate_only {
-                            Vec::new()
-                        } else if let Some(m) = self.options.meter.as_deref() {
-                            m.charge_steps((cte.rows.len() as u64).max(1))?;
-                            let bytes: u64 = cte.rows.iter().map(|r| estimate_row_bytes(r)).sum();
-                            m.reserve_memory(bytes)?;
-                            let cloned = cte.rows.clone();
-                            m.release_memory(bytes);
-                            cloned
-                        } else {
-                            cte.rows.clone()
-                        };
-                        return Ok(Relation {
-                            columns,
-                            star_hidden,
-                            using_hidden,
-                            source_ids,
-                            rows,
-                        });
+                        return self.cte_relation(cte, &alias, row_cap);
                     }
                 }
 
@@ -4797,7 +4158,8 @@ impl<'a> QueryExec<'a> {
                             "RAISE() may only be used within a trigger-program",
                         ));
                     }
-                    let (mut vcols, vrows) = view_runner.execute_select_stmt(&view_select, &[])?;
+                    let (mut vcols, _, vrows) =
+                        view_runner.execute_select_stmt_capped(&view_select, &[], row_cap)?;
                     if let Some(ref explicit_names) = vmeta.columns {
                         if explicit_names.len() != vcols.len() {
                             return Err(SqlError::runtime(format!(
@@ -4895,11 +4257,7 @@ impl<'a> QueryExec<'a> {
                     return Ok(relation_from_tvf(&alias, tvf));
                 }
                 let lower = ff.name.name.to_ascii_lowercase();
-                let row_cap = if self.validate_only {
-                    Some(0)
-                } else {
-                    order_limit_ctx.and_then(|(_, ob, k)| ob.is_none().then_some(k))
-                };
+                let row_cap = if self.validate_only { Some(0) } else { row_cap };
                 if let Some(mut tvf) =
                     call_builtin_tvf_with_limit(&lower, &arg_vals, &env.fn_ctx, row_cap)?
                 {
@@ -4914,7 +4272,8 @@ impl<'a> QueryExec<'a> {
                 )))
             }
             FromSource::Subquery(fs) => {
-                let (mut cols, rows) = self.execute_select_stmt(&fs.select, outer_scopes)?;
+                let (mut cols, _, rows) =
+                    self.execute_select_stmt_capped(&fs.select, outer_scopes, row_cap)?;
                 let alias = fs.alias.as_ref().map(|n| n.name.clone());
                 for c in &mut cols {
                     c.table = alias.clone();
@@ -8055,7 +7414,7 @@ impl<'a> QueryExec<'a> {
         out_cols: &[ScopeColumn],
         mut rows: Vec<Vec<SqlValue>>,
         order_ctx: Option<&OrderEvalContext>,
-        compound_col_aliases: Option<&[CompoundBranchNames]>,
+        compound: Option<&[Vec<CompoundColumn<'_>>]>,
         order_by: Option<&[OrderingTerm]>,
         order_by_all: Option<&OrderByAll>,
         limit: Option<&LimitClause>,
@@ -8124,36 +7483,16 @@ impl<'a> QueryExec<'a> {
                         let cname = ov_coll.unwrap_or(&out_cols[ord - 1].collation);
                         term_colls.push(env.lookup_collation(cname)?);
                         term_plans.push(OrderTermPlan::OutCol(ord - 1));
-                    } else if let Some(c_aliases) = compound_col_aliases {
-                        // SQLite compound SELECT `ORDER BY`: each non-ordinal term MUST match
-                        // an output column name or bare qualified `table.col` source from any
-                        // branch of the compound with optional `COLLATE`; arbitrary expressions
-                        // like `ORDER BY x + 1` or unmatched qualifiers are rejected.
-                        let (col_ref, ov_coll) = if let Expr::Column(c) = coll_walk {
-                            let ov = if let Expr::Collate { collation, .. } = &term.expr {
-                                Some(collation.name.as_str())
-                            } else {
-                                None
-                            };
-                            (c, ov)
-                        } else {
+                    } else if let Some(branches) = compound {
+                        let Some(pos) = resolve_compound_order_term(&term.expr, branches) else {
                             return Err(SqlError::runtime(format!(
                                 "{} ORDER BY term does not match any column in the result set",
                                 ordinal_label(tidx + 1)
                             )));
                         };
-                        let pos = resolve_compound_order_col(
-                            col_ref.schema.as_ref().map(|s| s.name.as_str()),
-                            col_ref.table.as_ref().map(|t| t.name.as_str()),
-                            col_ref.column.name.as_str(),
-                            out_cols,
-                            c_aliases,
-                        );
-                        let Some(pos) = pos else {
-                            return Err(SqlError::runtime(format!(
-                                "{} ORDER BY term does not match any column in the result set",
-                                ordinal_label(tidx + 1)
-                            )));
+                        let ov_coll = match &term.expr {
+                            Expr::Collate { collation, .. } => Some(collation.name.as_str()),
+                            _ => None,
                         };
                         let cname = ov_coll.unwrap_or(&out_cols[pos].collation);
                         term_colls.push(env.lookup_collation(cname)?);
@@ -8278,7 +7617,7 @@ impl<'a> QueryExec<'a> {
                 let will_skip_sort = matches!(lim_eval, Some((count, _)) if count == 0);
 
                 if will_skip_sort {
-                    if !rows.is_empty() && compound_col_aliases.is_none() {
+                    if !rows.is_empty() && compound.is_none() {
                         let dummy_row = vec![SqlValue::Null; out_cols.len()];
                         for (tidx, term) in terms.iter().enumerate() {
                             if !matches!(term_plans[tidx], OrderTermPlan::OutCol(_)) {
@@ -8297,7 +7636,7 @@ impl<'a> QueryExec<'a> {
                     return Ok(rows);
                 }
 
-                if rows.len() == 1 && compound_col_aliases.is_none() {
+                if rows.len() == 1 && compound.is_none() {
                     for (tidx, term) in terms.iter().enumerate() {
                         if !matches!(term_plans[tidx], OrderTermPlan::OutCol(_)) {
                             let _ = self.eval_order_term(
@@ -9229,17 +8568,7 @@ impl SubqueryRunner for QueryExec<'_> {
                         }
                     })
                     .collect();
-                let rows = if let Some(m) = self.options.meter.as_deref() {
-                    m.charge_steps((cte.rows.len() as u64).max(1))?;
-                    let bytes: u64 = cte.rows.iter().map(|r| estimate_row_bytes(r)).sum();
-                    m.reserve_memory(bytes)?;
-                    let cloned = cte.rows.clone();
-                    m.release_memory(bytes);
-                    cloned
-                } else {
-                    cte.rows.clone()
-                };
-                return Ok((affs, colls, rows));
+                return Ok((affs, colls, self.cte_relation(cte, "", None)?.rows));
             }
         }
         let tmeta = self.catalog.get_table_arc(schema, table)?;
@@ -10131,34 +9460,6 @@ impl<'a> RowDedup<'a> {
     }
 }
 
-#[derive(Default)]
-struct CompoundBranchNames {
-    unqualified: Vec<String>,
-    qualified: Vec<(String, String)>,
-}
-
-impl CompoundBranchNames {
-    fn push_unqualified(&mut self, name: String) {
-        if !self
-            .unqualified
-            .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(&name))
-        {
-            self.unqualified.push(name);
-        }
-    }
-
-    fn push_qualified(&mut self, table: String, col: String) {
-        if !self
-            .qualified
-            .iter()
-            .any(|(t, c)| t.eq_ignore_ascii_case(&table) && c.eq_ignore_ascii_case(&col))
-        {
-            self.qualified.push((table, col));
-        }
-    }
-}
-
 fn single_from_source_alias(from: Option<&FromSource>) -> Option<&str> {
     match from? {
         FromSource::Table(ft) => {
@@ -10177,76 +9478,91 @@ fn single_from_source_alias(from: Option<&FromSource>) -> Option<&str> {
     }
 }
 
-fn extract_bare_col_source(expr: &Expr, single_tbl: Option<&str>) -> Option<(String, String)> {
-    let mut cur = expr;
-    while let Expr::Collate { operand, .. } = cur {
-        cur = operand;
-    }
-    let Expr::Column(c) = cur else {
-        return None;
-    };
-    let tbl = c
-        .table
-        .as_ref()
-        .map(|t| t.name.as_str())
-        .or(single_tbl)?;
-    Some((tbl.to_string(), c.column.name.clone()))
+/// One result column of one `SELECT` in a compound, as its `ORDER BY` may refer to it.
+struct CompoundColumn<'s> {
+    alias: Option<String>,
+    /// Table (if known) and name of a column selected as is.
+    source: Option<(Option<String>, String)>,
+    /// The expression without `COLLATE`, unless it came from a `*`.
+    expr: Option<&'s Expr>,
 }
 
-fn record_compound_branch_names(
-    branch_names: &mut Vec<CompoundBranchNames>,
-    cols: &[ScopeColumn],
-    core: Option<&SelectCore>,
-) {
-    if branch_names.len() < cols.len() {
-        branch_names.resize_with(cols.len(), CompoundBranchNames::default);
+fn strip_collate(mut expr: &Expr) -> &Expr {
+    while let Expr::Collate { operand, .. } = expr {
+        expr = operand;
     }
+    expr
+}
+
+/// Describe the results `cols` of one `SELECT` in a compound; `core` is `None` for `VALUES`.
+fn compound_columns<'s>(
+    cols: &[ScopeColumn],
+    core: Option<&'s SelectCore>,
+) -> Vec<CompoundColumn<'s>> {
     let single_tbl = core.and_then(|c| single_from_source_alias(c.from.as_ref()));
-    let has_1to1_exprs = core.is_some_and(|c| c.columns.len() == cols.len());
-    for (i, c) in cols.iter().enumerate() {
-        branch_names[i].push_unqualified(c.name.clone());
-        if let Some(ref tbl) = c.table {
-            branch_names[i].push_qualified(tbl.clone(), c.name.clone());
-        } else if has_1to1_exprs {
-            if let Some(ResultColumn::Expr(re)) = core.and_then(|cr| cr.columns.get(i)) {
-                if let Some((t, col)) = extract_bare_col_source(&re.expr, single_tbl) {
-                    branch_names[i].push_qualified(t, col);
+    let exprs = core.map(|c| c.columns.as_slice()).filter(|c| {
+        c.len() == cols.len() && c.iter().all(|rc| matches!(rc, ResultColumn::Expr(_)))
+    });
+    cols.iter()
+        .enumerate()
+        .map(|(i, col)| match exprs.map(|e| &e[i]) {
+            Some(ResultColumn::Expr(re)) => {
+                let expr = strip_collate(&re.expr);
+                CompoundColumn {
+                    alias: re.alias.as_ref().map(|a| a.name.clone()),
+                    source: match expr {
+                        Expr::Column(c) => Some((
+                            c.table.as_ref().map(|t| t.name.as_str()).or(single_tbl).map(str::to_string),
+                            c.column.name.clone(),
+                        )),
+                        _ => None,
+                    },
+                    expr: Some(expr),
                 }
             }
-        }
-    }
+            _ => CompoundColumn {
+                alias: col.table.is_none().then(|| col.name.clone()),
+                source: col.table.is_some().then(|| (col.table.clone(), col.name.clone())),
+                expr: None,
+            },
+        })
+        .collect()
 }
 
-fn resolve_compound_order_col(
-    schema: Option<&str>,
-    table: Option<&str>,
-    col_name: &str,
-    out_cols: &[ScopeColumn],
-    branch_names: &[CompoundBranchNames],
+/// Which result an `ORDER BY` term of a compound means: the first `SELECT`, from the left, that
+/// has it as an alias or else as an expression decides (`resolveCompoundOrderBy`).
+fn resolve_compound_order_term(
+    term: &Expr,
+    branches: &[Vec<CompoundColumn<'_>>],
 ) -> Option<usize> {
-    if let Some(tbl) = table {
-        if schema.is_some_and(|s| !s.eq_ignore_ascii_case("main")) {
-            return None;
-        }
-        return branch_names.iter().position(|bn| {
-            bn.qualified
-                .iter()
-                .any(|(t, c)| t.eq_ignore_ascii_case(tbl) && c.eq_ignore_ascii_case(col_name))
+    let term = strip_collate(term);
+    let Expr::Column(c) = term else {
+        return branches.iter().find_map(|cols| {
+            cols.iter()
+                .position(|col| col.expr.is_some_and(|e| crate::eval::expr_structural_eq_ci(e, term)))
         });
-    }
-    if schema.is_some() {
+    };
+    if !is_valid_schema_name(c.schema.as_ref().map(|s| s.name.as_str())) {
         return None;
     }
-    out_cols
-        .iter()
-        .position(|c| c.name.eq_ignore_ascii_case(col_name))
-        .or_else(|| {
-            branch_names.iter().position(|bn| {
-                bn.unqualified
-                    .iter()
-                    .any(|n| n.eq_ignore_ascii_case(col_name))
+    let name = c.column.name.as_str();
+    branches.iter().find_map(|cols| {
+        let alias = || {
+            cols.iter()
+                .position(|col| col.alias.as_ref().is_some_and(|a| a.eq_ignore_ascii_case(name)))
+        };
+        let source = || {
+            cols.iter().position(|col| {
+                col.source.as_ref().is_some_and(|(table, column)| {
+                    column.eq_ignore_ascii_case(name)
+                        && c.table.as_ref().is_none_or(|want| {
+                            table.as_ref().is_some_and(|t| t.eq_ignore_ascii_case(&want.name))
+                        })
+                })
             })
-        })
+        };
+        c.table.is_none().then(alias).flatten().or_else(source)
+    })
 }
 
 fn collect_referenced_window_names(
@@ -11582,7 +10898,7 @@ fn select_stmt_is_uncorrelated(
     stmt: &SelectStmt,
     outer_scopes: &[EvalScope<'_>],
     catalog: &dyn SqlCatalog,
-    ctes: &HashMap<String, Arc<CteTable>>,
+    ctes: &CteMap<'_>,
     options: &QueryOptions,
 ) -> bool {
     select_stmt_is_uncorrelated_depth(stmt, outer_scopes, catalog, ctes, options, 0)
@@ -11592,7 +10908,7 @@ fn select_stmt_is_uncorrelated_depth(
     stmt: &SelectStmt,
     outer_scopes: &[EvalScope<'_>],
     catalog: &dyn SqlCatalog,
-    ctes: &HashMap<String, Arc<CteTable>>,
+    ctes: &CteMap<'_>,
     options: &QueryOptions,
     view_depth: usize,
 ) -> bool {
@@ -11663,7 +10979,7 @@ fn select_body_is_uncorrelated_depth(
     body: &SelectBody,
     outer_scopes: &[EvalScope<'_>],
     catalog: &dyn SqlCatalog,
-    ctes: &HashMap<String, Arc<CteTable>>,
+    ctes: &CteMap<'_>,
     options: &QueryOptions,
     view_depth: usize,
 ) -> bool {
@@ -11796,7 +11112,7 @@ fn window_spec_is_uncorrelated_depth(
     inner_tables: &[(String, HashSet<String>)],
     outer_scopes: &[EvalScope<'_>],
     catalog: &dyn SqlCatalog,
-    ctes: &HashMap<String, Arc<CteTable>>,
+    ctes: &CteMap<'_>,
     options: &QueryOptions,
     view_depth: usize,
 ) -> bool {
@@ -11877,7 +11193,7 @@ fn view_is_deterministic(
 fn collect_inner_table_cols(
     src: &FromSource,
     catalog: &dyn SqlCatalog,
-    ctes: &HashMap<String, Arc<CteTable>>,
+    ctes: &CteMap<'_>,
     out: &mut Vec<(String, HashSet<String>)>,
 ) {
     match src {
@@ -11939,7 +11255,7 @@ fn from_source_is_uncorrelated(
     src: &FromSource,
     outer_scopes: &[EvalScope<'_>],
     catalog: &dyn SqlCatalog,
-    ctes: &HashMap<String, Arc<CteTable>>,
+    ctes: &CteMap<'_>,
     options: &QueryOptions,
     view_depth: usize,
 ) -> bool {
@@ -12058,7 +11374,7 @@ fn expr_is_uncorrelated_depth(
     inner_tables: &[(String, HashSet<String>)],
     outer_scopes: &[EvalScope<'_>],
     catalog: &dyn SqlCatalog,
-    ctes: &HashMap<String, Arc<CteTable>>,
+    ctes: &CteMap<'_>,
     options: &QueryOptions,
     view_depth: usize,
 ) -> bool {

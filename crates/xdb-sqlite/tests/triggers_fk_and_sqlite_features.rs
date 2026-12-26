@@ -4754,7 +4754,7 @@ fn audit4_sql_engine_eqp_utf16_json_and_printf() {
         .query("SELECT 1 FROM (SELECT 'not json' AS a) ORDER BY json(a) LIMIT 1 OFFSET 10")
         .is_err());
 
-    // S3 #13: Recursive CTE ORDER BY resolves base/recursive column names and rejects expressions!
+    // S3 #13: Recursive CTE ORDER BY resolves base/recursive column names and rejects others!
     assert_rows_eq(
         &conn
             .query(
@@ -4771,9 +4771,19 @@ fn audit4_sql_engine_eqp_utf16_json_and_printf() {
     );
     assert!(conn
         .query(
-            "WITH RECURSIVE r(a) AS (SELECT 1 UNION ALL SELECT a + 1 FROM r WHERE a < 3 ORDER BY a + 1) SELECT a FROM r",
+            "WITH RECURSIVE r(a) AS (SELECT 1 UNION ALL SELECT a + 1 FROM r WHERE a < 3 ORDER BY -a) SELECT a FROM r",
         )
         .is_err());
+    // An expression that is itself a result column is fine, as in SQLite.
+    assert_rows_eq(
+        &conn
+            .query(
+                "WITH RECURSIVE r(a) AS (SELECT 1 UNION ALL SELECT a + 1 FROM r WHERE a < 3 ORDER BY a + 1) SELECT a FROM r",
+            )
+            .unwrap()
+            .rows,
+        &[vec![i(1)], vec![i(2)], vec![i(3)]],
+    );
 
     // S3 #14: Deep 100-term UNION ALL executes and explains cleanly!
     let mut big_union = String::from("SELECT 1");

@@ -333,6 +333,10 @@ impl QueryParams {
     }
 }
 
+/// How long a recursive CTE may run when its rows are all needed. SQLite has no limit and would run
+/// out of memory; with a meter, its step and memory limits usually end the query first.
+pub const DEFAULT_MAX_CTE_ITERATIONS: usize = 2_000_000;
+
 /// Execution options for SQL queries.
 #[derive(Debug, Clone)]
 pub struct QueryOptions {
@@ -371,7 +375,7 @@ impl Default for QueryOptions {
             local_tz_offset_minutes: 0,
             dqs: false,
             case_sensitive_like: false,
-            max_cte_iterations: 100_000,
+            max_cte_iterations: DEFAULT_MAX_CTE_ITERATIONS,
             changes: 0,
             total_changes: 0,
             last_insert_rowid: 0,

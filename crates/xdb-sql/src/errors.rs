@@ -6,7 +6,7 @@ use xdb_core::ResourceLimitError;
 use xdb_parser::SqlParseError;
 
 /// Error returned while parsing, binding, planning, or executing SQL queries.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum SqlError {
     /// SQL syntax or dialect parse error.
     Parse(SqlParseError),

@@ -17,6 +17,7 @@ pub mod utf8;
 pub use catalog::{
     Bound, ColumnMeta, IndexMeta, MemoryCatalog, QueryOptions, QueryParams, QueryResult,
     RowOrder, ScannedRow, SqlCatalog, TableMeta, TableScanHint, ViewMeta,
+    DEFAULT_MAX_CTE_ITERATIONS,
 };
 pub use errors::{SqlError, SqlResult};
 pub use eval::{

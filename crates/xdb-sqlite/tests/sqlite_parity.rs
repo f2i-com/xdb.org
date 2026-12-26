@@ -327,6 +327,135 @@ fn ordered_limits_match_sqlite() {
     check(&setup, &cases, None);
 }
 
+/// Each queued row goes through every recursive term before the next one, and a reader that stops early ends an endless recursion.
+#[test]
+fn recursive_rows_come_in_sqlite_order() {
+    let setup = [
+        r#"CREATE TABLE e(id INTEGER PRIMARY KEY, p INT, n TEXT COLLATE NOCASE)"#,
+        r#"CREATE INDEX ep ON e(p)"#,
+        r#"INSERT INTO e VALUES(1,NULL,'r'),(2,3,'a'),(3,1,'b'),(4,1,'c'),(5,4,'d'),(6,3,'e'),(7,4,'f'),(8,2,'g'),(9,5,'h'),(10,2,'i'),(11,3,'j')"#,
+        r#"CREATE VIEW naturals AS WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c) SELECT i FROM c"#,
+    ];
+    let cases = [
+        (
+            r#"WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i*2 FROM c WHERE i<20 UNION ALL SELECT i*2+1 FROM c WHERE i<20 LIMIT 12) SELECT i FROM c"#,
+            r#"1; 10; 11; 12; 2; 3; 4; 5; 6; 7; 8; 9"#,
+        ),
+        (
+            r#"WITH RECURSIVE c(i) AS (SELECT 1 UNION SELECT i*2%11 FROM c UNION SELECT (i*3+1)%11 FROM c) SELECT group_concat(i) FROM c"#,
+            r#"'1,2,4,7,8,3,0,5,6,10,9'"#,
+        ),
+        (
+            r#"WITH RECURSIVE c(i,n) AS (SELECT id,n FROM e WHERE p IS NULL UNION ALL SELECT e.id,e.n FROM e JOIN c ON e.p=c.i) SELECT group_concat(i) FROM c"#,
+            r#"'1,3,4,2,6,11,5,7,8,10,9'"#,
+        ),
+        (
+            r#"WITH RECURSIVE c(i,n) AS (SELECT id,n FROM e WHERE p IS NULL UNION ALL SELECT e.id,e.n FROM c JOIN e ON e.p=c.i LIMIT 6) SELECT i FROM c"#,
+            r#"1; 11; 2; 3; 4; 6"#,
+        ),
+        (
+            r#"WITH RECURSIVE c(i,d) AS (SELECT id,0 FROM e WHERE id<4 UNION ALL SELECT e.id,d+1 FROM c LEFT JOIN e ON e.p=c.i WHERE d<2) SELECT group_concat(coalesce(i,'-')||d) FROM c"#,
+            r#"'10,20,30,31,41,81,101,21,61,111,22,62,112,52,72,-2,-2,82,102,-2,-2'"#,
+        ),
+        (
+            r#"WITH RECURSIVE c(i,d) AS (SELECT 1,0 UNION ALL SELECT e.id,d+1 FROM e JOIN c ON e.p=c.i UNION ALL SELECT i+100,9 FROM c WHERE d=1) SELECT group_concat(i) FROM c"#,
+            r#"'1,3,4,2,6,11,103,5,7,104,8,10,9'"#,
+        ),
+        (
+            r#"WITH RECURSIVE c(i,d) AS (SELECT 1,0 UNION ALL SELECT e.id,d+1 FROM e JOIN c ON e.p=c.i ORDER BY 2 DESC) SELECT group_concat(i) FROM c"#,
+            r#"'1,3,2,8,10,6,11,4,5,9,7'"#,
+        ),
+        (
+            r#"WITH RECURSIVE c(t,d) AS (SELECT 'a',0 UNION SELECT n,1 FROM e JOIN c ON e.id<4 AND d=0 UNION SELECT upper(t),d FROM c) SELECT t,d FROM c"#,
+            r#"'a',0; 'a',1; 'b',1; 'r',1"#,
+        ),
+        (
+            r#"WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c) SELECT i FROM c LIMIT 3"#,
+            r#"1; 2; 3"#,
+        ),
+        (
+            r#"WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c) SELECT i*2 FROM c WHERE i%3=0 LIMIT 2 OFFSET 1"#,
+            r#"12; 18"#,
+        ),
+        (
+            r#"WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c) SELECT EXISTS(SELECT 1 FROM c WHERE i>50)"#,
+            r#"1"#,
+        ),
+        (
+            r#"WITH RECURSIVE c(i) AS (SELECT 5 UNION ALL SELECT i+1 FROM c ORDER BY 1 DESC) SELECT i FROM (SELECT i FROM c) LIMIT 3"#,
+            r#"5; 6; 7"#,
+        ),
+        (
+            r#"WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c) SELECT 7"#,
+            r#"7"#,
+        ),
+        (r#"SELECT i FROM naturals LIMIT 2"#, r#"1; 2"#),
+        (
+            r#"WITH RECURSIVE c(i) AS (VALUES(1),(2),(3) UNION ALL SELECT i+3 FROM c LIMIT 2) SELECT i FROM c"#,
+            r#"1; 2"#,
+        ),
+        (
+            r#"WITH RECURSIVE c(i) AS (VALUES(1),(2),(3) UNION ALL SELECT i+3 FROM c LIMIT 3 OFFSET 2) SELECT i FROM c"#,
+            r#"3; 4; 5"#,
+        ),
+        (
+            r#"WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c LIMIT 150000) SELECT count(*), max(i) FROM c"#,
+            r#"150000,150000"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
+/// `ORDER BY` of a compound: aliases first, then expressions, `SELECT` by `SELECT`.
+#[test]
+fn compound_order_by_uses_the_leftmost_select_that_matches() {
+    let setup = [
+        r#"CREATE TABLE x(a INT, b INT, c TEXT)"#,
+        r#"INSERT INTO x VALUES(1,9,'q'),(2,8,'p'),(3,7,'o')"#,
+        r#"CREATE TABLE y(b INT, a INT, z TEXT)"#,
+        r#"INSERT INTO y VALUES(5,6,'r'),(4,1,'s')"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT 1,a FROM x UNION ALL SELECT y.b AS a,a AS q FROM y ORDER BY b"#,
+            r#"1,1; 1,2; 1,3; 4,1; 5,6"#,
+        ),
+        (
+            r#"SELECT a AS b,b AS a FROM x UNION ALL SELECT a,b FROM y ORDER BY a"#,
+            r#"1,4; 6,5; 3,7; 2,8; 1,9"#,
+        ),
+        (
+            r#"SELECT 1,a FROM x UNION ALL SELECT a+1,b FROM y ORDER BY a+1"#,
+            r#"1,1; 1,2; 1,3; 2,4; 7,5"#,
+        ),
+        (
+            r#"SELECT 1,x.a FROM x UNION ALL SELECT a,2 FROM y ORDER BY a"#,
+            r#"1,1; 1,2; 6,2; 1,2; 1,3"#,
+        ),
+        (
+            r#"SELECT a,b FROM x UNION ALL SELECT y.b,y.a FROM y ORDER BY y.a"#,
+            r#"4,1; 5,6; 3,7; 2,8; 1,9"#,
+        ),
+        (
+            r#"SELECT a,b FROM x UNION ALL SELECT a,b FROM y ORDER BY a+1"#,
+            r#"error: 1st ORDER BY term does not match any column in the result set"#,
+        ),
+        (
+            r#"SELECT b,count(*) FROM x GROUP BY b UNION ALL SELECT a,b FROM y ORDER BY count(*) DESC,1"#,
+            r#"6,5; 1,4; 7,1; 8,1; 9,1"#,
+        ),
+        (
+            r#"SELECT * FROM x UNION ALL SELECT b,a,z FROM y ORDER BY z DESC"#,
+            r#"4,1,'s'; 5,6,'r'; 1,9,'q'; 2,8,'p'; 3,7,'o'"#,
+        ),
+        (
+            r#"SELECT a,b FROM x UNION ALL SELECT a,b FROM y ORDER BY nope"#,
+            r#"error: 1st ORDER BY term does not match any column in the result set"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
 /// A real column wins over a result alias of the same name.
 #[test]
 fn where_can_use_result_aliases_like_sqlite() {
@@ -878,4 +1007,32 @@ fn seeded_decimals_are_stored_as_numbers() {
         ),
         "1,1.5,'real','real'; 2,-0.125,'real','null'"
     );
+}
+
+/// SQLite would run until it is out of memory.
+#[test]
+fn endless_recursion_ends_in_an_error() {
+    let conn = SqliteConnection::open_in_memory(ConnectionOptions::default()).unwrap();
+    let unmetered =
+        "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT 1 FROM c) SELECT count(*) FROM c";
+    let err = conn.query(unmetered).unwrap_err().to_string();
+    assert!(err.contains("iteration limit"), "{err}");
+    let limits = ResourceLimits {
+        max_steps: Some(100_000),
+        ..ResourceLimits::default()
+    };
+    let opts = ConnectionOptions {
+        meter: Some(Arc::new(BudgetMeter::new(limits))),
+        ..ConnectionOptions::default()
+    };
+    let conn = SqliteConnection::open_in_memory(opts).unwrap();
+    let endless = "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c)";
+    // Reading three rows must not run the recursion to the limit first.
+    let few = conn
+        .query(&format!("{endless} SELECT i FROM c LIMIT 3"))
+        .unwrap();
+    assert_eq!(few.rows.len(), 3);
+    assert!(conn
+        .query(&format!("{endless} SELECT count(*) FROM c"))
+        .is_err());
 }
