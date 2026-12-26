@@ -1,0 +1,1018 @@
+//! `WHERE` conditions compiled for testing many rows.
+
+use std::cell::OnceCell;
+use std::cmp::Ordering;
+use std::rc::Rc;
+
+use xdb_core::value::{
+    apply_affinity, apply_comparison_affinity, boolean_value_enc, compare_op, comparison_affinity,
+    comparison_collation_name, in_affinity, integer_literal_value, mem_compare,
+    real_literal_value, Collation, CompareOp, OperandCollation,
+};
+use xdb_core::{Affinity, SqlValue};
+use xdb_parser::{BinaryOp, Expr, LikeOperator, NumberLiteral, SelectStmt, UnaryOp};
+
+use super::{
+    build_1col_lookup_from_vals, eval_expr, is_valid_schema_name, EvalEnv, EvalScope,
+    ExprCollation, InLookupIndex, ScopeColumn, SortedInLookup,
+};
+use crate::catalog::QueryOptions;
+use crate::errors::{SqlError, SqlResult};
+use crate::functions::{
+    like_values, CompareInfo, GLOB_INFO, LIKE_CASE_SENSITIVE_INFO, LIKE_INFO,
+};
+
+/// A `WHERE` condition prepared for testing many rows.
+///
+/// Columns are looked up and constants converted once. Whatever has no form of its own is evaluated
+/// by [`eval_expr`]; only conditions with (most) subqueries, aggregates or row values are not
+/// compiled at all.
+pub(crate) struct CompiledRowPred<'ast, 'env>(CompiledRowPredKind<'ast, 'env>);
+
+enum CompiledRowPredKind<'ast, 'env> {
+    And(Vec<CompiledRowPredKind<'ast, 'env>>),
+    Or(Vec<CompiledRowPredKind<'ast, 'env>>),
+    ColCmpInt {
+        col: usize,
+        aff: Affinity,
+        coll: Option<&'env Collation>,
+        op: CompareOp,
+        rhs: i64,
+    },
+    ColBetweenInt {
+        col: usize,
+        aff: Affinity,
+        coll: Option<&'env Collation>,
+        not: bool,
+        low: i64,
+        high: i64,
+    },
+    ColCmp {
+        by: ColComparison<'env>,
+        op: CompareOp,
+        rhs: SqlValue,
+    },
+    ColBetween {
+        by: ColComparison<'env>,
+        not: bool,
+        low: SqlValue,
+        high: SqlValue,
+    },
+    ColInList {
+        by: ColComparison<'env>,
+        not: bool,
+        /// Without NULLs.
+        items: Vec<SqlValue>,
+        has_null: bool,
+        /// The items are sorted, and all integers or all text.
+        sorted: bool,
+    },
+    ColIsNull {
+        col: usize,
+        not: bool,
+    },
+    ColLike {
+        col: usize,
+        not: bool,
+        pattern: SqlValue,
+        escape: Option<SqlValue>,
+        info: CompareInfo,
+    },
+    ColInSelect {
+        col: usize,
+        not: bool,
+        state: Box<InSelectPredState<'ast, 'env>>,
+    },
+    Other {
+        expr: &'ast Expr,
+        shape: Rc<RowShape>,
+    },
+}
+
+/// How a column compares with constants.
+struct ColComparison<'env> {
+    col: usize,
+    aff: Affinity,
+    coll: Option<&'env Collation>,
+}
+
+impl ColComparison<'_> {
+    /// Convert a constant as far as that does not depend on the other operand.
+    fn prepare(&self, constant: SqlValue) -> SqlValue {
+        apply_comparison_affinity(SqlValue::Null, constant, Some(self.aff)).1
+    }
+
+    /// Compare two values that are not NULL. `rhs` comes from [`Self::prepare`].
+    #[inline]
+    fn cmp(&self, v: &SqlValue, rhs: &SqlValue) -> Ordering {
+        let is_number = |x: &SqlValue| matches!(x, SqlValue::Int(_) | SqlValue::Real(_));
+        let as_they_are = if self.aff >= Affinity::Numeric {
+            !v.is_text()
+        } else if self.aff == Affinity::Text {
+            !(is_number(v) && rhs.is_text() || v.is_text() && is_number(rhs))
+        } else {
+            true
+        };
+        if as_they_are {
+            return mem_compare(v, rhs, self.coll);
+        }
+        let (l, r) = apply_comparison_affinity(v.clone(), rhs.clone(), Some(self.aff));
+        mem_compare(&l, &r, self.coll)
+    }
+
+    /// `v <op> rhs`; `None` for NULL.
+    #[inline]
+    fn test(&self, op: CompareOp, v: &SqlValue, rhs: &SqlValue) -> Option<bool> {
+        let is_null = |x: &SqlValue| match x {
+            SqlValue::Null => true,
+            SqlValue::Real(r) => r.is_nan(),
+            _ => false,
+        };
+        if is_null(v) || is_null(rhs) {
+            return None;
+        }
+        let c = self.cmp(v, rhs);
+        Some(match op {
+            CompareOp::Eq | CompareOp::Is => c == Ordering::Equal,
+            CompareOp::Ne | CompareOp::IsNot => c != Ordering::Equal,
+            CompareOp::Lt => c == Ordering::Less,
+            CompareOp::Le => c != Ordering::Greater,
+            CompareOp::Gt => c == Ordering::Greater,
+            CompareOp::Ge => c != Ordering::Less,
+        })
+    }
+}
+
+/// The columns of the rows to test.
+struct RowShape {
+    columns: Vec<ScopeColumn>,
+    using_hidden: Vec<bool>,
+    source_ids: Vec<u32>,
+}
+
+struct Compiler<'c, 'e, 'env> {
+    columns: &'c [ScopeColumn],
+    using_hidden: &'c [bool],
+    source_ids: &'c [u32],
+    env: &'e EvalEnv<'env>,
+    shape: OnceCell<Rc<RowShape>>,
+}
+
+/// `IN` lists longer than this are searched by bisection if possible.
+const SMALL_IN_LIST: usize = 8;
+
+enum InSelectPredState<'ast, 'env> {
+    Pending {
+        select: &'ast SelectStmt,
+        col_aff: Affinity,
+        col_coll: Option<String>,
+    },
+    Empty,
+    ReadyIntBitset {
+        min: i64,
+        max: i64,
+        has_null: bool,
+        bits: Rc<[u64]>,
+        eff_aff: Affinity,
+        coll: Option<&'env Collation>,
+        lookup: Rc<SortedInLookup<'env>>,
+    },
+    Ready {
+        eff_aff: Affinity,
+        coll: Option<&'env Collation>,
+        lookup: Rc<SortedInLookup<'env>>,
+    },
+}
+
+/// The column `expr` names, if it is just that.
+fn resolve_pred_col(
+    expr: &Expr,
+    columns: &[ScopeColumn],
+    using_hidden: &[bool],
+    source_ids: &[u32],
+) -> Option<usize> {
+    let Expr::Column(c) = expr else {
+        return None;
+    };
+    if let Some(ref ws) = c.schema {
+        if !is_valid_schema_name(Some(ws.name.as_str())) {
+            return None;
+        }
+    }
+    let wt = c.table.as_ref().map(|n| n.name.as_str());
+    let wc = c.column.name.as_str();
+    let mut found: Option<usize> = None;
+    for (idx, col) in columns.iter().enumerate() {
+        if wt.is_none() && using_hidden.get(idx).copied().unwrap_or(false) {
+            continue;
+        }
+        if let Some(t) = wt {
+            if col.table.as_deref().is_none_or(|ct| !ct.eq_ignore_ascii_case(t)) {
+                continue;
+            }
+        }
+        if col.name.eq_ignore_ascii_case(wc) {
+            if let Some(prev) = found {
+                if columns[prev].is_rowid_alias && !col.is_rowid_alias {
+                    found = Some(idx);
+                } else if !columns[prev].is_rowid_alias && col.is_rowid_alias {
+                    // keep real column
+                } else {
+                    let same_source = source_ids
+                        .get(prev)
+                        .copied()
+                        .is_some_and(|a| source_ids.get(idx).copied() == Some(a));
+                    if !same_source {
+                        return None;
+                    }
+                }
+            } else {
+                found = Some(idx);
+            }
+        }
+    }
+    found
+}
+
+/// The value of a literal or parameter.
+fn constant(expr: &Expr, env: &EvalEnv<'_>) -> Option<SqlValue> {
+    let number = |n: &NumberLiteral, negative| {
+        if n.is_float {
+            Some(real_literal_value(n.text.as_bytes(), negative))
+        } else {
+            integer_literal_value(n.text.as_bytes(), negative)
+        }
+    };
+    match expr {
+        Expr::Null { .. } => Some(SqlValue::Null),
+        Expr::Boolean { value, .. } => Some(SqlValue::Int(i64::from(*value))),
+        Expr::Number(n) => number(n, false),
+        Expr::String(s) => Some(SqlValue::text(s.value.as_str())),
+        Expr::Blob(b) => Some(SqlValue::blob(b.value.clone())),
+        Expr::Variable(v) => Some(env.params.resolve(v.index, &v.text)),
+        Expr::Unary {
+            op: UnaryOp::Pos,
+            operand,
+            ..
+        } => constant(operand, env),
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            operand,
+            ..
+        } => match operand.as_ref() {
+            Expr::Number(n) => number(n, true),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Does `expr` depend on nothing but its row (and the connection)?
+fn is_row_local(expr: &Expr, options: &QueryOptions) -> bool {
+    let local = |e: &Expr| is_row_local(e, options);
+    match expr {
+        Expr::Null { .. }
+        | Expr::Boolean { .. }
+        | Expr::Number(_)
+        | Expr::String(_)
+        | Expr::Blob(_)
+        | Expr::Variable(_)
+        | Expr::CurrentTime { .. }
+        | Expr::Column(_) => true,
+        Expr::Unary { operand, .. }
+        | Expr::IsNull { operand, .. }
+        | Expr::Cast { operand, .. }
+        | Expr::Collate { operand, .. } => local(operand),
+        Expr::Binary { left, right, .. } => local(left) && local(right),
+        Expr::Like {
+            left,
+            right,
+            escape,
+            ..
+        } => local(left) && local(right) && escape.as_deref().is_none_or(local),
+        Expr::Between {
+            operand, low, high, ..
+        } => local(operand) && local(low) && local(high),
+        Expr::InList { operand, items, .. } => local(operand) && items.iter().all(local),
+        Expr::Case {
+            operand,
+            whens,
+            else_expr,
+            ..
+        } => {
+            operand.as_deref().is_none_or(local)
+                && whens.iter().all(|w| local(&w.when) && local(&w.then))
+                && else_expr.as_deref().is_none_or(local)
+        }
+        Expr::Function(f) => {
+            f.over.is_none()
+                && f.filter.is_none()
+                && f.order_by.is_none()
+                && f.quantifier.is_none()
+                && !f.star
+                && !options
+                    .functions
+                    .is_aggregate(&f.name.name, f.args.len(), f.star)
+                && f.args.iter().all(local)
+        }
+        _ => false,
+    }
+}
+
+fn pred_cmp_op(op: BinaryOp) -> Option<CompareOp> {
+    match op {
+        BinaryOp::Eq => Some(CompareOp::Eq),
+        BinaryOp::Ne => Some(CompareOp::Ne),
+        BinaryOp::Lt => Some(CompareOp::Lt),
+        BinaryOp::Le => Some(CompareOp::Le),
+        BinaryOp::Gt => Some(CompareOp::Gt),
+        BinaryOp::Ge => Some(CompareOp::Ge),
+        _ => None,
+    }
+}
+
+fn flip_compare_op(op: CompareOp) -> CompareOp {
+    match op {
+        CompareOp::Lt => CompareOp::Gt,
+        CompareOp::Le => CompareOp::Ge,
+        CompareOp::Gt => CompareOp::Lt,
+        CompareOp::Ge => CompareOp::Le,
+        other => other,
+    }
+}
+
+impl<'ast, 'env> CompiledRowPred<'ast, 'env> {
+    pub(crate) fn try_compile(
+        expr: &'ast Expr,
+        columns: &[ScopeColumn],
+        using_hidden: &[bool],
+        source_ids: &[u32],
+        env: &EvalEnv<'env>,
+    ) -> SqlResult<Option<Self>> {
+        let compiler = Compiler {
+            columns,
+            using_hidden,
+            source_ids,
+            env,
+            shape: OnceCell::new(),
+        };
+        compiler.compile(expr).map(|opt| opt.map(CompiledRowPred))
+    }
+
+    /// Compiling did not check all names in the condition; the caller has to.
+    #[inline]
+    pub(crate) fn needs_validation(&self) -> bool {
+        self.0.needs_validation()
+    }
+
+    #[inline]
+    pub(crate) fn eval_row(&mut self, values: &[SqlValue], env: &EvalEnv<'env>) -> SqlResult<bool> {
+        self.0.eval_row(values, env)
+    }
+
+    #[inline]
+    pub(crate) fn as_single_int_cmp(&self) -> Option<(usize, CompareOp, i64)> {
+        match self.0 {
+            CompiledRowPredKind::ColCmpInt {
+                col,
+                aff,
+                op,
+                rhs,
+                ..
+            } if aff != Affinity::Text && aff != Affinity::Real => Some((col, op, rhs)),
+            _ => None,
+        }
+    }
+}
+
+impl<'ast, 'env> CompiledRowPredKind<'ast, 'env> {
+    #[inline]
+    fn needs_validation(&self) -> bool {
+        match self {
+            CompiledRowPredKind::And(parts) | CompiledRowPredKind::Or(parts) => {
+                parts.iter().any(Self::needs_validation)
+            }
+            CompiledRowPredKind::ColInSelect { .. } | CompiledRowPredKind::Other { .. } => true,
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn eval_row(&mut self, values: &[SqlValue], env: &EvalEnv<'env>) -> SqlResult<bool> {
+        match self {
+            CompiledRowPredKind::And(parts) => {
+                for p in parts {
+                    if !p.eval_row(values, env)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            CompiledRowPredKind::Or(parts) => {
+                for p in parts {
+                    if p.eval_row(values, env)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            CompiledRowPredKind::ColCmp { by, op, rhs } => {
+                env.fn_ctx.charge_steps(1)?;
+                Ok(by.test(*op, &values[by.col], rhs) == Some(true))
+            }
+            CompiledRowPredKind::ColBetween { by, not, low, high } => {
+                env.fn_ctx.charge_steps(1)?;
+                let v = &values[by.col];
+                let lo_ok = by.test(CompareOp::Ge, v, low);
+                let hi_ok = by.test(CompareOp::Le, v, high);
+                Ok(if *not {
+                    lo_ok == Some(false) || hi_ok == Some(false)
+                } else {
+                    lo_ok == Some(true) && hi_ok == Some(true)
+                })
+            }
+            CompiledRowPredKind::ColInList {
+                by,
+                not,
+                items,
+                has_null,
+                sorted,
+            } => {
+                let v = &values[by.col];
+                if v.is_null() {
+                    env.fn_ctx.charge_steps(1)?;
+                    return Ok(false);
+                }
+                let bisect = *sorted
+                    && matches!(
+                        (v, &items[0]),
+                        (SqlValue::Int(_), SqlValue::Int(_))
+                            | (SqlValue::Text(_), SqlValue::Text(_))
+                    )
+                    && !(v.is_text() && by.aff >= Affinity::Numeric);
+                let found = if bisect {
+                    env.fn_ctx.charge_steps(1)?;
+                    items
+                        .binary_search_by(|item| mem_compare(item, v, by.coll))
+                        .is_ok()
+                } else {
+                    env.fn_ctx.charge_steps(1 + items.len() as u64 / 16)?;
+                    items.iter().any(|item| by.cmp(v, item) == Ordering::Equal)
+                };
+                Ok(if found { !*not } else { *not && !*has_null })
+            }
+            CompiledRowPredKind::ColIsNull { col, not } => {
+                env.fn_ctx.charge_steps(1)?;
+                Ok(values[*col].is_null() != *not)
+            }
+            CompiledRowPredKind::ColLike {
+                col,
+                not,
+                pattern,
+                escape,
+                info,
+            } => {
+                let v = &values[*col];
+                Ok(
+                    match like_values(pattern, v, escape.as_ref(), &env.fn_ctx, *info)? {
+                        SqlValue::Int(i) => (i != 0) != *not,
+                        _ => false,
+                    },
+                )
+            }
+            CompiledRowPredKind::Other { expr, shape } => {
+                let mut scope = EvalScope::simple(&shape.columns, values);
+                scope.hidden_unqualified = Some(&shape.using_hidden);
+                scope.source_ids = Some(&shape.source_ids);
+                let v = eval_expr(expr, &[scope], env)?;
+                let encoding = env.options.collations.encoding();
+                Ok(boolean_value_enc(&v, false, encoding))
+            }
+            CompiledRowPredKind::ColCmpInt {
+                col,
+                aff,
+                coll,
+                op,
+                rhs,
+            } => {
+                if env.fn_ctx.meter.is_some() {
+                    env.fn_ctx.charge_steps(1)?;
+                }
+                let v = &values[*col];
+                if *aff != Affinity::Text && *aff != Affinity::Real {
+                    if let SqlValue::Int(a) = *v {
+                        return Ok(match op {
+                            CompareOp::Eq | CompareOp::Is => a == *rhs,
+                            CompareOp::Ne | CompareOp::IsNot => a != *rhs,
+                            CompareOp::Lt => a < *rhs,
+                            CompareOp::Le => a <= *rhs,
+                            CompareOp::Gt => a > *rhs,
+                            CompareOp::Ge => a >= *rhs,
+                        });
+                    }
+                }
+                if v.is_null() {
+                    return Ok(false);
+                }
+                Ok(compare_op(*op, v.clone(), SqlValue::Int(*rhs), Some(*aff), *coll) == Some(true))
+            }
+            CompiledRowPredKind::ColBetweenInt {
+                col,
+                aff,
+                coll,
+                not,
+                low,
+                high,
+            } => {
+                if env.fn_ctx.meter.is_some() {
+                    env.fn_ctx.charge_steps(1)?;
+                }
+                let v = &values[*col];
+                if *aff != Affinity::Text && *aff != Affinity::Real {
+                    if let SqlValue::Int(a) = *v {
+                        return Ok(if *not {
+                            a < *low || a > *high
+                        } else {
+                            a >= *low && a <= *high
+                        });
+                    }
+                }
+                if v.is_null() {
+                    return Ok(false);
+                }
+                let lo_ok =
+                    compare_op(CompareOp::Ge, v.clone(), SqlValue::Int(*low), Some(*aff), *coll);
+                let hi_ok =
+                    compare_op(CompareOp::Le, v.clone(), SqlValue::Int(*high), Some(*aff), *coll);
+                Ok(if *not {
+                    lo_ok == Some(false) || hi_ok == Some(false)
+                } else {
+                    lo_ok == Some(true) && hi_ok == Some(true)
+                })
+            }
+            CompiledRowPredKind::ColInSelect { col, not, state } => {
+                if env.fn_ctx.meter.is_some() {
+                    env.fn_ctx.charge_steps(1)?;
+                }
+                loop {
+                    match state.as_mut() {
+                        InSelectPredState::ReadyIntBitset {
+                            min,
+                            max,
+                            has_null,
+                            bits,
+                            eff_aff,
+                            coll,
+                            lookup,
+                        } => {
+                            let val = &values[*col];
+                            if let SqlValue::Int(i) = *val {
+                                let found = i >= *min && i <= *max && {
+                                    let off = i.wrapping_sub(*min) as u64 as usize;
+                                    (bits[off >> 6] >> (off & 63)) & 1 != 0
+                                };
+                                return Ok(if found {
+                                    !*not
+                                } else if *has_null {
+                                    false
+                                } else {
+                                    *not
+                                });
+                            }
+                            if val.is_null() {
+                                return Ok(false);
+                            }
+                            let coerced = apply_affinity(val.clone(), *eff_aff);
+                            let found = lookup.contains_coerced(&coerced, *coll);
+                            return Ok(if found {
+                                !*not
+                            } else if *has_null {
+                                false
+                            } else {
+                                *not
+                            });
+                        }
+                        InSelectPredState::Ready {
+                            eff_aff,
+                            coll,
+                            lookup,
+                        } => {
+                            let val = &values[*col];
+                            if val.is_null() {
+                                return Ok(false);
+                            }
+                            let found = if *eff_aff != Affinity::Text && *eff_aff != Affinity::Real
+                            {
+                                match (&lookup.index, val) {
+                                    (
+                                        InLookupIndex::IntBitset { min, max, bits },
+                                        SqlValue::Int(i),
+                                    ) => {
+                                        *i >= *min && *i <= *max && {
+                                            let off = i.wrapping_sub(*min) as u64 as usize;
+                                            (bits[off >> 6] >> (off & 63)) & 1 != 0
+                                        }
+                                    }
+                                    (InLookupIndex::IntSorted(sorted), SqlValue::Int(i)) => {
+                                        sorted.binary_search(i).is_ok()
+                                    }
+                                    _ => {
+                                        let coerced = apply_affinity(val.clone(), *eff_aff);
+                                        lookup.contains_coerced(&coerced, *coll)
+                                    }
+                                }
+                            } else {
+                                let coerced = apply_affinity(val.clone(), *eff_aff);
+                                lookup.contains_coerced(&coerced, *coll)
+                            };
+                            return Ok(if found {
+                                !*not
+                            } else if lookup.has_null {
+                                false
+                            } else {
+                                *not
+                            });
+                        }
+                        InSelectPredState::Empty => return Ok(*not),
+                        InSelectPredState::Pending {
+                            select,
+                            col_aff,
+                            col_coll,
+                        } => {
+                            let select = *select;
+                            let col_aff = *col_aff;
+                            // Fast streaming 1-column `IN (SELECT col FROM tbl)` builder: skips
+                            // `Vec<Vec<SqlValue>>` allocation and full `exec_select_stmt` setup!
+                            if let Some((rhs_aff, rhs_coll, vals)) =
+                                env.subqueries.try_scan_1col_in_select(select)?
+                            {
+                                **state = if vals.is_empty() {
+                                    InSelectPredState::Empty
+                                } else {
+                                    let eff_aff = in_affinity(Some(col_aff), Some(rhs_aff));
+                                    let lcoll = col_coll.as_deref().map(|n| OperandCollation {
+                                        name: Some(n),
+                                        explicit: false,
+                                    });
+                                    let cname =
+                                        comparison_collation_name(lcoll, rhs_coll.as_operand());
+                                    let coll = env.lookup_opt_collation(cname)?;
+                                    let lookup = build_1col_lookup_from_vals(
+                                        &vals, eff_aff, cname, coll, env,
+                                    )?;
+                                    if eff_aff != Affinity::Text && eff_aff != Affinity::Real {
+                                        if let InLookupIndex::IntBitset { min, max, ref bits } =
+                                            lookup.index
+                                        {
+                                            InSelectPredState::ReadyIntBitset {
+                                                min,
+                                                max,
+                                                has_null: lookup.has_null,
+                                                bits: Rc::clone(bits),
+                                                eff_aff,
+                                                coll,
+                                                lookup,
+                                            }
+                                        } else {
+                                            InSelectPredState::Ready {
+                                                eff_aff,
+                                                coll,
+                                                lookup,
+                                            }
+                                        }
+                                    } else {
+                                        InSelectPredState::Ready {
+                                            eff_aff,
+                                            coll,
+                                            lookup,
+                                        }
+                                    }
+                                };
+                                continue;
+                            }
+                            let key = (
+                                select as *const SelectStmt as usize,
+                                select.span.start,
+                                select.span.end,
+                            );
+                            let cached = env
+                                .get_cached_select_verified(select, key, false)?
+                                .ok_or_else(|| {
+                                    SqlError::runtime(
+                                        "unexpected correlated subquery in compiled predicate",
+                                    )
+                                })?;
+                            if cached.cols.len() != 1 {
+                                return Err(SqlError::runtime(format!(
+                                    "sub-select returns {} columns - expected 1",
+                                    cached.cols.len()
+                                )));
+                            }
+                            if !cached.affs.is_empty() && cached.affs.len() != 1 {
+                                return Err(SqlError::runtime(format!(
+                                    "sub-select returns {} columns - expected 1",
+                                    cached.affs.len()
+                                )));
+                            }
+                            **state = if cached.rows.is_empty() {
+                                InSelectPredState::Empty
+                            } else {
+                                let eff_aff = in_affinity(
+                                    Some(col_aff),
+                                    Some(cached.affs.first().copied().flatten()),
+                                );
+                                let lcoll = col_coll.as_deref().map(|n| OperandCollation {
+                                    name: Some(n),
+                                    explicit: false,
+                                });
+                                let rcoll =
+                                    cached.colls.first().and_then(ExprCollation::as_operand);
+                                let cname = comparison_collation_name(lcoll, rcoll);
+                                let coll = env.lookup_opt_collation(cname)?;
+                                let lookup =
+                                    cached.get_or_build_1col_lookup(eff_aff, cname, coll, env)?;
+                                if eff_aff != Affinity::Text && eff_aff != Affinity::Real {
+                                    if let InLookupIndex::IntBitset { min, max, ref bits } =
+                                        lookup.index
+                                    {
+                                        InSelectPredState::ReadyIntBitset {
+                                            min,
+                                            max,
+                                            has_null: lookup.has_null,
+                                            bits: Rc::clone(bits),
+                                            eff_aff,
+                                            coll,
+                                            lookup,
+                                        }
+                                    } else {
+                                        InSelectPredState::Ready {
+                                            eff_aff,
+                                            coll,
+                                            lookup,
+                                        }
+                                    }
+                                } else {
+                                    InSelectPredState::Ready {
+                                        eff_aff,
+                                        coll,
+                                        lookup,
+                                    }
+                                }
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl<'env> Compiler<'_, '_, 'env> {
+    fn column(&self, expr: &Expr) -> Option<usize> {
+        resolve_pred_col(expr, self.columns, self.using_hidden, self.source_ids)
+    }
+
+    fn comparison(&self, col: usize) -> SqlResult<ColComparison<'env>> {
+        let c = &self.columns[col];
+        let collation = (!c.collation.is_empty()).then_some(c.collation.as_str());
+        Ok(ColComparison {
+            col,
+            aff: comparison_affinity(Some(c.affinity), None),
+            coll: self.env.lookup_opt_collation(collation)?,
+        })
+    }
+
+    /// The operands of a chain of `AND` or of `OR`, in order.
+    fn chain<'ast>(
+        &self,
+        chain: BinaryOp,
+        expr: &'ast Expr,
+        parts: &mut Vec<CompiledRowPredKind<'ast, 'env>>,
+    ) -> SqlResult<bool> {
+        if let Expr::Binary {
+            op, left, right, ..
+        } = expr
+        {
+            if *op == chain {
+                return Ok(self.chain(chain, left, parts)? && self.chain(chain, right, parts)?);
+            }
+        }
+        let part = self.compile(expr)?;
+        let compiled = part.is_some();
+        parts.extend(part);
+        Ok(compiled)
+    }
+
+    fn compile<'ast>(
+        &self,
+        expr: &'ast Expr,
+    ) -> SqlResult<Option<CompiledRowPredKind<'ast, 'env>>> {
+        if let Expr::Binary {
+            op: op @ (BinaryOp::And | BinaryOp::Or),
+            ..
+        } = expr
+        {
+            let mut parts = Vec::with_capacity(2);
+            if !self.chain(*op, expr, &mut parts)? {
+                return Ok(None);
+            }
+            return Ok(Some(match op {
+                BinaryOp::And => CompiledRowPredKind::And(parts),
+                _ => CompiledRowPredKind::Or(parts),
+            }));
+        }
+        if let Some(special) = self.compile_test_of_column(expr)? {
+            return Ok(Some(special));
+        }
+        if !is_row_local(expr, self.env.options) {
+            return Ok(None);
+        }
+        let shape = self.shape.get_or_init(|| {
+            Rc::new(RowShape {
+                columns: self.columns.to_vec(),
+                using_hidden: self.using_hidden.to_vec(),
+                source_ids: self.source_ids.to_vec(),
+            })
+        });
+        Ok(Some(CompiledRowPredKind::Other {
+            expr,
+            shape: Rc::clone(shape),
+        }))
+    }
+
+    /// The forms that test one column.
+    fn compile_test_of_column<'ast>(
+        &self,
+        expr: &'ast Expr,
+    ) -> SqlResult<Option<CompiledRowPredKind<'ast, 'env>>> {
+        let env = self.env;
+        match expr {
+            Expr::Binary {
+                op, left, right, ..
+            } => {
+                let Some(cmp) = pred_cmp_op(*op) else {
+                    return Ok(None);
+                };
+                let (col, op, rhs) =
+                    if let (Some(c), Some(v)) = (self.column(left), constant(right, env)) {
+                        (c, cmp, v)
+                    } else if let (Some(v), Some(c)) = (constant(left, env), self.column(right)) {
+                        (c, flip_compare_op(cmp), v)
+                    } else {
+                        return Ok(None);
+                    };
+                let by = self.comparison(col)?;
+                Ok(Some(match by.prepare(rhs) {
+                    SqlValue::Int(rhs) => CompiledRowPredKind::ColCmpInt {
+                        col,
+                        aff: by.aff,
+                        coll: by.coll,
+                        op,
+                        rhs,
+                    },
+                    rhs => CompiledRowPredKind::ColCmp { by, op, rhs },
+                }))
+            }
+            Expr::Between {
+                not,
+                operand,
+                low,
+                high,
+                ..
+            } => {
+                let Some(col) = self.column(operand) else {
+                    return Ok(None);
+                };
+                let (Some(low), Some(high)) = (constant(low, env), constant(high, env)) else {
+                    return Ok(None);
+                };
+                let by = self.comparison(col)?;
+                Ok(Some(match (by.prepare(low), by.prepare(high)) {
+                    (SqlValue::Int(low), SqlValue::Int(high)) => {
+                        CompiledRowPredKind::ColBetweenInt {
+                            col,
+                            aff: by.aff,
+                            coll: by.coll,
+                            not: *not,
+                            low,
+                            high,
+                        }
+                    }
+                    (low, high) => CompiledRowPredKind::ColBetween {
+                        by,
+                        not: *not,
+                        low,
+                        high,
+                    },
+                }))
+            }
+            Expr::InList {
+                not,
+                operand,
+                items,
+                ..
+            } => {
+                let Some(col) = self.column(operand).filter(|_| !items.is_empty()) else {
+                    return Ok(None);
+                };
+                let by = self.comparison(col)?;
+                let mut values = Vec::with_capacity(items.len());
+                for item in items {
+                    let Some(v) = constant(item, env) else {
+                        return Ok(None);
+                    };
+                    values.push(by.prepare(v));
+                }
+                values.retain(|v| !v.is_null());
+                let has_null = values.len() < items.len();
+                let sorted = values.len() > SMALL_IN_LIST
+                    && (values.iter().all(|v| matches!(v, SqlValue::Int(_)))
+                        || values.iter().all(SqlValue::is_text));
+                if sorted {
+                    values.sort_by(|a, b| mem_compare(a, b, by.coll));
+                }
+                Ok(Some(CompiledRowPredKind::ColInList {
+                    by,
+                    not: *not,
+                    items: values,
+                    has_null,
+                    sorted,
+                }))
+            }
+            Expr::IsNull { not, operand, .. } => Ok(self
+                .column(operand)
+                .map(|col| CompiledRowPredKind::ColIsNull { col, not: *not })),
+            Expr::Like {
+                op: op @ (LikeOperator::Like | LikeOperator::Glob),
+                not,
+                left,
+                right,
+                escape,
+                ilike,
+                ..
+            } => {
+                let is_glob = *op == LikeOperator::Glob;
+                let (Some(col), Some(pattern)) = (self.column(left), constant(right, env)) else {
+                    return Ok(None);
+                };
+                let escape = match escape {
+                    None => None,
+                    Some(e) if !is_glob => match constant(e, env) {
+                        Some(v) => Some(v),
+                        None => return Ok(None),
+                    },
+                    Some(_) => return Ok(None),
+                };
+                let info = if is_glob {
+                    GLOB_INFO
+                } else if *ilike || !env.options.case_sensitive_like {
+                    LIKE_INFO
+                } else {
+                    LIKE_CASE_SENSITIVE_INFO
+                };
+                Ok(Some(CompiledRowPredKind::ColLike {
+                    col,
+                    not: *not,
+                    pattern,
+                    escape,
+                    info,
+                }))
+            }
+            Expr::InSelect {
+                not,
+                operand,
+                select,
+                ..
+            } => {
+                if !env.cache_subqueries {
+                    return Ok(None);
+                }
+                let Some(col) = self.column(operand) else {
+                    return Ok(None);
+                };
+                let mut sample = EvalScope::simple(self.columns, &[]);
+                sample.hidden_unqualified = Some(self.using_hidden);
+                sample.source_ids = Some(self.source_ids);
+                if !env.subqueries.is_select_uncorrelated(select, &[sample]) {
+                    return Ok(None);
+                }
+                // Defer subquery execution until the first row actually reaches this predicate
+                // (so 0-row tables and short-circuited `AND` branches never evaluate runtime
+                // subquery errors; compile-time schema validation is run by callers).
+                let col_aff = self.columns[col].affinity;
+                let col_coll = (!self.columns[col].collation.is_empty())
+                    .then(|| self.columns[col].collation.clone());
+                Ok(Some(CompiledRowPredKind::ColInSelect {
+                    col,
+                    not: *not,
+                    state: Box::new(InSelectPredState::Pending {
+                        select: select.as_ref(),
+                        col_aff,
+                        col_coll,
+                    }),
+                }))
+            }
+            _ => Ok(None),
+        }
+    }
+}

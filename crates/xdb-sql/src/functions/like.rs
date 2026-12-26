@@ -7,7 +7,7 @@ use xdb_core::SqlValue;
 
 use crate::errors::{SqlError, SqlResult};
 use crate::functions::FunctionContext;
-use crate::utf8::{text_bytes_of, utf8_char_len_cstr, utf8_read, value_byte_len};
+use crate::utf8::{c_str_len, text_bytes_of, utf8_char_len_cstr, utf8_read, value_byte_len};
 
 /// SQLite `compareInfo` (`func.c:669`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,9 +90,29 @@ pub fn pattern_match(pat: &[u32], str_chars: &[u32], info: CompareInfo, match_ot
     pattern_match_metered(pat, str_chars, info, match_other, None).unwrap_or(false)
 }
 
-fn pattern_match_metered(
-    pat: &[u32],
-    str_chars: &[u32],
+/// The characters of a string, followed by at least one 0.
+trait Chars {
+    fn at(&self, i: usize) -> u32;
+}
+
+impl Chars for [u32] {
+    #[inline(always)]
+    fn at(&self, i: usize) -> u32 {
+        self[i]
+    }
+}
+
+/// ASCII text without its terminator.
+impl Chars for [u8] {
+    #[inline(always)]
+    fn at(&self, i: usize) -> u32 {
+        self.get(i).map_or(0, |b| u32::from(*b))
+    }
+}
+
+fn pattern_match_metered<C: Chars + ?Sized>(
+    pat: &C,
+    str_chars: &C,
     info: CompareInfo,
     match_other: u32,
     meter: Option<&dyn xdb_core::Meter>,
@@ -121,21 +141,21 @@ fn pattern_match_metered(
                     m.charge_steps(1)?;
                 }
             }
-            let mut c = pat[pi];
+            let mut c = pat.at(pi);
             pi += 1;
             if c == 0 {
-                matched = str_chars[si] == 0;
+                matched = str_chars.at(si) == 0;
                 break;
             }
             if c == match_all && match_all != 0 {
                 loop {
-                    c = pat[pi];
+                    c = pat.at(pi);
                     pi += 1;
                     if c == match_all {
                         continue;
                     }
                     if c == match_one && match_one != 0 {
-                        if str_chars[si] == 0 {
+                        if str_chars.at(si) == 0 {
                             return Ok(false);
                         }
                         si += 1;
@@ -148,7 +168,7 @@ fn pattern_match_metered(
                 }
                 if c == match_other && match_other != 0 {
                     if info.match_set == 0 {
-                        c = pat[pi];
+                        c = pat.at(pi);
                         pi += 1;
                         if c == 0 {
                             return Ok(false);
@@ -174,7 +194,7 @@ fn pattern_match_metered(
             }
             if c == match_other && match_other != 0 {
                 if info.match_set == 0 {
-                    c = pat[pi];
+                    c = pat.at(pi);
                     pi += 1;
                     if c == 0 {
                         break;
@@ -184,32 +204,32 @@ fn pattern_match_metered(
                     let mut prior_c: u32 = 0;
                     let mut seen = false;
                     let mut invert = false;
-                    c = str_chars[si];
+                    c = str_chars.at(si);
                     si += 1;
                     if c == 0 {
                         break;
                     }
-                    let mut c2 = pat[pi];
+                    let mut c2 = pat.at(pi);
                     pi += 1;
                     if c2 == b'^' as u32 {
                         invert = true;
-                        c2 = pat[pi];
+                        c2 = pat.at(pi);
                         pi += 1;
                     }
                     if c2 == b']' as u32 {
                         if c == b']' as u32 {
                             seen = true;
                         }
-                        c2 = pat[pi];
+                        c2 = pat.at(pi);
                         pi += 1;
                     }
                     while c2 != 0 && c2 != b']' as u32 {
                         if c2 == b'-' as u32
-                            && pat[pi] != b']' as u32
-                            && pat[pi] != 0
+                            && pat.at(pi) != b']' as u32
+                            && pat.at(pi) != 0
                             && prior_c > 0
                         {
-                            c2 = pat[pi];
+                            c2 = pat.at(pi);
                             pi += 1;
                             if c >= prior_c && c <= c2 {
                                 seen = true;
@@ -221,7 +241,7 @@ fn pattern_match_metered(
                             }
                             prior_c = c2;
                         }
-                        c2 = pat[pi];
+                        c2 = pat.at(pi);
                         pi += 1;
                     }
                     if c2 == 0 || seen == invert {
@@ -230,7 +250,7 @@ fn pattern_match_metered(
                     continue;
                 }
             }
-            let c2 = str_chars[si];
+            let c2 = str_chars.at(si);
             si += 1;
             if c == c2 {
                 continue;
@@ -256,7 +276,7 @@ fn pattern_match_metered(
                             m.charge_steps(1)?;
                         }
                     }
-                    let x = str_chars[k];
+                    let x = str_chars.at(k);
                     if x == 0 {
                         return Ok(false);
                     }
@@ -277,7 +297,7 @@ fn pattern_match_metered(
                             m.charge_steps(1)?;
                         }
                     }
-                    let x = str_chars[k];
+                    let x = str_chars.at(k);
                     k += 1;
                     if x == 0 {
                         return Ok(false);
@@ -290,7 +310,7 @@ fn pattern_match_metered(
                 si = scan_si;
             }
             ScanKind::Set => {
-                if str_chars[scan_si] == 0 {
+                if str_chars.at(scan_si) == 0 {
                     return Ok(false);
                 }
                 si = scan_si;
@@ -307,7 +327,7 @@ fn pattern_match_metered(
 pub fn like_invoke(
     args: &[SqlValue],
     ctx: &FunctionContext<'_>,
-    mut info: CompareInfo,
+    info: CompareInfo,
 ) -> SqlResult<SqlValue> {
     if args.len() < 2 || args.len() > 3 {
         return Err(SqlError::runtime(format!(
@@ -315,13 +335,23 @@ pub fn like_invoke(
             if info.match_set != 0 { "glob" } else { "like" }
         )));
     }
-    let pattern_val = &args[0];
+    like_values(&args[0], &args[1], args.get(2), ctx, info)
+}
+
+/// `string LIKE pattern [ESCAPE escape]`, or `GLOB`, depending on `info`.
+pub fn like_values(
+    pattern_val: &SqlValue,
+    string_val: &SqlValue,
+    escape: Option<&SqlValue>,
+    ctx: &FunctionContext<'_>,
+    mut info: CompareInfo,
+) -> SqlResult<SqlValue> {
     if value_byte_len(pattern_val) > ctx.limits.max_like_pattern_length {
         return Err(SqlError::runtime("LIKE or GLOB pattern too complex"));
     }
 
-    let match_other = if args.len() == 3 {
-        let Some(esc_bytes) = text_bytes_of(&args[2]) else {
+    let match_other = if let Some(escape) = escape {
+        let Some(esc_bytes) = text_bytes_of(escape) else {
             return Ok(SqlValue::Null);
         };
         if utf8_char_len_cstr(&esc_bytes) != 1 {
@@ -344,18 +374,28 @@ pub fn like_invoke(
     let Some(pat_bytes) = text_bytes_of(pattern_val) else {
         return Ok(SqlValue::Null);
     };
-    let Some(str_bytes) = text_bytes_of(&args[1]) else {
+    let Some(str_bytes) = text_bytes_of(string_val) else {
         return Ok(SqlValue::Null);
     };
 
     ctx.charge_steps((pat_bytes.len() + str_bytes.len()) as u64 / 16 + 1)?;
+    if pat_bytes.is_ascii() && str_bytes.is_ascii() {
+        let res = pattern_match_metered(
+            &pat_bytes[..c_str_len(&pat_bytes)],
+            &str_bytes[..c_str_len(&str_bytes)],
+            info,
+            match_other,
+            ctx.meter,
+        );
+        return Ok(SqlValue::Int(i64::from(res?)));
+    }
     let scratch_bytes = (pat_bytes.len().saturating_add(str_bytes.len()) as u64).saturating_mul(4);
     if let Some(m) = ctx.meter {
         m.reserve_memory(scratch_bytes)?;
     }
     let pat_chars = to_chars(&pat_bytes);
     let str_chars = to_chars(&str_bytes);
-    let res = pattern_match_metered(&pat_chars, &str_chars, info, match_other, ctx.meter);
+    let res = pattern_match_metered(&pat_chars[..], &str_chars[..], info, match_other, ctx.meter);
     if let Some(m) = ctx.meter {
         m.release_memory(scratch_bytes);
     }

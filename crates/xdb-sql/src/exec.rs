@@ -1078,7 +1078,7 @@ impl<'a> QueryExec<'a> {
                             &rel.source_ids,
                             &env,
                         )? {
-                            if compiled.has_subquery() {
+                            if compiled.needs_validation() {
                                 let mut sc0 = EvalScope::simple(&rel.columns, &[]);
                                 sc0.hidden_unqualified = Some(&rel.using_hidden);
                                 sc0.source_ids = Some(&rel.source_ids);
@@ -1685,7 +1685,7 @@ impl<'a> QueryExec<'a> {
         else {
             return Ok(None);
         };
-        if pred.has_subquery() {
+        if pred.needs_validation() {
             let mut sc = EvalScope::simple(&rel_meta.columns, &[]);
             sc.hidden_unqualified = Some(&rel_meta.using_hidden);
             sc.source_ids = Some(&rel_meta.source_ids);
@@ -1807,7 +1807,7 @@ impl<'a> QueryExec<'a> {
             else {
                 return Ok(None);
             };
-            if p.has_subquery() {
+            if p.needs_validation() {
                 let mut sc = EvalScope::simple(&rel_meta.columns, &[]);
                 sc.hidden_unqualified = Some(&rel_meta.using_hidden);
                 sc.source_ids = Some(&rel_meta.source_ids);
@@ -2057,7 +2057,7 @@ impl<'a> QueryExec<'a> {
             else {
                 return Ok(None);
             };
-            if p.has_subquery() {
+            if p.needs_validation() {
                 let mut sc = EvalScope::simple(&rel_meta.columns, &[]);
                 sc.hidden_unqualified = Some(&rel_meta.using_hidden);
                 sc.source_ids = Some(&rel_meta.source_ids);
@@ -3059,7 +3059,7 @@ impl<'a> QueryExec<'a> {
             else {
                 return Ok(None);
             };
-            if p.has_subquery() {
+            if p.needs_validation() {
                 let mut sc = EvalScope::simple(&rel_meta.columns, &[]);
                 sc.hidden_unqualified = Some(&rel_meta.using_hidden);
                 sc.source_ids = Some(&rel_meta.source_ids);
@@ -3927,7 +3927,7 @@ impl<'a> QueryExec<'a> {
         } else {
             None
         };
-        if compiled.as_ref().is_none_or(CompiledRowPred::has_subquery) {
+        if compiled.as_ref().is_none_or(CompiledRowPred::needs_validation) {
             let mut scopes = outer_scopes.to_vec();
             let mut sc = EvalScope::simple(&rel.columns, &[]);
             sc.hidden_unqualified = Some(&rel.using_hidden);

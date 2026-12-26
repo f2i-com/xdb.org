@@ -1216,6 +1216,583 @@ fn compound_columns_compare_like_sqlite() {
     check(&setup, &cases, None);
 }
 
+/// Conditions on one table, most of which are compiled before the scan.
+#[test]
+fn row_conditions_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE v(id INTEGER PRIMARY KEY, a INT, r REAL, t TEXT, u, nc TEXT COLLATE NOCASE, rt TEXT COLLATE RTRIM)"#,
+        r#"INSERT INTO v(a, r, t, u, nc, rt) VALUES(NULL, NULL, NULL, NULL, NULL, NULL)"#,
+        r#"INSERT INTO v(a, r, t, u, nc, rt) VALUES(0, 0, 0, 0, 0, 0)"#,
+        r#"INSERT INTO v(a, r, t, u, nc, rt) VALUES(-1, -1, -1, -1, -1, -1)"#,
+        r#"INSERT INTO v(a, r, t, u, nc, rt) VALUES(6, 6, 6, 6, 6, 6)"#,
+        r#"INSERT INTO v(a, r, t, u, nc, rt) VALUES(6.0, 6.0, 6.0, 6.0, 6.0, 6.0)"#,
+        r#"INSERT INTO v(a, r, t, u, nc, rt) VALUES(6.5, 6.5, 6.5, 6.5, 6.5, 6.5)"#,
+        r#"INSERT INTO v(a, r, t, u, nc, rt) VALUES(9007199254740993, 9007199254740993, 9007199254740993, 9007199254740993, 9007199254740993, 9007199254740993)"#,
+        r#"INSERT INTO v(a, r, t, u, nc, rt) VALUES('6', '6', '6', '6', '6', '6')"#,
+        r#"INSERT INTO v(a, r, t, u, nc, rt) VALUES('6.0', '6.0', '6.0', '6.0', '6.0', '6.0')"#,
+        r#"INSERT INTO v(a, r, t, u, nc, rt) VALUES(' 6', ' 6', ' 6', ' 6', ' 6', ' 6')"#,
+        r#"INSERT INTO v(a, r, t, u, nc, rt) VALUES('abc', 'abc', 'abc', 'abc', 'abc', 'abc')"#,
+        r#"INSERT INTO v(a, r, t, u, nc, rt) VALUES('ABC', 'ABC', 'ABC', 'ABC', 'ABC', 'ABC')"#,
+        r#"INSERT INTO v(a, r, t, u, nc, rt) VALUES('abc ', 'abc ', 'abc ', 'abc ', 'abc ', 'abc ')"#,
+        r#"INSERT INTO v(a, r, t, u, nc, rt) VALUES('', '', '', '', '', '')"#,
+        r#"INSERT INTO v(a, r, t, u, nc, rt) VALUES('a%c', 'a%c', 'a%c', 'a%c', 'a%c', 'a%c')"#,
+        r#"INSERT INTO v(a, r, t, u, nc, rt) VALUES('héé', 'héé', 'héé', 'héé', 'héé', 'héé')"#,
+        r#"INSERT INTO v(a, r, t, u, nc, rt) VALUES(x'36', x'36', x'36', x'36', x'36', x'36')"#,
+        r#"INSERT INTO v(a, r, t, u, nc, rt) VALUES(x'616263', x'616263', x'616263', x'616263', x'616263', x'616263')"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE a = '6' ORDER BY id)"#,
+            r#"'4 5 8 9 10',5"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE a <> 6 ORDER BY id)"#,
+            r#"'2 3 6 7 11 12 13 14 15 16 17 18',12"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE a < 'abc' ORDER BY id)"#,
+            r#"'2 3 4 5 6 7 8 9 10 12 14 15',12"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE 6.5 >= a ORDER BY id)"#,
+            r#"'2 3 4 5 6 8 9 10',8"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE a > x'36' ORDER BY id)"#,
+            r#"'18',1"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE a = NULL ORDER BY id)"#,
+            r#"NULL,0"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE a BETWEEN '6' AND 'abc' ORDER BY id)"#,
+            r#"'4 5 6 7 8 9 10 11 12 14 15',11"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE a NOT BETWEEN 6 AND NULL ORDER BY id)"#,
+            r#"'2 3',2"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE a IN ('6', 'abc', 6.5) ORDER BY id)"#,
+            r#"'4 5 6 8 9 10 11',7"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE a NOT IN (0, 'ABC', NULL) ORDER BY id)"#,
+            r#"NULL,0"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE a IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10) ORDER BY id)"#,
+            r#"'4 5 8 9 10',5"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE a NOT IN ('a', 'b', 'c', 'd', 'abc', 'f', 'g', 'h', '6', 'j') ORDER BY id)"#,
+            r#"'2 3 6 7 12 13 14 15 16 17 18',11"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE a LIKE 'a%' ORDER BY id)"#,
+            r#"'11 12 13 15 18',5"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE a NOT LIKE '%_é' ORDER BY id)"#,
+            r#"'2 3 4 5 6 7 8 9 10 11 12 13 14 15 17 18',16"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE a GLOB '[a-c6]*' ORDER BY id)"#,
+            r#"'4 5 6 8 9 10 11 13 15 17 18',11"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE a LIKE 'a\%c' ESCAPE '\' ORDER BY id)"#,
+            r#"'15',1"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE a IS NOT NULL AND a <> 6 ORDER BY id)"#,
+            r#"'2 3 6 7 11 12 13 14 15 16 17 18',12"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE a = 6 OR a = 'abc' OR a IS NULL ORDER BY id)"#,
+            r#"'1 4 5 8 9 10 11',7"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE (a > 1 OR a LIKE 'a%') AND length(a) < 4 ORDER BY id)"#,
+            r#"'4 5 6 8 9 10 11 12 14 15 16 17 18',13"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE coalesce(a, 6) = 6 ORDER BY id)"#,
+            r#"'1 4 5 8 9 10',6"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE r = '6' ORDER BY id)"#,
+            r#"'4 5 8 9 10',5"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE r <> 6 ORDER BY id)"#,
+            r#"'2 3 6 7 11 12 13 14 15 16 17 18',12"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE r < 'abc' ORDER BY id)"#,
+            r#"'2 3 4 5 6 7 8 9 10 12 14 15',12"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE 6.5 >= r ORDER BY id)"#,
+            r#"'2 3 4 5 6 8 9 10',8"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE r > x'36' ORDER BY id)"#,
+            r#"'18',1"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE r = NULL ORDER BY id)"#,
+            r#"NULL,0"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE r BETWEEN '6' AND 'abc' ORDER BY id)"#,
+            r#"'4 5 6 7 8 9 10 11 12 14 15',11"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE r NOT BETWEEN 6 AND NULL ORDER BY id)"#,
+            r#"'2 3',2"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE r IN ('6', 'abc', 6.5) ORDER BY id)"#,
+            r#"'4 5 6 8 9 10 11',7"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE r NOT IN (0, 'ABC', NULL) ORDER BY id)"#,
+            r#"NULL,0"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE r IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10) ORDER BY id)"#,
+            r#"'4 5 8 9 10',5"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE r NOT IN ('a', 'b', 'c', 'd', 'abc', 'f', 'g', 'h', '6', 'j') ORDER BY id)"#,
+            r#"'2 3 6 7 12 13 14 15 16 17 18',11"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE r LIKE 'a%' ORDER BY id)"#,
+            r#"'11 12 13 15 18',5"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE r NOT LIKE '%_é' ORDER BY id)"#,
+            r#"'2 3 4 5 6 7 8 9 10 11 12 13 14 15 17 18',16"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE r GLOB '[a-c6]*' ORDER BY id)"#,
+            r#"'4 5 6 8 9 10 11 13 15 17 18',11"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE r LIKE 'a\%c' ESCAPE '\' ORDER BY id)"#,
+            r#"'15',1"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE r IS NOT NULL AND r <> 6 ORDER BY id)"#,
+            r#"'2 3 6 7 11 12 13 14 15 16 17 18',12"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE r = 6 OR r = 'abc' OR r IS NULL ORDER BY id)"#,
+            r#"'1 4 5 8 9 10 11',7"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE (r > 1 OR r LIKE 'a%') AND length(r) < 4 ORDER BY id)"#,
+            r#"'4 5 6 8 9 10 11 12 14 15 16 17 18',13"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE coalesce(r, 6) = 6 ORDER BY id)"#,
+            r#"'1 4 5 8 9 10',6"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE t = '6' ORDER BY id)"#,
+            r#"'4 8',2"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE t <> 6 ORDER BY id)"#,
+            r#"'2 3 5 6 7 9 10 11 12 13 14 15 16 17 18',15"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE t < 'abc' ORDER BY id)"#,
+            r#"'2 3 4 5 6 7 8 9 10 12 14 15',12"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE 6.5 >= t ORDER BY id)"#,
+            r#"'2 3 4 5 6 8 9 10 14',9"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE t > x'36' ORDER BY id)"#,
+            r#"'18',1"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE t = NULL ORDER BY id)"#,
+            r#"NULL,0"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE t BETWEEN '6' AND 'abc' ORDER BY id)"#,
+            r#"'4 5 6 7 8 9 11 12 15',9"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE t NOT BETWEEN 6 AND NULL ORDER BY id)"#,
+            r#"'2 3 10 14',4"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE t IN ('6', 'abc', 6.5) ORDER BY id)"#,
+            r#"'4 6 8 11',4"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE t NOT IN (0, 'ABC', NULL) ORDER BY id)"#,
+            r#"NULL,0"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE t IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10) ORDER BY id)"#,
+            r#"'4 8',2"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE t NOT IN ('a', 'b', 'c', 'd', 'abc', 'f', 'g', 'h', '6', 'j') ORDER BY id)"#,
+            r#"'2 3 5 6 7 9 10 12 13 14 15 16 17 18',14"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE t LIKE 'a%' ORDER BY id)"#,
+            r#"'11 12 13 15 18',5"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE t NOT LIKE '%_é' ORDER BY id)"#,
+            r#"'2 3 4 5 6 7 8 9 10 11 12 13 14 15 17 18',16"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE t GLOB '[a-c6]*' ORDER BY id)"#,
+            r#"'4 5 6 8 9 11 13 15 17 18',10"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE t LIKE 'a\%c' ESCAPE '\' ORDER BY id)"#,
+            r#"'15',1"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE t IS NOT NULL AND t <> 6 ORDER BY id)"#,
+            r#"'2 3 5 6 7 9 10 11 12 13 14 15 16 17 18',15"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE t = 6 OR t = 'abc' OR t IS NULL ORDER BY id)"#,
+            r#"'1 4 8 11',4"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE (t > 1 OR t LIKE 'a%') AND length(t) < 4 ORDER BY id)"#,
+            r#"'4 5 6 8 9 11 12 15 16 17 18',11"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE coalesce(t, 6) = 6 ORDER BY id)"#,
+            r#"'1',1"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE u = '6' ORDER BY id)"#,
+            r#"'8',1"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE u <> 6 ORDER BY id)"#,
+            r#"'2 3 6 7 8 9 10 11 12 13 14 15 16 17 18',15"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE u < 'abc' ORDER BY id)"#,
+            r#"'2 3 4 5 6 7 8 9 10 12 14 15',12"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE 6.5 >= u ORDER BY id)"#,
+            r#"'2 3 4 5 6',5"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE u > x'36' ORDER BY id)"#,
+            r#"'18',1"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE u = NULL ORDER BY id)"#,
+            r#"NULL,0"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE u BETWEEN '6' AND 'abc' ORDER BY id)"#,
+            r#"'8 9 11 12 15',5"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE u NOT BETWEEN 6 AND NULL ORDER BY id)"#,
+            r#"'2 3',2"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE u IN ('6', 'abc', 6.5) ORDER BY id)"#,
+            r#"'6 8 11',3"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE u NOT IN (0, 'ABC', NULL) ORDER BY id)"#,
+            r#"NULL,0"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE u IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10) ORDER BY id)"#,
+            r#"'4 5',2"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE u NOT IN ('a', 'b', 'c', 'd', 'abc', 'f', 'g', 'h', '6', 'j') ORDER BY id)"#,
+            r#"'2 3 4 5 6 7 9 10 12 13 14 15 16 17 18',15"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE u LIKE 'a%' ORDER BY id)"#,
+            r#"'11 12 13 15 18',5"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE u NOT LIKE '%_é' ORDER BY id)"#,
+            r#"'2 3 4 5 6 7 8 9 10 11 12 13 14 15 17 18',16"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE u GLOB '[a-c6]*' ORDER BY id)"#,
+            r#"'4 5 6 8 9 11 13 15 17 18',10"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE u LIKE 'a\%c' ESCAPE '\' ORDER BY id)"#,
+            r#"'15',1"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE u IS NOT NULL AND u <> 6 ORDER BY id)"#,
+            r#"'2 3 6 7 8 9 10 11 12 13 14 15 16 17 18',15"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE u = 6 OR u = 'abc' OR u IS NULL ORDER BY id)"#,
+            r#"'1 4 5 11',4"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE (u > 1 OR u LIKE 'a%') AND length(u) < 4 ORDER BY id)"#,
+            r#"'4 5 6 8 9 10 11 12 14 15 16 17 18',13"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE coalesce(u, 6) = 6 ORDER BY id)"#,
+            r#"'1 4 5',3"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE nc = '6' ORDER BY id)"#,
+            r#"'4 8',2"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE nc <> 6 ORDER BY id)"#,
+            r#"'2 3 5 6 7 9 10 11 12 13 14 15 16 17 18',15"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE nc < 'abc' ORDER BY id)"#,
+            r#"'2 3 4 5 6 7 8 9 10 14 15',11"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE 6.5 >= nc ORDER BY id)"#,
+            r#"'2 3 4 5 6 8 9 10 14',9"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE nc > x'36' ORDER BY id)"#,
+            r#"'18',1"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE nc = NULL ORDER BY id)"#,
+            r#"NULL,0"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE nc BETWEEN '6' AND 'abc' ORDER BY id)"#,
+            r#"'4 5 6 7 8 9 11 12 15',9"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE nc NOT BETWEEN 6 AND NULL ORDER BY id)"#,
+            r#"'2 3 10 14',4"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE nc IN ('6', 'abc', 6.5) ORDER BY id)"#,
+            r#"'4 6 8 11 12',5"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE nc NOT IN (0, 'ABC', NULL) ORDER BY id)"#,
+            r#"NULL,0"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE nc IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10) ORDER BY id)"#,
+            r#"'4 8',2"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE nc NOT IN ('a', 'b', 'c', 'd', 'abc', 'f', 'g', 'h', '6', 'j') ORDER BY id)"#,
+            r#"'2 3 5 6 7 9 10 13 14 15 16 17 18',13"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE nc LIKE 'a%' ORDER BY id)"#,
+            r#"'11 12 13 15 18',5"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE nc NOT LIKE '%_é' ORDER BY id)"#,
+            r#"'2 3 4 5 6 7 8 9 10 11 12 13 14 15 17 18',16"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE nc GLOB '[a-c6]*' ORDER BY id)"#,
+            r#"'4 5 6 8 9 11 13 15 17 18',10"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE nc LIKE 'a\%c' ESCAPE '\' ORDER BY id)"#,
+            r#"'15',1"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE nc IS NOT NULL AND nc <> 6 ORDER BY id)"#,
+            r#"'2 3 5 6 7 9 10 11 12 13 14 15 16 17 18',15"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE nc = 6 OR nc = 'abc' OR nc IS NULL ORDER BY id)"#,
+            r#"'1 4 8 11 12',5"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE (nc > 1 OR nc LIKE 'a%') AND length(nc) < 4 ORDER BY id)"#,
+            r#"'4 5 6 8 9 11 12 15 16 17 18',11"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE coalesce(nc, 6) = 6 ORDER BY id)"#,
+            r#"'1',1"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE rt = '6' ORDER BY id)"#,
+            r#"'4 8',2"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE rt <> 6 ORDER BY id)"#,
+            r#"'2 3 5 6 7 9 10 11 12 13 14 15 16 17 18',15"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE rt < 'abc' ORDER BY id)"#,
+            r#"'2 3 4 5 6 7 8 9 10 12 14 15',12"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE 6.5 >= rt ORDER BY id)"#,
+            r#"'2 3 4 5 6 8 9 10 14',9"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE rt > x'36' ORDER BY id)"#,
+            r#"'18',1"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE rt = NULL ORDER BY id)"#,
+            r#"NULL,0"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE rt BETWEEN '6' AND 'abc' ORDER BY id)"#,
+            r#"'4 5 6 7 8 9 11 12 13 15',10"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE rt NOT BETWEEN 6 AND NULL ORDER BY id)"#,
+            r#"'2 3 10 14',4"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE rt IN ('6', 'abc', 6.5) ORDER BY id)"#,
+            r#"'4 6 8 11 13',5"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE rt NOT IN (0, 'ABC', NULL) ORDER BY id)"#,
+            r#"NULL,0"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE rt IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10) ORDER BY id)"#,
+            r#"'4 8',2"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE rt NOT IN ('a', 'b', 'c', 'd', 'abc', 'f', 'g', 'h', '6', 'j') ORDER BY id)"#,
+            r#"'2 3 5 6 7 9 10 12 14 15 16 17 18',13"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE rt LIKE 'a%' ORDER BY id)"#,
+            r#"'11 12 13 15 18',5"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE rt NOT LIKE '%_é' ORDER BY id)"#,
+            r#"'2 3 4 5 6 7 8 9 10 11 12 13 14 15 17 18',16"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE rt GLOB '[a-c6]*' ORDER BY id)"#,
+            r#"'4 5 6 8 9 11 13 15 17 18',10"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE rt LIKE 'a\%c' ESCAPE '\' ORDER BY id)"#,
+            r#"'15',1"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE rt IS NOT NULL AND rt <> 6 ORDER BY id)"#,
+            r#"'2 3 5 6 7 9 10 11 12 13 14 15 16 17 18',15"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE rt = 6 OR rt = 'abc' OR rt IS NULL ORDER BY id)"#,
+            r#"'1 4 8 11 13',5"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE (rt > 1 OR rt LIKE 'a%') AND length(rt) < 4 ORDER BY id)"#,
+            r#"'4 5 6 8 9 11 12 15 16 17 18',11"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE coalesce(rt, 6) = 6 ORDER BY id)"#,
+            r#"'1',1"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE a ORDER BY id)"#,
+            r#"'3 4 5 6 7 8 9 10 17',9"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE NOT a ORDER BY id)"#,
+            r#"'2 11 12 13 14 15 16 18',8"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE lower(t) LIKE 'a%' AND a IS NULL ORDER BY id)"#,
+            r#"NULL,0"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE CASE WHEN a > 1 THEN r END ORDER BY id)"#,
+            r#"'4 5 6 7 8 9 10 17',8"#,
+        ),
+        (
+            r#"SELECT group_concat(id, ' '), count(*) FROM (SELECT id FROM v WHERE nc COLLATE BINARY = 'abc' ORDER BY id)"#,
+            r#"'11',1"#,
+        ),
+        (r#"SELECT count(*) FROM v WHERE a = '6'"#, r#"5"#),
+        (
+            r#"SELECT count(*) FROM v WHERE a NOT BETWEEN 6 AND NULL"#,
+            r#"2"#,
+        ),
+        (r#"SELECT count(*) FROM v WHERE a GLOB '[a-c6]*'"#, r#"11"#),
+        (r#"SELECT count(*) FROM v WHERE r <> 6"#, r#"12"#),
+        (
+            r#"SELECT count(*) FROM v WHERE r IN ('6', 'abc', 6.5)"#,
+            r#"7"#,
+        ),
+        (
+            r#"SELECT count(*) FROM v WHERE r LIKE 'a\%c' ESCAPE '\'"#,
+            r#"1"#,
+        ),
+        (r#"SELECT count(*) FROM v WHERE t < 'abc'"#, r#"12"#),
+        (
+            r#"SELECT count(*) FROM v WHERE t NOT IN (0, 'ABC', NULL)"#,
+            r#"0"#,
+        ),
+        (
+            r#"SELECT count(*) FROM v WHERE t IS NOT NULL AND t <> 6"#,
+            r#"15"#,
+        ),
+        (r#"SELECT count(*) FROM v WHERE 6.5 >= u"#, r#"5"#),
+        (
+            r#"SELECT count(*) FROM v WHERE u IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10)"#,
+            r#"2"#,
+        ),
+        (
+            r#"SELECT count(*) FROM v WHERE u = 6 OR u = 'abc' OR u IS NULL"#,
+            r#"4"#,
+        ),
+        (r#"SELECT count(*) FROM v WHERE nc > x'36'"#, r#"1"#),
+        (
+            r#"SELECT count(*) FROM v WHERE nc NOT IN ('a', 'b', 'c', 'd', 'abc', 'f', 'g', 'h', '6', 'j')"#,
+            r#"13"#,
+        ),
+        (
+            r#"SELECT count(*) FROM v WHERE (nc > 1 OR nc LIKE 'a%') AND length(nc) < 4"#,
+            r#"11"#,
+        ),
+        (r#"SELECT count(*) FROM v WHERE rt = NULL"#, r#"0"#),
+        (r#"SELECT count(*) FROM v WHERE rt LIKE 'a%'"#, r#"5"#),
+        (
+            r#"SELECT count(*) FROM v WHERE coalesce(rt, 6) = 6"#,
+            r#"1"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
 /// Error text, and `changes()`, `total_changes()` and `last_insert_rowid()` after each statement.
 #[test]
 fn constraint_errors_and_counters_match_sqlite() {
