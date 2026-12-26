@@ -16,12 +16,12 @@ pub mod utf8;
 
 pub use catalog::{
     Bound, ColumnMeta, IndexMeta, MemoryCatalog, QueryOptions, QueryParams, QueryResult,
-    ScannedRow, SqlCatalog, TableMeta, TableScanHint, ViewMeta,
+    RowOrder, ScannedRow, SqlCatalog, TableMeta, TableScanHint, ViewMeta,
 };
 pub use errors::{SqlError, SqlResult};
 pub use eval::{
-    eval_expr, eval_generated_expr, expr_contains_raise, from_contains_raise, select_contains_raise,
-    EvalEnv, EvalScope, NoSubqueries, ScopeColumn, SubqueryRunner,
+    eval_expr, eval_generated_expr, expr_contains_raise, from_contains_raise, no_such_column,
+    select_contains_raise, EvalEnv, EvalScope, NoSubqueries, ScopeColumn, SubqueryRunner,
 };
 pub use exec::{
     execute_query, execute_select_stmt, execute_select_stmt_detailed,

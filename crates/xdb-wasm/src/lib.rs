@@ -1154,6 +1154,7 @@ fn estimate_json_val_bytes(v: &JsonVal) -> u64 {
         total = total.saturating_add(std::mem::size_of::<JsonVal>() as u64);
         match node {
             JsonVal::Str(s) => total = total.saturating_add(s.len() as u64),
+            JsonVal::Number { text, .. } => total = total.saturating_add(text.len() as u64),
             JsonVal::Array(items) => {
                 for it in items {
                     stack.push(it);
@@ -1315,7 +1316,7 @@ fn json_param_to_sql(v: JsonVal, meter: &BudgetMeter) -> Result<SqlValue, String
         JsonVal::Null => Ok(SqlValue::Null),
         JsonVal::Bool(b) => Ok(SqlValue::Int(i64::from(b))),
         JsonVal::Int(i) => Ok(SqlValue::Int(i)),
-        JsonVal::Real(r) => Ok(SqlValue::real(r)),
+        JsonVal::Real(r) | JsonVal::Number { value: r, .. } => Ok(SqlValue::real(r)),
         JsonVal::Str(s) => Ok(SqlValue::from(s)),
         JsonVal::Object(ref entries) if entries.len() == 1 => {
             if entries[0].0 == "__blob" {
@@ -1496,6 +1497,17 @@ mod tests {
                 !matches!(val, SqlValue::Blob(_)),
                 "invalid __blob should not coerce to Blob: {val:?}"
             );
+        }
+    }
+
+    #[test]
+    fn decimal_params_are_bound_as_numbers() {
+        let meter = BudgetMeter::new(ResourceLimits::default());
+        let p = parse_params_json("[1.50, -0.0, 1e300, 12345678901234567890]", &meter).unwrap();
+        let expected = [1.5, -0.0, 1e300, 12345678901234567890.0];
+        assert_eq!(p.positional.len(), expected.len());
+        for (got, want) in p.positional.iter().zip(expected) {
+            assert!(got.exact_eq(&SqlValue::Real(want)), "{got:?} is not {want:?}");
         }
     }
 

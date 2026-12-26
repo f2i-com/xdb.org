@@ -610,7 +610,12 @@ fn test_pass2_sql_semantics_and_json_fixes() {
     assert_eq!(gb.rows.len(), 2);
     assert_eq_val(&gb.rows[0][1], &SqlValue::Int(2), "GROUP BY 1 COLLATE NOCASE");
 
-    q_err(&cat, "SELECT 1 ORDER BY 9999999999999999999999");
+    // Only a number that fits in 32 bits is a position; SQLite sorts by any other as a constant.
+    q_err(&cat, "SELECT 1 ORDER BY 2147483647");
+    q_err(&cat, "SELECT 1 ORDER BY 0x2");
+    let big_ord = run(&cat, "SELECT 1 ORDER BY 9999999999999999999999");
+    assert_eq!(big_ord.rows.len(), 1);
+    q_err(&cat, "SELECT 1 UNION SELECT 2 ORDER BY 9999999999999999999999");
 
     // Explicit `AS` alias wins in bare ORDER BY even if FROM has the same column name.
     let alias_ord = run(
@@ -1908,10 +1913,10 @@ fn test_pass7_audit_validation_json5_unhex_and_streaming_fastpaths() {
     assert_eq_val(&scalar("SELECT json('nan')"), &SqlValue::text("null"), "JSON5 nan");
     assert_eq_val(&scalar("SELECT json('QNaN')"), &SqlValue::text("null"), "JSON5 QNaN");
     assert_eq_val(&scalar("SELECT json('SNaN')"), &SqlValue::text("null"), "JSON5 SNaN");
-    assert_eq_val(&scalar("SELECT json('Inf')"), &SqlValue::text("9.0e+999"), "JSON5 Inf");
-    assert_eq_val(&scalar("SELECT json('+Infinity')"), &SqlValue::text("9.0e+999"), "JSON5 +Infinity");
-    assert_eq_val(&scalar("SELECT json('-inf')"), &SqlValue::text("-9.0e+999"), "JSON5 -inf");
-    assert_eq_val(&scalar("SELECT json('-INFINITY')"), &SqlValue::text("-9.0e+999"), "JSON5 -INFINITY");
+    assert_eq_val(&scalar("SELECT json('Inf')"), &SqlValue::text("9e999"), "JSON5 Inf");
+    assert_eq_val(&scalar("SELECT json('+Infinity')"), &SqlValue::text("9e999"), "JSON5 +Infinity");
+    assert_eq_val(&scalar("SELECT json('-inf')"), &SqlValue::text("-9e999"), "JSON5 -inf");
+    assert_eq_val(&scalar("SELECT json('-INFINITY')"), &SqlValue::text("-9e999"), "JSON5 -INFINITY");
     assert_eq_val(&scalar("SELECT json_extract('Inf', '$')"), &SqlValue::Real(f64::INFINITY), "JSON5 extract Inf");
     assert_eq_val(&scalar("SELECT json_extract('-INFINITY', '$')"), &SqlValue::Real(f64::NEG_INFINITY), "JSON5 extract -INFINITY");
     assert_eq_val(&scalar("SELECT json_valid('NaN', 1)"), &SqlValue::Int(0), "RFC8259 rejects NaN");

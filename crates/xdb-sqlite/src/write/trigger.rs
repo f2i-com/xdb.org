@@ -12,9 +12,6 @@ use xdb_sql::{EvalScope, ScopeColumn};
 
 use crate::schema::{SchemaCatalog, TableInfo};
 
-/// Maximum nested trigger recursion depth (`SQLITE_MAX_TRIGGER_DEPTH`).
-pub(crate) const MAX_TRIGGER_DEPTH: usize = 1000;
-
 /// Pre-parsed trigger ready for execution against a table or view.
 #[derive(Debug, Clone)]
 pub(crate) struct CompiledTrigger {

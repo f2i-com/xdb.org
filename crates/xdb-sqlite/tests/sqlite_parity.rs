@@ -1,0 +1,881 @@
+//! Behaviour shared with SQLite: row lookup, aggregates, JSON numbers, error text and counters.
+//!
+//! The expected results in the tables below were produced by official SQLite 3.54.1, so a change
+//! that breaks one of them is a compatibility change, not a formatting one.
+
+use std::sync::Arc;
+
+use xdb_core::{BudgetMeter, Meter, ResourceLimits, SqlValue};
+use xdb_sqlite::{ConnectionOptions, SqliteConnection};
+
+fn render_value(v: &SqlValue) -> String {
+    match v {
+        SqlValue::Null => "NULL".to_string(),
+        SqlValue::Int(i) => i.to_string(),
+        SqlValue::Real(r) => format!("{r:?}"),
+        SqlValue::Text(t) => format!("'{}'", String::from_utf8_lossy(t)),
+        SqlValue::Blob(b) => format!("x{b:02x?}"),
+    }
+}
+
+/// `a,b; a,b`, sorted unless the statement has an `ORDER BY`, or `error: message`.
+fn run(conn: &mut SqliteConnection, sql: &str) -> String {
+    match conn.execute(sql) {
+        Err(e) => format!("error: {e}"),
+        Ok(res) => {
+            let mut rows: Vec<String> = res
+                .rows
+                .iter()
+                .map(|r| r.iter().map(render_value).collect::<Vec<_>>().join(","))
+                .collect();
+            if !sql.to_ascii_lowercase().contains("order by") {
+                rows.sort();
+            }
+            rows.join("; ")
+        }
+    }
+}
+
+/// Run each case on a fresh database, followed by `probe` to show the state it left behind.
+fn check(setup: &[&str], cases: &[(&str, &str)], probe: Option<&str>) {
+    let mut wrong = Vec::new();
+    for (sql, expected) in cases {
+        let mut conn = SqliteConnection::open_in_memory(ConnectionOptions::default()).unwrap();
+        for s in setup {
+            conn.execute(s).unwrap();
+        }
+        let mut got = run(&mut conn, sql);
+        if let Some(p) = probe {
+            if !got.is_empty() {
+                got.push(' ');
+            }
+            got.push_str("-> ");
+            got.push_str(&run(&mut conn, p));
+        }
+        if got != *expected {
+            wrong.push(format!("{sql}\n  expected {expected}\n  got      {got}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Every access path (rowid, index, WITHOUT ROWID key, OR, IN, correlated subquery, join order).
+#[test]
+fn lookups_joins_and_subqueries_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE u(id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE, age INT, city TEXT)"#,
+        r#"CREATE INDEX u_name ON u(name)"#,
+        r#"CREATE INDEX u_city_age ON u(city, age)"#,
+        r#"INSERT INTO u VALUES(1,'Ann',30,'Oslo'),(2,'bob',25,'Rome'),(3,'Cat',NULL,'Oslo'),(4,'dan',41,NULL),(5,'ann',30,'Rome')"#,
+        r#"CREATE TABLE p(id INTEGER PRIMARY KEY, uid INT, tag, n REAL)"#,
+        r#"CREATE INDEX p_uid ON p(uid)"#,
+        r#"CREATE INDEX p_tag ON p(tag)"#,
+        r#"INSERT INTO p VALUES(10,1,'a',1.5),(11,1,2,2.0),(12,2,'2',NULL),(13,NULL,2.0,4.0),(14,5,'A',5.0),(15,99,NULL,6.0)"#,
+        r#"CREATE TABLE k(a TEXT, b INT, v, PRIMARY KEY(a, b)) WITHOUT ROWID"#,
+        r#"INSERT INTO k VALUES('x',1,'x1'),('x',2,'x2'),('y',1,'y1'),('z',3,NULL)"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT id FROM u WHERE EXISTS (SELECT 1 FROM p WHERE p.uid = u.id)"#,
+            r#"1; 2; 5"#,
+        ),
+        (
+            r#"SELECT id FROM u WHERE NOT EXISTS (SELECT 1 FROM p WHERE p.uid = u.id AND p.n > 1.7)"#,
+            r#"2; 3; 4"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(*) FROM p WHERE p.uid = u.id), (SELECT max(n) FROM p WHERE uid = u.id) FROM u"#,
+            r#"1,2,2.0; 2,1,NULL; 3,0,NULL; 4,0,NULL; 5,1,5.0"#,
+        ),
+        (r#"SELECT id FROM u WHERE id = '3'"#, r#"3"#),
+        (r#"SELECT id FROM u WHERE id = 3.5"#, r#""#),
+        (r#"SELECT id FROM u WHERE id = NULL"#, r#""#),
+        (
+            r#"SELECT id FROM u WHERE id IN (5, '1', 2.0, NULL, 'x')"#,
+            r#"1; 2; 5"#,
+        ),
+        (r#"SELECT id FROM u WHERE id NOT IN (1, 2)"#, r#"3; 4; 5"#),
+        (
+            r#"SELECT id FROM u WHERE id > 1.5 AND id <= '4'"#,
+            r#"2; 3; 4"#,
+        ),
+        (r#"SELECT id FROM u WHERE id BETWEEN 4 AND 2"#, r#""#),
+        (r#"SELECT id FROM u WHERE name = 'ANN'"#, r#"1; 5"#),
+        (
+            r#"SELECT id FROM u WHERE name = 'ANN' COLLATE BINARY"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT id FROM u WHERE name IN ('BOB', 'cat')"#,
+            r#"2; 3"#,
+        ),
+        (
+            r#"SELECT id FROM u WHERE name >= 'b' AND name < 'D'"#,
+            r#"2; 3"#,
+        ),
+        (
+            r#"SELECT id FROM u WHERE city = 'Oslo' AND age > 20"#,
+            r#"1"#,
+        ),
+        (
+            r#"SELECT id FROM u WHERE city = 'Oslo' AND age IS NULL"#,
+            r#"3"#,
+        ),
+        (r#"SELECT id FROM u WHERE city IS NULL"#, r#"4"#),
+        (
+            r#"SELECT id FROM u WHERE id = 1 OR name = 'BOB' OR city = 'Rome'"#,
+            r#"1; 2; 5"#,
+        ),
+        (r#"SELECT id FROM u WHERE id = 1 OR age = 41"#, r#"1; 4"#),
+        (r#"SELECT id FROM p WHERE tag = 2"#, r#"11; 13"#),
+        (r#"SELECT id FROM p WHERE tag = '2'"#, r#"12"#),
+        (r#"SELECT id FROM p WHERE tag > 1"#, r#"10; 11; 12; 13; 14"#),
+        (r#"SELECT id FROM p WHERE uid = '1'"#, r#"10; 11"#),
+        (
+            r#"SELECT id FROM p WHERE uid IN (SELECT id FROM u WHERE city = 'Rome')"#,
+            r#"12; 14"#,
+        ),
+        (
+            r#"SELECT id FROM p WHERE uid NOT IN (SELECT id FROM u)"#,
+            r#"15"#,
+        ),
+        (r#"SELECT v FROM k WHERE a = 'x' AND b = 2"#, r#"'x2'"#),
+        (r#"SELECT v FROM k WHERE a = 'x' AND b > 1"#, r#"'x2'"#),
+        (r#"SELECT v FROM k WHERE b = 1"#, r#"'x1'; 'y1'"#),
+        (r#"SELECT v FROM k WHERE (a, b) = ('y', 1)"#, r#"'y1'"#),
+        (r#"SELECT v FROM k WHERE a IN ('z', 'y')"#, r#"'y1'; NULL"#),
+        (
+            r#"SELECT u.id, p.id FROM u JOIN p ON p.uid = u.id"#,
+            r#"1,10; 1,11; 2,12; 5,14"#,
+        ),
+        (
+            r#"SELECT u.id, p.id FROM u LEFT JOIN p ON p.uid = u.id AND p.n > 1.9"#,
+            r#"1,11; 2,NULL; 3,NULL; 4,NULL; 5,14"#,
+        ),
+        (
+            r#"SELECT u.id, p.id FROM u LEFT JOIN p ON p.uid = u.id WHERE p.id IS NULL"#,
+            r#"3,NULL; 4,NULL"#,
+        ),
+        (
+            r#"SELECT u.id, p.id FROM u LEFT JOIN p ON p.uid = u.id WHERE p.n > 1.9"#,
+            r#"1,11; 5,14"#,
+        ),
+        (
+            r#"SELECT u.id, p.id FROM u LEFT JOIN p ON p.uid = u.id WHERE coalesce(p.n, 9) > 5"#,
+            r#"2,12; 3,NULL; 4,NULL"#,
+        ),
+        (
+            r#"SELECT p.id, u.id FROM u RIGHT JOIN p ON p.uid = u.id"#,
+            r#"10,1; 11,1; 12,2; 13,NULL; 14,5; 15,NULL"#,
+        ),
+        (
+            r#"SELECT u.id, p.id FROM u FULL JOIN p ON p.uid = u.id"#,
+            r#"1,10; 1,11; 2,12; 3,NULL; 4,NULL; 5,14; NULL,13; NULL,15"#,
+        ),
+        (
+            r#"SELECT u.id, p.id, k.v FROM u, p, k WHERE p.uid = u.id AND k.b = u.id AND k.a = 'x'"#,
+            r#"1,10,'x1'; 1,11,'x1'; 2,12,'x2'"#,
+        ),
+        (
+            r#"SELECT a.id, b.id FROM u a JOIN u b ON a.name = b.name AND a.id < b.id"#,
+            r#"1,5"#,
+        ),
+        (
+            r#"SELECT a.id, b.id FROM u a JOIN u b ON a.age IS b.age WHERE a.id <> b.id"#,
+            r#"1,5; 5,1"#,
+        ),
+        (
+            r#"SELECT count(*) FROM u JOIN p ON u.id = p.uid OR u.name = p.tag"#,
+            r#"4"#,
+        ),
+        (
+            r#"SELECT id, n FROM p ORDER BY n DESC LIMIT 2"#,
+            r#"15,6.0; 14,5.0"#,
+        ),
+        (
+            r#"SELECT id FROM p ORDER BY id LIMIT 2 OFFSET 3"#,
+            r#"13; 14"#,
+        ),
+        (
+            r#"SELECT u.id, p.id FROM u JOIN p ON p.uid = u.id ORDER BY p.id DESC LIMIT 2"#,
+            r#"5,14; 2,12"#,
+        ),
+        (
+            r#"SELECT DISTINCT city FROM u ORDER BY city LIMIT 2"#,
+            r#"NULL; 'Oslo'"#,
+        ),
+        (
+            r#"SELECT (SELECT p.id FROM p WHERE p.uid = u.id ORDER BY p.n DESC) FROM u ORDER BY id"#,
+            r#"11; 12; NULL; NULL; 14"#,
+        ),
+        (
+            r#"SELECT id FROM u LEFT JOIN (SELECT uid, sum(n) s FROM p GROUP BY uid) q ON q.uid = u.id WHERE q.s > 3"#,
+            r#"1; 5"#,
+        ),
+        (
+            r#"SELECT u.id FROM u WHERE missing = 1"#,
+            r#"error: no such column: missing"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
+/// `WHERE ... ORDER BY ... LIMIT` over a rowid range, an index range and one key of an index.
+#[test]
+fn ordered_limits_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE m(id INTEGER PRIMARY KEY, room TEXT, at INT, who TEXT COLLATE NOCASE)"#,
+        r#"CREATE INDEX m_room_at ON m(room, at)"#,
+        r#"CREATE INDEX m_at ON m(at DESC)"#,
+        r#"CREATE INDEX m_who ON m(who)"#,
+        r#"INSERT INTO m VALUES(1,'x',50,'Al'),(2,'y',NULL,'bo'),(3,'x',30,'AL'),(4,'x',NULL,'cy'),(5,'y',10,NULL),(6,'x',40,'Bo'),(7,'x',20,'al'),(9,'y',60,'dee')"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT id FROM m WHERE id > 3 ORDER BY id LIMIT 2"#,
+            r#"4; 5"#,
+        ),
+        (
+            r#"SELECT id FROM m WHERE id < 8 ORDER BY id DESC LIMIT 3"#,
+            r#"7; 6; 5"#,
+        ),
+        (
+            r#"SELECT id FROM m WHERE id <= 7.5 ORDER BY id DESC LIMIT 1"#,
+            r#"7"#,
+        ),
+        (
+            r#"SELECT id FROM m WHERE id BETWEEN 2 AND 6 ORDER BY id DESC LIMIT 2 OFFSET 1"#,
+            r#"5; 4"#,
+        ),
+        (
+            r#"SELECT id FROM m WHERE who LIKE '%o' ORDER BY id DESC LIMIT 1"#,
+            r#"6"#,
+        ),
+        (
+            r#"SELECT id, at FROM m WHERE at > 20 ORDER BY at LIMIT 2"#,
+            r#"3,30; 6,40"#,
+        ),
+        (
+            r#"SELECT id, at FROM m WHERE at > 20 ORDER BY at DESC LIMIT 2"#,
+            r#"9,60; 1,50"#,
+        ),
+        (
+            r#"SELECT id, at FROM m WHERE at <= 40 ORDER BY at LIMIT 10"#,
+            r#"5,10; 7,20; 3,30; 6,40"#,
+        ),
+        (
+            r#"SELECT id, at FROM m WHERE at < 40 ORDER BY at DESC LIMIT 10"#,
+            r#"3,30; 7,20; 5,10"#,
+        ),
+        (
+            r#"SELECT id, at FROM m WHERE room = 'x' ORDER BY at LIMIT 3"#,
+            r#"4,NULL; 7,20; 3,30"#,
+        ),
+        (
+            r#"SELECT id, at FROM m WHERE room = 'x' ORDER BY at DESC LIMIT 5"#,
+            r#"1,50; 6,40; 3,30; 7,20; 4,NULL"#,
+        ),
+        (
+            r#"SELECT id, at FROM m WHERE room = 'x' ORDER BY at DESC NULLS FIRST LIMIT 2"#,
+            r#"4,NULL; 1,50"#,
+        ),
+        (
+            r#"SELECT id FROM m WHERE at = 30 ORDER BY id DESC LIMIT 3"#,
+            r#"3"#,
+        ),
+        (
+            r#"SELECT id FROM m WHERE who = 'AL' ORDER BY id DESC LIMIT 2"#,
+            r#"7; 3"#,
+        ),
+        (
+            r#"SELECT id FROM m WHERE who = 'AL' ORDER BY id LIMIT 2"#,
+            r#"1; 3"#,
+        ),
+        (
+            r#"SELECT id, who FROM m WHERE who > 'al' ORDER BY who, id LIMIT 2"#,
+            r#"2,'bo'; 6,'Bo'"#,
+        ),
+        (
+            r#"SELECT who FROM m WHERE who >= 'b' ORDER BY who COLLATE BINARY LIMIT 2"#,
+            r#"'Bo'; 'bo'"#,
+        ),
+        (
+            r#"SELECT id AS k FROM m WHERE id > 2 ORDER BY k DESC LIMIT 2"#,
+            r#"9; 7"#,
+        ),
+        (
+            r#"SELECT at, id FROM m WHERE id > 2 AND at > 0 ORDER BY 1 LIMIT 2"#,
+            r#"10,5; 20,7"#,
+        ),
+        (
+            r#"SELECT -id AS id FROM m WHERE m.id > 2 ORDER BY id LIMIT 2"#,
+            r#"-9; -7"#,
+        ),
+        (
+            r#"SELECT id FROM m WHERE id > 3 ORDER BY id LIMIT 0"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT id FROM m WHERE id > 100 ORDER BY id DESC LIMIT 2"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT (SELECT id FROM m WHERE id < 5 ORDER BY id DESC), EXISTS (SELECT 1 FROM m WHERE at > 55)"#,
+            r#"4,1"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
+/// A real column wins over a result alias of the same name.
+#[test]
+fn where_can_use_result_aliases_like_sqlite() {
+    let setup = [
+        r#"CREATE TABLE u(id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE, age INT, city TEXT)"#,
+        r#"CREATE INDEX u_name ON u(name)"#,
+        r#"CREATE INDEX u_city_age ON u(city, age)"#,
+        r#"INSERT INTO u VALUES(1,'Ann',30,'Oslo'),(2,'bob',25,'Rome'),(3,'Cat',NULL,'Oslo'),(4,'dan',41,NULL),(5,'ann',30,'Rome')"#,
+        r#"CREATE TABLE p(id INTEGER PRIMARY KEY, uid INT, tag, n REAL)"#,
+        r#"CREATE INDEX p_uid ON p(uid)"#,
+        r#"CREATE INDEX p_tag ON p(tag)"#,
+        r#"INSERT INTO p VALUES(10,1,'a',1.5),(11,1,2,2.0),(12,2,'2',NULL),(13,NULL,2.0,4.0),(14,5,'A',5.0),(15,99,NULL,6.0)"#,
+        r#"CREATE TABLE k(a TEXT, b INT, v, PRIMARY KEY(a, b)) WITHOUT ROWID"#,
+        r#"INSERT INTO k VALUES('x',1,'x1'),('x',2,'x2'),('y',1,'y1'),('z',3,NULL)"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT id, age * 2 AS twice FROM u WHERE twice > 55"#,
+            r#"1,60; 4,82; 5,60"#,
+        ),
+        (
+            r#"SELECT id, age + 1 AS age FROM u WHERE age = 30"#,
+            r#"1,31; 5,31"#,
+        ),
+        (r#"SELECT id AS x FROM u WHERE x = 2"#, r#"2"#),
+        (
+            r#"SELECT id, upper(city) c FROM u WHERE c = 'ROME'"#,
+            r#"2,'ROME'; 5,'ROME'"#,
+        ),
+        (
+            r#"SELECT sum(age) AS n FROM u WHERE n > 1 GROUP BY city"#,
+            r#"error: misuse of aggregate: sum()"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(*) FROM p WHERE uid = u.id) AS posts FROM u WHERE posts > 1"#,
+            r#"1,2"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
+/// Which row supplies the bare columns of an aggregate query.
+#[test]
+fn min_max_and_group_rows_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE u(id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE, age INT, city TEXT)"#,
+        r#"CREATE INDEX u_name ON u(name)"#,
+        r#"CREATE INDEX u_city_age ON u(city, age)"#,
+        r#"INSERT INTO u VALUES(1,'Ann',30,'Oslo'),(2,'bob',25,'Rome'),(3,'Cat',NULL,'Oslo'),(4,'dan',41,NULL),(5,'ann',30,'Rome')"#,
+        r#"CREATE TABLE p(id INTEGER PRIMARY KEY, uid INT, tag, n REAL)"#,
+        r#"CREATE INDEX p_uid ON p(uid)"#,
+        r#"CREATE INDEX p_tag ON p(tag)"#,
+        r#"INSERT INTO p VALUES(10,1,'a',1.5),(11,1,2,2.0),(12,2,'2',NULL),(13,NULL,2.0,4.0),(14,5,'A',5.0),(15,99,NULL,6.0)"#,
+        r#"CREATE TABLE k(a TEXT, b INT, v, PRIMARY KEY(a, b)) WITHOUT ROWID"#,
+        r#"INSERT INTO k VALUES('x',1,'x1'),('x',2,'x2'),('y',1,'y1'),('z',3,NULL)"#,
+        r#"CREATE TABLE g(a, b, c)"#,
+        r#"INSERT INTO g VALUES(1,NULL,'n'),(1.0,5,'five'),(1,3,'three'),(2,7,'seven'),(2,7,'again')"#,
+    ];
+    let cases = [
+        (r#"SELECT max(id), min(id) FROM u"#, r#"5,1"#),
+        (r#"SELECT max(id) FROM u WHERE id < 3"#, r#"2"#),
+        (r#"SELECT min(name) FROM u"#, r#"'Ann'"#),
+        (r#"SELECT max(age), id FROM u"#, r#"41,4"#),
+        (r#"SELECT min(age), id FROM u"#, r#"25,2"#),
+        (r#"SELECT max(id) FROM p WHERE 0"#, r#"NULL"#),
+        (r#"SELECT max(uid), min(uid) FROM p"#, r#"99,1"#),
+        (r#"SELECT max(n) FROM p"#, r#"6.0"#),
+        (r#"SELECT max(a), max(b) FROM k"#, r#"'z',3"#),
+        (
+            r#"SELECT a, c, max(b) FROM g GROUP BY a"#,
+            r#"1.0,'five',5; 2,'seven',7"#,
+        ),
+        (
+            r#"SELECT a, c, min(b) FROM g GROUP BY a"#,
+            r#"1,'three',3; 2,'seven',7"#,
+        ),
+        (
+            r#"SELECT a, c FROM g GROUP BY a HAVING max(b) > 1"#,
+            r#"1.0,'five'; 2,'seven'"#,
+        ),
+        (r#"SELECT c, min(b), max(b) FROM g"#, r#"'seven',3,7"#),
+        (
+            r#"SELECT a, c FROM g GROUP BY a ORDER BY max(b) DESC"#,
+            r#"2,'seven'; 1.0,'five'"#,
+        ),
+        (
+            r#"SELECT a + 1, c, max(b) FROM g GROUP BY a + 1"#,
+            r#"2,'five',5; 3,'seven',7"#,
+        ),
+        (
+            r#"SELECT a + 1 AS k, max(b) FROM g GROUP BY k"#,
+            r#"2,5; 3,7"#,
+        ),
+        (
+            r#"SELECT c, count(*) FROM g GROUP BY a"#,
+            r#"'n',3; 'seven',2"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
+/// Numbers in ORDER BY and GROUP BY.
+#[test]
+fn result_positions_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE u(id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE, age INT, city TEXT)"#,
+        r#"CREATE INDEX u_name ON u(name)"#,
+        r#"CREATE INDEX u_city_age ON u(city, age)"#,
+        r#"INSERT INTO u VALUES(1,'Ann',30,'Oslo'),(2,'bob',25,'Rome'),(3,'Cat',NULL,'Oslo'),(4,'dan',41,NULL),(5,'ann',30,'Rome')"#,
+        r#"CREATE TABLE p(id INTEGER PRIMARY KEY, uid INT, tag, n REAL)"#,
+        r#"CREATE INDEX p_uid ON p(uid)"#,
+        r#"CREATE INDEX p_tag ON p(tag)"#,
+        r#"INSERT INTO p VALUES(10,1,'a',1.5),(11,1,2,2.0),(12,2,'2',NULL),(13,NULL,2.0,4.0),(14,5,'A',5.0),(15,99,NULL,6.0)"#,
+        r#"CREATE TABLE k(a TEXT, b INT, v, PRIMARY KEY(a, b)) WITHOUT ROWID"#,
+        r#"INSERT INTO k VALUES('x',1,'x1'),('x',2,'x2'),('y',1,'y1'),('z',3,NULL)"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT name, id FROM u ORDER BY 2 DESC LIMIT 2"#,
+            r#"'ann',5; 'dan',4"#,
+        ),
+        (
+            r#"SELECT name, id FROM u ORDER BY +2 DESC LIMIT 2"#,
+            r#"'ann',5; 'dan',4"#,
+        ),
+        (
+            r#"SELECT id FROM u ORDER BY 2"#,
+            r#"error: 1st ORDER BY term out of range - should be between 1 and 1"#,
+        ),
+        (
+            r#"SELECT id FROM u ORDER BY -1"#,
+            r#"error: 1st ORDER BY term out of range - should be between 1 and 1"#,
+        ),
+        (
+            r#"SELECT id FROM u ORDER BY 0x2"#,
+            r#"error: 1st ORDER BY term out of range - should be between 1 and 1"#,
+        ),
+        (r#"SELECT count(*) FROM u ORDER BY 5000000000"#, r#"5"#),
+        (r#"SELECT count(*) FROM u GROUP BY 5000000000"#, r#"5"#),
+        (
+            r#"SELECT id FROM u GROUP BY 3"#,
+            r#"error: 1st GROUP BY term out of range - should be between 1 and 1"#,
+        ),
+        (
+            r#"SELECT 1 UNION SELECT 2 ORDER BY 5000000000"#,
+            r#"error: 1st ORDER BY term does not match any column in the result set"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
+/// Editing one key must not reformat the numbers in the others.
+#[test]
+fn json_numbers_keep_their_text() {
+    let setup = [];
+    let cases = [
+        (
+            r#"SELECT json('{"id":12345678901234567890,"p":1.50,"e":1E5,"z":-0.0}')"#,
+            r#"'{"id":12345678901234567890,"p":1.50,"e":1E5,"z":-0.0}'"#,
+        ),
+        (
+            r#"SELECT json_set('{"id":12345678901234567890,"p":1.50}', '$.x', 1)"#,
+            r#"'{"id":12345678901234567890,"p":1.50,"x":1}'"#,
+        ),
+        (
+            r#"SELECT json_remove('[1.10,-0,2]', '$[2]')"#,
+            r#"'[1.10,-0]'"#,
+        ),
+        (
+            r#"SELECT json_extract('[1.50,1e2,-0,12345678901234567890]', '$[0]', '$[1]')"#,
+            r#"'[1.50,1e2]'"#,
+        ),
+        (
+            r#"SELECT json_extract('[1.50]', '$[0]'), typeof(json_extract('[-0]', '$[0]')), json_type('[12345678901234567890]', '$[0]')"#,
+            r#"1.5,'integer','integer'"#,
+        ),
+        (
+            r#"SELECT '[1.50,{"a":2.0}]' -> '$[1]', '[1.50]' ->> 0"#,
+            r#"'{"a":2.0}',1.5"#,
+        ),
+        (
+            r#"SELECT json('[Infinity,-Infinity]')"#,
+            r#"'[9e999,-9e999]'"#,
+        ),
+        (
+            r#"SELECT value, type, atom FROM json_each('[1.50,2,3.0]') ORDER BY key"#,
+            r#"1.5,'real',1.5; 2,'integer',2; 3.0,'real',3.0"#,
+        ),
+        (
+            r#"SELECT json_valid('[1]', NULL)"#,
+            r#"error: FLAGS parameter to json_valid() must be between 1 and 15"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
+/// `UPDATE`/`DELETE` find their rows through the same planner as `SELECT`.
+#[test]
+fn indexed_update_and_delete_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE u(id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE, age INT, city TEXT)"#,
+        r#"CREATE INDEX u_name ON u(name)"#,
+        r#"CREATE INDEX u_city_age ON u(city, age)"#,
+        r#"INSERT INTO u VALUES(1,'Ann',30,'Oslo'),(2,'bob',25,'Rome'),(3,'Cat',NULL,'Oslo'),(4,'dan',41,NULL),(5,'ann',30,'Rome')"#,
+        r#"CREATE TABLE p(id INTEGER PRIMARY KEY, uid INT, tag, n REAL)"#,
+        r#"CREATE INDEX p_uid ON p(uid)"#,
+        r#"CREATE INDEX p_tag ON p(tag)"#,
+        r#"INSERT INTO p VALUES(10,1,'a',1.5),(11,1,2,2.0),(12,2,'2',NULL),(13,NULL,2.0,4.0),(14,5,'A',5.0),(15,99,NULL,6.0)"#,
+        r#"CREATE TABLE k(a TEXT, b INT, v, PRIMARY KEY(a, b)) WITHOUT ROWID"#,
+        r#"INSERT INTO k VALUES('x',1,'x1'),('x',2,'x2'),('y',1,'y1'),('z',3,NULL)"#,
+        r#"CREATE TRIGGER k_ins AFTER INSERT ON k BEGIN UPDATE u SET age = new.b WHERE id = new.b; DELETE FROM p WHERE uid = new.b OR tag = new.v; END"#,
+    ];
+    let cases = [
+        (
+            r#"UPDATE u SET age = 0 WHERE id IN (1, 5, 9)"#,
+            r#"-> 'k','x',1,'x1',NULL; 'k','x',2,'x2',NULL; 'k','y',1,'y1',NULL; 'k','z',3,NULL,NULL; 'p',10,1,'a',1.5; 'p',11,1,2,2.0; 'p',12,2,'2',NULL; 'p',13,NULL,2.0,4.0; 'p',14,5,'A',5.0; 'p',15,99,NULL,6.0; 'u',1,'Ann',0,'Oslo'; 'u',2,'bob',25,'Rome'; 'u',3,'Cat',NULL,'Oslo'; 'u',4,'dan',41,NULL; 'u',5,'ann',0,'Rome'"#,
+        ),
+        (
+            r#"UPDATE u SET age = 0 WHERE name = 'ANN'"#,
+            r#"-> 'k','x',1,'x1',NULL; 'k','x',2,'x2',NULL; 'k','y',1,'y1',NULL; 'k','z',3,NULL,NULL; 'p',10,1,'a',1.5; 'p',11,1,2,2.0; 'p',12,2,'2',NULL; 'p',13,NULL,2.0,4.0; 'p',14,5,'A',5.0; 'p',15,99,NULL,6.0; 'u',1,'Ann',0,'Oslo'; 'u',2,'bob',25,'Rome'; 'u',3,'Cat',NULL,'Oslo'; 'u',4,'dan',41,NULL; 'u',5,'ann',0,'Rome'"#,
+        ),
+        (
+            r#"UPDATE u SET id = id + 1 WHERE id >= 4"#,
+            r#"error: UNIQUE constraint failed: u.id -> 'k','x',1,'x1',NULL; 'k','x',2,'x2',NULL; 'k','y',1,'y1',NULL; 'k','z',3,NULL,NULL; 'p',10,1,'a',1.5; 'p',11,1,2,2.0; 'p',12,2,'2',NULL; 'p',13,NULL,2.0,4.0; 'p',14,5,'A',5.0; 'p',15,99,NULL,6.0; 'u',1,'Ann',30,'Oslo'; 'u',2,'bob',25,'Rome'; 'u',3,'Cat',NULL,'Oslo'; 'u',4,'dan',41,NULL; 'u',5,'ann',30,'Rome'"#,
+        ),
+        (
+            r#"UPDATE u SET city = 'Rome' WHERE city = 'Oslo'"#,
+            r#"-> 'k','x',1,'x1',NULL; 'k','x',2,'x2',NULL; 'k','y',1,'y1',NULL; 'k','z',3,NULL,NULL; 'p',10,1,'a',1.5; 'p',11,1,2,2.0; 'p',12,2,'2',NULL; 'p',13,NULL,2.0,4.0; 'p',14,5,'A',5.0; 'p',15,99,NULL,6.0; 'u',1,'Ann',30,'Rome'; 'u',2,'bob',25,'Rome'; 'u',3,'Cat',NULL,'Rome'; 'u',4,'dan',41,NULL; 'u',5,'ann',30,'Rome'"#,
+        ),
+        (
+            r#"UPDATE u SET age = 1 WHERE id = 2 OR city = 'Oslo' OR name = 'dan'"#,
+            r#"-> 'k','x',1,'x1',NULL; 'k','x',2,'x2',NULL; 'k','y',1,'y1',NULL; 'k','z',3,NULL,NULL; 'p',10,1,'a',1.5; 'p',11,1,2,2.0; 'p',12,2,'2',NULL; 'p',13,NULL,2.0,4.0; 'p',14,5,'A',5.0; 'p',15,99,NULL,6.0; 'u',1,'Ann',1,'Oslo'; 'u',2,'bob',1,'Rome'; 'u',3,'Cat',1,'Oslo'; 'u',4,'dan',1,NULL; 'u',5,'ann',30,'Rome'"#,
+        ),
+        (
+            r#"UPDATE p SET n = 0 WHERE uid IN (SELECT id FROM u WHERE city = 'Rome')"#,
+            r#"-> 'k','x',1,'x1',NULL; 'k','x',2,'x2',NULL; 'k','y',1,'y1',NULL; 'k','z',3,NULL,NULL; 'p',10,1,'a',1.5; 'p',11,1,2,2.0; 'p',12,2,'2',0.0; 'p',13,NULL,2.0,4.0; 'p',14,5,'A',0.0; 'p',15,99,NULL,6.0; 'u',1,'Ann',30,'Oslo'; 'u',2,'bob',25,'Rome'; 'u',3,'Cat',NULL,'Oslo'; 'u',4,'dan',41,NULL; 'u',5,'ann',30,'Rome'"#,
+        ),
+        (
+            r#"UPDATE p SET uid = (SELECT id FROM u WHERE u.id > p.uid ORDER BY id LIMIT 1) WHERE uid < 5"#,
+            r#"-> 'k','x',1,'x1',NULL; 'k','x',2,'x2',NULL; 'k','y',1,'y1',NULL; 'k','z',3,NULL,NULL; 'p',10,2,'a',1.5; 'p',11,2,2,2.0; 'p',12,3,'2',NULL; 'p',13,NULL,2.0,4.0; 'p',14,5,'A',5.0; 'p',15,99,NULL,6.0; 'u',1,'Ann',30,'Oslo'; 'u',2,'bob',25,'Rome'; 'u',3,'Cat',NULL,'Oslo'; 'u',4,'dan',41,NULL; 'u',5,'ann',30,'Rome'"#,
+        ),
+        (
+            r#"WITH q(i) AS (SELECT 1 UNION ALL SELECT 2) UPDATE p SET n = -1 WHERE uid IN (SELECT i FROM q)"#,
+            r#"-> 'k','x',1,'x1',NULL; 'k','x',2,'x2',NULL; 'k','y',1,'y1',NULL; 'k','z',3,NULL,NULL; 'p',10,1,'a',-1.0; 'p',11,1,2,-1.0; 'p',12,2,'2',-1.0; 'p',13,NULL,2.0,4.0; 'p',14,5,'A',5.0; 'p',15,99,NULL,6.0; 'u',1,'Ann',30,'Oslo'; 'u',2,'bob',25,'Rome'; 'u',3,'Cat',NULL,'Oslo'; 'u',4,'dan',41,NULL; 'u',5,'ann',30,'Rome'"#,
+        ),
+        (
+            r#"UPDATE k SET v = 'new' WHERE a = 'x' AND b = 2"#,
+            r#"-> 'k','x',1,'x1',NULL; 'k','x',2,'new',NULL; 'k','y',1,'y1',NULL; 'k','z',3,NULL,NULL; 'p',10,1,'a',1.5; 'p',11,1,2,2.0; 'p',12,2,'2',NULL; 'p',13,NULL,2.0,4.0; 'p',14,5,'A',5.0; 'p',15,99,NULL,6.0; 'u',1,'Ann',30,'Oslo'; 'u',2,'bob',25,'Rome'; 'u',3,'Cat',NULL,'Oslo'; 'u',4,'dan',41,NULL; 'u',5,'ann',30,'Rome'"#,
+        ),
+        (
+            r#"UPDATE k SET b = b + 1 WHERE a = 'x'"#,
+            r#"error: UNIQUE constraint failed: k.a, k.b -> 'k','x',1,'x1',NULL; 'k','x',2,'x2',NULL; 'k','y',1,'y1',NULL; 'k','z',3,NULL,NULL; 'p',10,1,'a',1.5; 'p',11,1,2,2.0; 'p',12,2,'2',NULL; 'p',13,NULL,2.0,4.0; 'p',14,5,'A',5.0; 'p',15,99,NULL,6.0; 'u',1,'Ann',30,'Oslo'; 'u',2,'bob',25,'Rome'; 'u',3,'Cat',NULL,'Oslo'; 'u',4,'dan',41,NULL; 'u',5,'ann',30,'Rome'"#,
+        ),
+        (
+            r#"UPDATE k SET a = 'w' WHERE a > 'x'"#,
+            r#"-> 'k','w',1,'y1',NULL; 'k','w',3,NULL,NULL; 'k','x',1,'x1',NULL; 'k','x',2,'x2',NULL; 'p',10,1,'a',1.5; 'p',11,1,2,2.0; 'p',12,2,'2',NULL; 'p',13,NULL,2.0,4.0; 'p',14,5,'A',5.0; 'p',15,99,NULL,6.0; 'u',1,'Ann',30,'Oslo'; 'u',2,'bob',25,'Rome'; 'u',3,'Cat',NULL,'Oslo'; 'u',4,'dan',41,NULL; 'u',5,'ann',30,'Rome'"#,
+        ),
+        (
+            r#"DELETE FROM k WHERE a = 'x'"#,
+            r#"-> 'k','y',1,'y1',NULL; 'k','z',3,NULL,NULL; 'p',10,1,'a',1.5; 'p',11,1,2,2.0; 'p',12,2,'2',NULL; 'p',13,NULL,2.0,4.0; 'p',14,5,'A',5.0; 'p',15,99,NULL,6.0; 'u',1,'Ann',30,'Oslo'; 'u',2,'bob',25,'Rome'; 'u',3,'Cat',NULL,'Oslo'; 'u',4,'dan',41,NULL; 'u',5,'ann',30,'Rome'"#,
+        ),
+        (
+            r#"DELETE FROM k WHERE b = 1"#,
+            r#"-> 'k','x',2,'x2',NULL; 'k','z',3,NULL,NULL; 'p',10,1,'a',1.5; 'p',11,1,2,2.0; 'p',12,2,'2',NULL; 'p',13,NULL,2.0,4.0; 'p',14,5,'A',5.0; 'p',15,99,NULL,6.0; 'u',1,'Ann',30,'Oslo'; 'u',2,'bob',25,'Rome'; 'u',3,'Cat',NULL,'Oslo'; 'u',4,'dan',41,NULL; 'u',5,'ann',30,'Rome'"#,
+        ),
+        (
+            r#"DELETE FROM u WHERE id IN (SELECT uid FROM p WHERE n > 1)"#,
+            r#"-> 'k','x',1,'x1',NULL; 'k','x',2,'x2',NULL; 'k','y',1,'y1',NULL; 'k','z',3,NULL,NULL; 'p',10,1,'a',1.5; 'p',11,1,2,2.0; 'p',12,2,'2',NULL; 'p',13,NULL,2.0,4.0; 'p',14,5,'A',5.0; 'p',15,99,NULL,6.0; 'u',2,'bob',25,'Rome'; 'u',3,'Cat',NULL,'Oslo'; 'u',4,'dan',41,NULL"#,
+        ),
+        (
+            r#"DELETE FROM u WHERE NOT EXISTS (SELECT 1 FROM p WHERE p.uid = u.id)"#,
+            r#"-> 'k','x',1,'x1',NULL; 'k','x',2,'x2',NULL; 'k','y',1,'y1',NULL; 'k','z',3,NULL,NULL; 'p',10,1,'a',1.5; 'p',11,1,2,2.0; 'p',12,2,'2',NULL; 'p',13,NULL,2.0,4.0; 'p',14,5,'A',5.0; 'p',15,99,NULL,6.0; 'u',1,'Ann',30,'Oslo'; 'u',2,'bob',25,'Rome'; 'u',5,'ann',30,'Rome'"#,
+        ),
+        (
+            r#"DELETE FROM p WHERE tag = 2"#,
+            r#"-> 'k','x',1,'x1',NULL; 'k','x',2,'x2',NULL; 'k','y',1,'y1',NULL; 'k','z',3,NULL,NULL; 'p',10,1,'a',1.5; 'p',12,2,'2',NULL; 'p',14,5,'A',5.0; 'p',15,99,NULL,6.0; 'u',1,'Ann',30,'Oslo'; 'u',2,'bob',25,'Rome'; 'u',3,'Cat',NULL,'Oslo'; 'u',4,'dan',41,NULL; 'u',5,'ann',30,'Rome'"#,
+        ),
+        (
+            r#"DELETE FROM p WHERE uid = NULL"#,
+            r#"-> 'k','x',1,'x1',NULL; 'k','x',2,'x2',NULL; 'k','y',1,'y1',NULL; 'k','z',3,NULL,NULL; 'p',10,1,'a',1.5; 'p',11,1,2,2.0; 'p',12,2,'2',NULL; 'p',13,NULL,2.0,4.0; 'p',14,5,'A',5.0; 'p',15,99,NULL,6.0; 'u',1,'Ann',30,'Oslo'; 'u',2,'bob',25,'Rome'; 'u',3,'Cat',NULL,'Oslo'; 'u',4,'dan',41,NULL; 'u',5,'ann',30,'Rome'"#,
+        ),
+        (
+            r#"DELETE FROM p WHERE n > 1.9 AND n < 5"#,
+            r#"-> 'k','x',1,'x1',NULL; 'k','x',2,'x2',NULL; 'k','y',1,'y1',NULL; 'k','z',3,NULL,NULL; 'p',10,1,'a',1.5; 'p',12,2,'2',NULL; 'p',14,5,'A',5.0; 'p',15,99,NULL,6.0; 'u',1,'Ann',30,'Oslo'; 'u',2,'bob',25,'Rome'; 'u',3,'Cat',NULL,'Oslo'; 'u',4,'dan',41,NULL; 'u',5,'ann',30,'Rome'"#,
+        ),
+        (
+            r#"INSERT INTO k VALUES('x', 5, 'A')"#,
+            r#"-> 'k','x',1,'x1',NULL; 'k','x',2,'x2',NULL; 'k','x',5,'A',NULL; 'k','y',1,'y1',NULL; 'k','z',3,NULL,NULL; 'p',10,1,'a',1.5; 'p',11,1,2,2.0; 'p',12,2,'2',NULL; 'p',13,NULL,2.0,4.0; 'p',15,99,NULL,6.0; 'u',1,'Ann',30,'Oslo'; 'u',2,'bob',25,'Rome'; 'u',3,'Cat',NULL,'Oslo'; 'u',4,'dan',41,NULL; 'u',5,'ann',5,'Rome'"#,
+        ),
+        (
+            r#"INSERT INTO k VALUES('n', 2, 2)"#,
+            r#"-> 'k','n',2,2,NULL; 'k','x',1,'x1',NULL; 'k','x',2,'x2',NULL; 'k','y',1,'y1',NULL; 'k','z',3,NULL,NULL; 'p',10,1,'a',1.5; 'p',14,5,'A',5.0; 'p',15,99,NULL,6.0; 'u',1,'Ann',30,'Oslo'; 'u',2,'bob',2,'Rome'; 'u',3,'Cat',NULL,'Oslo'; 'u',4,'dan',41,NULL; 'u',5,'ann',30,'Rome'"#,
+        ),
+        (
+            r#"UPDATE u SET age = 1 WHERE nope = 2"#,
+            r#"error: no such column: nope -> 'k','x',1,'x1',NULL; 'k','x',2,'x2',NULL; 'k','y',1,'y1',NULL; 'k','z',3,NULL,NULL; 'p',10,1,'a',1.5; 'p',11,1,2,2.0; 'p',12,2,'2',NULL; 'p',13,NULL,2.0,4.0; 'p',14,5,'A',5.0; 'p',15,99,NULL,6.0; 'u',1,'Ann',30,'Oslo'; 'u',2,'bob',25,'Rome'; 'u',3,'Cat',NULL,'Oslo'; 'u',4,'dan',41,NULL; 'u',5,'ann',30,'Rome'"#,
+        ),
+        (
+            r#"DELETE FROM u WHERE id = 77 AND nope = 2"#,
+            r#"error: no such column: nope -> 'k','x',1,'x1',NULL; 'k','x',2,'x2',NULL; 'k','y',1,'y1',NULL; 'k','z',3,NULL,NULL; 'p',10,1,'a',1.5; 'p',11,1,2,2.0; 'p',12,2,'2',NULL; 'p',13,NULL,2.0,4.0; 'p',14,5,'A',5.0; 'p',15,99,NULL,6.0; 'u',1,'Ann',30,'Oslo'; 'u',2,'bob',25,'Rome'; 'u',3,'Cat',NULL,'Oslo'; 'u',4,'dan',41,NULL; 'u',5,'ann',30,'Rome'"#,
+        ),
+    ];
+    check(
+        &setup,
+        &cases,
+        Some(
+            r#"SELECT 'u', id, name, age, city FROM u UNION ALL SELECT 'p', id, uid, tag, n FROM p UNION ALL SELECT 'k', a, b, v, NULL FROM k"#,
+        ),
+    );
+}
+
+/// Error text, and `changes()`, `total_changes()` and `last_insert_rowid()` after each statement.
+#[test]
+fn constraint_errors_and_counters_match_sqlite() {
+    let setup = [
+        r#"PRAGMA foreign_keys = ON"#,
+        r#"CREATE TABLE par(a INTEGER PRIMARY KEY)"#,
+        r#"CREATE TABLE chi(id INTEGER PRIMARY KEY, x UNIQUE, y REFERENCES par, z NOT NULL DEFAULT 1, UNIQUE(y, z))"#,
+        r#"CREATE UNIQUE INDEX chi_expr ON chi(lower(x))"#,
+        r#"CREATE TABLE st(a INT NOT NULL, b INT) STRICT"#,
+        r#"CREATE TABLE sg(a INT NOT NULL, b INT, v ANY AS (a)) STRICT"#,
+        r#"INSERT INTO par VALUES(1),(2),(3)"#,
+        r#"INSERT INTO chi VALUES(1,'one',1,1),(2,'two',2,1)"#,
+    ];
+    let cases = [
+        (
+            r#"INSERT INTO chi VALUES(3,'one',3,1)"#,
+            r#"error: UNIQUE constraint failed: index 'chi_expr' -> 0,5,2"#,
+        ),
+        (
+            r#"INSERT INTO chi VALUES(1,'new',3,1)"#,
+            r#"error: UNIQUE constraint failed: chi.id -> 0,5,2"#,
+        ),
+        (
+            r#"INSERT INTO chi VALUES(3,'new',1,1)"#,
+            r#"error: UNIQUE constraint failed: chi.y, chi.z -> 0,5,2"#,
+        ),
+        (
+            r#"INSERT INTO chi VALUES(3,'ONE',3,1)"#,
+            r#"error: UNIQUE constraint failed: index 'chi_expr' -> 0,5,2"#,
+        ),
+        (
+            r#"INSERT INTO chi VALUES(3,'new',3,NULL)"#,
+            r#"error: NOT NULL constraint failed: chi.z -> 0,5,2"#,
+        ),
+        (
+            r#"INSERT INTO chi VALUES(3,'a',3,1),(4,'one',3,2)"#,
+            r#"error: UNIQUE constraint failed: index 'chi_expr' -> 0,5,3"#,
+        ),
+        (
+            r#"INSERT INTO chi VALUES(3,'a',9,1)"#,
+            r#"error: FOREIGN KEY constraint failed -> 0,5,2"#,
+        ),
+        (
+            r#"INSERT INTO chi VALUES(3,'a',3,1),(4,'b',9,2)"#,
+            r#"error: FOREIGN KEY constraint failed -> 0,5,4"#,
+        ),
+        (
+            r#"INSERT INTO chi SELECT 7,'a',9,1"#,
+            r#"error: FOREIGN KEY constraint failed -> 0,5,7"#,
+        ),
+        (
+            r#"INSERT OR IGNORE INTO chi VALUES(3,'one',3,1)"#,
+            r#"-> 0,5,2"#,
+        ),
+        (
+            r#"INSERT OR REPLACE INTO chi VALUES(3,'one',3,1)"#,
+            r#"-> 1,6,3"#,
+        ),
+        (
+            r#"INSERT INTO chi VALUES(1,2)"#,
+            r#"error: table chi has 4 columns but 2 values were supplied -> 2,5,2"#,
+        ),
+        (
+            r#"INSERT INTO chi(id,x) VALUES(1,2,3)"#,
+            r#"error: 3 values for 2 columns -> 2,5,2"#,
+        ),
+        (
+            r#"INSERT INTO chi(nope) VALUES(1)"#,
+            r#"error: table chi has no column named nope -> 2,5,2"#,
+        ),
+        (
+            r#"INSERT INTO nope VALUES(1)"#,
+            r#"error: no such table: nope -> 2,5,2"#,
+        ),
+        (
+            r#"UPDATE chi SET z = NULL"#,
+            r#"error: NOT NULL constraint failed: chi.z -> 0,5,2"#,
+        ),
+        (
+            r#"UPDATE chi SET nope = 1"#,
+            r#"error: no such column: nope -> 2,5,2"#,
+        ),
+        (
+            r#"UPDATE chi SET x = 'same'"#,
+            r#"error: UNIQUE constraint failed: index 'chi_expr' -> 0,5,2"#,
+        ),
+        (
+            r#"DELETE FROM par"#,
+            r#"error: FOREIGN KEY constraint failed -> 0,5,2"#,
+        ),
+        (r#"DELETE FROM par WHERE a = 3"#, r#"-> 1,6,2"#),
+        (
+            r#"INSERT INTO st VALUES(NULL,'text')"#,
+            r#"error: NOT NULL constraint failed: st.a -> 0,5,2"#,
+        ),
+        (
+            r#"INSERT INTO sg VALUES(NULL,'text')"#,
+            r#"error: cannot store TEXT value in INT column sg.b -> 0,5,2"#,
+        ),
+        (
+            r#"INSERT INTO st VALUES(1,'text')"#,
+            r#"error: cannot store TEXT value in INT column st.b -> 0,5,2"#,
+        ),
+        (
+            r#"INSERT INTO chi(x) VALUES('new') ON CONFLICT(nope) DO NOTHING"#,
+            r#"error: no such column: nope -> 2,5,2"#,
+        ),
+        (
+            r#"INSERT INTO chi(id,x,y) VALUES(9,'one',3) ON CONFLICT(x) DO UPDATE SET z = 5"#,
+            r#"-> 1,6,2"#,
+        ),
+    ];
+    check(
+        &setup,
+        &cases,
+        Some(r#"SELECT changes(), total_changes(), last_insert_rowid()"#),
+    );
+}
+
+/// Steps charged by `sql` on a database of 2,000 users and 6,000 posts.
+fn steps_for(sql: &str) -> u64 {
+    let meter = Arc::new(BudgetMeter::new(ResourceLimits::default()));
+    let mut conn = SqliteConnection::open_in_memory(ConnectionOptions {
+        meter: Some(meter.clone() as Arc<dyn Meter>),
+        ..ConnectionOptions::default()
+    })
+    .unwrap();
+    for s in [
+        "CREATE TABLE u(id INTEGER PRIMARY KEY, name TEXT)",
+        "CREATE TABLE p(id INTEGER PRIMARY KEY, uid INT, slug TEXT UNIQUE)",
+        "CREATE INDEX p_uid ON p(uid)",
+        "CREATE TABLE k(a INT, b INT, v, PRIMARY KEY(a, b)) WITHOUT ROWID",
+        "INSERT INTO u WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 2000)
+         SELECT i, 'n' || i FROM c",
+        "INSERT INTO p WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 6000)
+         SELECT i, i % 2000 + 1, 's' || i FROM c",
+        "INSERT INTO k SELECT uid, id, slug FROM p",
+    ] {
+        conn.execute(s).unwrap();
+    }
+    let before = meter.usage().steps;
+    conn.execute(sql).unwrap();
+    meter.usage().steps - before
+}
+
+#[test]
+fn indexed_lookups_do_not_read_whole_tables() {
+    // Reading `p` or `k` once costs at least 6,000 steps.
+    for sql in [
+        "SELECT * FROM p WHERE uid = 7",
+        "SELECT * FROM p WHERE uid IN (7, 8) OR slug = 's9'",
+        "SELECT * FROM k WHERE a = 7",
+        "SELECT max(id) FROM p",
+        "SELECT min(uid) FROM p",
+        "SELECT max(uid) FROM p",
+        "SELECT u.name, p.slug FROM u JOIN p ON p.uid = u.id WHERE u.id = 7",
+        "SELECT u.name, p.slug FROM p JOIN u ON p.uid = u.id WHERE u.id = 7",
+        "SELECT EXISTS (SELECT 1 FROM p WHERE uid > 3)",
+        "SELECT (SELECT id FROM p WHERE uid > 3)",
+        "SELECT id FROM p WHERE uid > 3 LIMIT 20",
+        "SELECT * FROM p WHERE id < 5000 ORDER BY id DESC LIMIT 20",
+        "SELECT * FROM p WHERE uid > 3 ORDER BY uid LIMIT 20",
+        "SELECT * FROM p WHERE uid > 3 ORDER BY uid DESC LIMIT 20",
+        "SELECT * FROM p WHERE slug LIKE '%9%' ORDER BY id LIMIT 20",
+        "UPDATE p SET slug = 'x' || id WHERE uid IN (7, 8)",
+        "UPDATE p SET slug = 'x' || id WHERE uid = 7 OR slug = 's9'",
+        "UPDATE k SET v = 1 WHERE a = 7",
+        "DELETE FROM k WHERE a = 7 AND b > 10",
+        "DELETE FROM p WHERE id IN (SELECT id FROM u WHERE id < 5)",
+    ] {
+        let steps = steps_for(sql);
+        assert!(steps < 1_500, "{sql} took {steps} steps");
+    }
+    // One index lookup per user, rather than one scan of `p` (12 million rows in all).
+    for sql in [
+        "SELECT count(*) FROM u WHERE EXISTS (SELECT 1 FROM p WHERE p.uid = u.id)",
+        "SELECT id, (SELECT count(*) FROM p WHERE p.uid = u.id) FROM u",
+        "UPDATE u SET name = (SELECT slug FROM p WHERE p.uid = u.id)",
+        "DELETE FROM u WHERE NOT EXISTS (SELECT 1 FROM p WHERE p.uid = u.id)",
+    ] {
+        let steps = steps_for(sql);
+        assert!(steps < 300_000, "{sql} took {steps} steps");
+    }
+}
+
+#[test]
+fn deep_trigger_recursion_ends_in_an_error_and_leaves_the_connection_usable() {
+    let open = || {
+        let mut conn = SqliteConnection::open_in_memory(ConnectionOptions::default()).unwrap();
+        for s in [
+            "PRAGMA recursive_triggers = ON",
+            "CREATE TABLE t(n INT)",
+            "CREATE TRIGGER deeper AFTER INSERT ON t WHEN new.n > 0
+             BEGIN INSERT INTO t VALUES(new.n - 1); END",
+        ] {
+            conn.execute(s).unwrap();
+        }
+        conn
+    };
+    // A test thread has a 2 MiB stack, far less than 900 nested statements need.
+    let mut conn = open();
+    conn.execute("INSERT INTO t VALUES(900)").unwrap();
+    assert_eq!(run(&mut conn, "SELECT count(*) FROM t"), "901");
+
+    let mut conn = open();
+    let endless = run(&mut conn, "INSERT INTO t VALUES(1000000)");
+    assert!(endless.contains("triggers nested too deep"), "{endless}");
+    assert_eq!(run(&mut conn, "SELECT count(*) FROM t"), "0");
+    conn.execute("INSERT INTO t VALUES(3)").unwrap();
+    assert_eq!(run(&mut conn, "SELECT count(*) FROM t"), "4");
+}
+
+#[test]
+fn deep_foreign_key_cascades_finish() {
+    let mut conn = SqliteConnection::open_in_memory(ConnectionOptions::default()).unwrap();
+    for s in [
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE n(id INTEGER PRIMARY KEY, up INT REFERENCES n ON DELETE CASCADE)",
+        "CREATE INDEX n_up ON n(up)",
+        "INSERT INTO n WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 800)
+         SELECT i, nullif(i - 1, 0) FROM c",
+        "DELETE FROM n WHERE id = 1",
+    ] {
+        conn.execute(s).unwrap();
+    }
+    assert_eq!(run(&mut conn, "SELECT count(*) FROM n"), "0");
+}
+
+#[test]
+fn seeded_decimals_are_stored_as_numbers() {
+    let mut conn = SqliteConnection::open_in_memory(ConnectionOptions::default()).unwrap();
+    conn.seed_json(r#"{"t":[{"id":1,"v":1.50,"big":12345678901234567890,"j":{"x":2.50}},{"id":2,"v":-0.125}]}"#)
+        .unwrap();
+    assert_eq!(
+        run(
+            &mut conn,
+            "SELECT id, v, typeof(v), typeof(big) FROM t ORDER BY id"
+        ),
+        "1,1.5,'real','real'; 2,-0.125,'real','null'"
+    );
+}

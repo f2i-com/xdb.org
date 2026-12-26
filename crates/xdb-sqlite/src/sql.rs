@@ -22,7 +22,7 @@ use xdb_core::{Affinity, Meter, SqlValue};
 use xdb_parser::{expr_children, Expr, IndexOrigin, SelectStmt};
 use xdb_sql::{
     eval_generated_expr, execute_query, execute_select_stmt, Bound, ColumnMeta, IndexMeta,
-    QueryOptions, QueryParams, QueryResult, ScannedRow, ScopeColumn, SqlCatalog, SqlError,
+    QueryOptions, QueryParams, QueryResult, RowOrder, ScannedRow, ScopeColumn, SqlCatalog, SqlError,
     SqlResult, TableMeta, TableScanHint, TableValuedResult, ViewMeta,
 };
 
@@ -35,17 +35,17 @@ use crate::schema::{ColumnHiddenKind, SchemaObject, TableInfo};
 
 type RawRowList = Vec<ScannedRow>;
 
-struct ScanMemGuard<'a> {
+pub(crate) struct ScanMemGuard<'a> {
     meter: Option<&'a dyn Meter>,
     reserved: u64,
 }
 
 impl<'a> ScanMemGuard<'a> {
-    fn new(meter: Option<&'a dyn Meter>) -> Self {
+    pub(crate) fn new(meter: Option<&'a dyn Meter>) -> Self {
         Self { meter, reserved: 0 }
     }
 
-    fn reserve(&mut self, bytes: u64) -> SqlResult<()> {
+    pub(crate) fn reserve(&mut self, bytes: u64) -> SqlResult<()> {
         if bytes > 0 {
             if let Some(m) = self.meter {
                 m.reserve_memory(bytes)?;
@@ -78,7 +78,7 @@ impl Drop for ScanMemGuard<'_> {
     }
 }
 
-fn estimate_vals_bytes(vals: &[SqlValue]) -> u64 {
+pub(crate) fn estimate_vals_bytes(vals: &[SqlValue]) -> u64 {
     let mut total = (vals.len() as u64).saturating_mul(24).saturating_add(32);
     for v in vals {
         match v {
@@ -92,7 +92,7 @@ fn estimate_vals_bytes(vals: &[SqlValue]) -> u64 {
 }
 
 /// Map a [`SqliteError`] to an [`xdb_sql::SqlError`], preserving `ResourceLimit`.
-fn map_sqlite_err(e: SqliteError) -> SqlError {
+pub(crate) fn map_sqlite_err(e: SqliteError) -> SqlError {
     match e {
         SqliteError::ResourceLimit(r) => SqlError::ResourceLimit(r),
         SqliteError::ObjectNotFound { message, .. } => SqlError::Runtime(message),
@@ -106,8 +106,8 @@ fn map_sqlite_err(e: SqliteError) -> SqlError {
 
 /// Catalog adapter binding a [`SqliteDatabase`] and active [`QueryOptions`] for `xdb-sql`.
 pub(crate) struct SqliteSqlCatalog<'a> {
-    db: &'a SqliteDatabase,
-    options: &'a QueryOptions,
+    pub(crate) db: &'a SqliteDatabase,
+    pub(crate) options: &'a QueryOptions,
     in_table_list: AtomicBool,
     in_table_info: AtomicBool,
 }
@@ -284,15 +284,7 @@ impl<'a> SqliteSqlCatalog<'a> {
         visit: &mut dyn FnMut(Option<i64>, &[SqlValue]) -> SqlResult<bool>,
     ) -> SqlResult<()> {
         let info = reader.info();
-        let total_cols = info.columns.len();
-        let needed_has_virtual = info.has_virtual_columns
-            && match needed_columns {
-                None => true,
-                Some(needed) => needed
-                    .iter()
-                    .any(|&cid| cid < total_cols && info.columns[cid].hidden == ColumnHiddenKind::Virtual),
-            };
-        if needed_has_virtual {
+        let Some(stored_cids) = stored_columns(info, needed_columns) else {
             let rows = self.scan_with_virtuals(reader, hint, needed_columns, meter)?;
             for row in rows {
                 if !visit(row.rowid, &row.values)? {
@@ -300,24 +292,8 @@ impl<'a> SqliteSqlCatalog<'a> {
                 }
             }
             return Ok(());
-        }
-
-        let stored_cids: Vec<usize> = if let Some(needed) = needed_columns {
-            let mut cids = Vec::with_capacity(needed.len());
-            for &cid in needed {
-                if cid < total_cols && info.columns[cid].hidden != ColumnHiddenKind::Virtual {
-                    cids.push(cid);
-                }
-            }
-            cids
-        } else {
-            info.columns
-                .iter()
-                .filter(|c| c.hidden != ColumnHiddenKind::Virtual)
-                .map(|c| c.cid)
-                .collect()
         };
-
+        let total_cols = info.columns.len();
         let has_rowid = !info.without_rowid;
         let mut buf = vec![SqlValue::Null; total_cols];
 
@@ -390,6 +366,35 @@ impl<'a> SqliteSqlCatalog<'a> {
                         visit,
                     )?;
                     return Ok(());
+                }
+            }
+            TableScanHint::IndexRange {
+                index_name,
+                low,
+                high,
+            } if has_rowid => {
+                let mut visited = false;
+                let done = self.walk_index_range(
+                    reader,
+                    index_name,
+                    low,
+                    high,
+                    &stored_cids,
+                    meter,
+                    &mut |rid, rcur| {
+                        visited = true;
+                        rcur.decode_into_sparse_buf(&mut buf, &stored_cids)
+                            .map_err(map_sqlite_err)?;
+                        visit(Some(rid), &buf)
+                    },
+                )?;
+                if done {
+                    return Ok(());
+                }
+                if visited {
+                    return Err(map_sqlite_err(SqliteError::corrupt(
+                        "index entry without a rowid",
+                    )));
                 }
             }
             TableScanHint::IndexEq { index_name, values } if has_rowid => {
@@ -486,7 +491,7 @@ impl<'a> SqliteSqlCatalog<'a> {
     }
 
     #[inline]
-    fn decode_cursor_row(
+    pub(crate) fn decode_cursor_row(
         cur: &mut RowCursor,
         sparse: Option<(usize, &[usize])>,
     ) -> SqlResult<Vec<SqlValue>> {
@@ -498,7 +503,7 @@ impl<'a> SqliteSqlCatalog<'a> {
         }
     }
 
-    fn collect_raw_rows(
+    pub(crate) fn collect_raw_rows(
         &self,
         reader: &TableReader,
         hint: &TableScanHint,
@@ -510,6 +515,25 @@ impl<'a> SqliteSqlCatalog<'a> {
         let has_rowid = !info.without_rowid;
 
         match hint {
+            TableScanHint::Empty => return Ok(Vec::new()),
+            TableScanHint::Union { hints } => {
+                if let Some(rows) =
+                    self.try_union_scan(reader, hints, stored_cids, sparse, meter)?
+                {
+                    return Ok(rows);
+                }
+            }
+            TableScanHint::IndexEq { .. }
+            | TableScanHint::IndexIn { .. }
+            | TableScanHint::IndexRange { .. }
+                if !has_rowid =>
+            {
+                if let Some(rows) =
+                    self.try_without_rowid_scan(reader, hint, stored_cids, sparse, meter)?
+                {
+                    return Ok(rows);
+                }
+            }
             TableScanHint::RowidRange { low, high } if has_rowid => {
                 if let Some(rows) =
                     self.try_rowid_range_scan(reader, low, high, stored_cids, sparse, meter)?
@@ -1246,15 +1270,52 @@ impl<'a> SqliteSqlCatalog<'a> {
         sparse: Option<(usize, &[usize])>,
         meter: Option<&dyn Meter>,
     ) -> SqlResult<Option<RawRowList>> {
+        let mut rows = Vec::new();
+        let mut mem = ScanMemGuard::new(meter);
+        let done = self.walk_index_range(
+            reader,
+            index_name,
+            low,
+            high,
+            scan_opts,
+            meter,
+            &mut |rid, rcur| {
+                let values = Self::decode_cursor_row(rcur, sparse)?;
+                if meter.is_some() {
+                    mem.reserve(estimate_vals_bytes(&values))?;
+                }
+                rows.push(ScannedRow {
+                    rowid: Some(rid),
+                    values,
+                });
+                Ok(true)
+            },
+        )?;
+        Ok(done.then_some(rows))
+    }
+
+    /// Call `on_row` for each table row whose first index column is within bounds, in index order,
+    /// until it returns `false`. The result is `false` if the index cannot be used for this.
+    #[allow(clippy::too_many_arguments)]
+    fn walk_index_range(
+        &self,
+        reader: &TableReader,
+        index_name: &str,
+        low: &Bound,
+        high: &Bound,
+        scan_opts: &[usize],
+        meter: Option<&dyn Meter>,
+        on_row: &mut dyn FnMut(i64, &mut RowCursor) -> SqlResult<bool>,
+    ) -> SqlResult<bool> {
         let Ok(idx_reader) = self.db.index(index_name) else {
-            return Ok(None);
+            return Ok(false);
         };
         let idx_info = idx_reader.info();
         if idx_info.without_rowid_primary_key || idx_info.partial || idx_info.key_count == 0 {
-            return Ok(None);
+            return Ok(false);
         }
         let Ok(key_info) = idx_reader.key_info(Some(&self.options.collations)) else {
-            return Ok(None);
+            return Ok(false);
         };
         let is_desc = key_info.desc.first().copied().unwrap_or(false);
         let binary_fallback = (key_info.encoding != TextEncoding::Utf8)
@@ -1276,7 +1337,7 @@ impl<'a> SqliteSqlCatalog<'a> {
         let mut icur = idx_reader.cursor().map_err(map_sqlite_err)?;
         let width = icur.width();
         if width < 2 {
-            return Ok(None);
+            return Ok(false);
         }
         let rid_col = width - 1;
         let positioned = match start_bound {
@@ -1284,26 +1345,23 @@ impl<'a> SqliteSqlCatalog<'a> {
             Bound::Included(v) => {
                 let Ok(mut sk) = SearchKey::new(key_info.clone(), std::slice::from_ref(v), 1)
                 else {
-                    return Ok(None);
+                    return Ok(false);
                 };
                 icur.seek_key(&mut sk, SeekOp::Ge).map_err(map_sqlite_err)?
             }
             Bound::Excluded(v) => {
                 let Ok(mut sk) = SearchKey::new(key_info.clone(), std::slice::from_ref(v), -1)
                 else {
-                    return Ok(None);
+                    return Ok(false);
                 };
                 icur.seek_key(&mut sk, SeekOp::Gt).map_err(map_sqlite_err)?
             }
         };
         if !positioned {
-            return Ok(Some(Vec::new()));
+            return Ok(true);
         }
 
         let mut rcur = reader.cursor_cids(scan_opts).map_err(map_sqlite_err)?;
-        let mut rows = Vec::new();
-        let mut mem = ScanMemGuard::new(meter);
-
         loop {
             if let Some(m) = meter {
                 m.charge_steps(1)?;
@@ -1334,17 +1392,12 @@ impl<'a> SqliteSqlCatalog<'a> {
                 }
                 let rid_val = icur.value(rid_col).map_err(map_sqlite_err)?;
                 let Some(rid) = rid_val.as_i64() else {
-                    return Ok(None);
+                    return Ok(false);
                 };
-                if rcur.seek(rid).map_err(map_sqlite_err)? == SeekResult::Exact {
-                    let vals = Self::decode_cursor_row(&mut rcur, sparse)?;
-                    if meter.is_some() {
-                        mem.reserve(estimate_vals_bytes(&vals))?;
-                    }
-                    rows.push(ScannedRow {
-                        rowid: Some(rid),
-                        values: vals,
-                    });
+                if rcur.seek(rid).map_err(map_sqlite_err)? == SeekResult::Exact
+                    && !on_row(rid, &mut rcur)?
+                {
+                    break;
                 }
             } else if is_desc {
                 // In DESC order NULL sorts last; once we hit NULL, no non-null keys follow.
@@ -1354,7 +1407,7 @@ impl<'a> SqliteSqlCatalog<'a> {
                 break;
             }
         }
-        Ok(Some(rows))
+        Ok(true)
     }
 
     fn try_index_in_scan(
@@ -2694,6 +2747,32 @@ impl SqlCatalog for SqliteSqlCatalog<'_> {
         self.visit_with_virtuals(&reader, hint, needed_columns, meter, visit)
     }
 
+    #[allow(clippy::type_complexity)]
+    fn visit_table_ordered(
+        &self,
+        schema: Option<&str>,
+        name: &str,
+        hint: &TableScanHint,
+        order: &RowOrder<'_>,
+        needed_columns: Option<&[usize]>,
+        meter: Option<&dyn Meter>,
+        visit: &mut dyn FnMut(Option<i64>, &[SqlValue]) -> SqlResult<bool>,
+    ) -> SqlResult<bool> {
+        if !Self::check_schema(schema) {
+            return Ok(false);
+        }
+        let reader = self.db.table(name).map_err(map_sqlite_err)?;
+        let Some(cids) = stored_columns(reader.info(), needed_columns) else {
+            return Ok(false);
+        };
+        let mut buf = vec![SqlValue::Null; reader.info().columns.len()];
+        self.walk_in_order(&reader, hint, order, &cids, meter, &mut |rowid, row| {
+            row.decode_into_sparse_buf(&mut buf, &cids)
+                .map_err(map_sqlite_err)?;
+            visit(Some(rowid), &buf)
+        })
+    }
+
     fn count_table_rows(
         &self,
         schema: Option<&str>,
@@ -2711,6 +2790,13 @@ impl SqlCatalog for SqliteSqlCatalog<'_> {
         Ok(Some(cnt))
     }
 
+    fn estimate_table_rows(&self, schema: Option<&str>, name: &str) -> Option<u64> {
+        if !Self::check_schema(schema) {
+            return None;
+        }
+        self.db.table(name).ok()?.estimate_rows()
+    }
+
     fn call_tvf(
         &self,
         schema: Option<&str>,
@@ -2726,6 +2812,21 @@ impl SqlCatalog for SqliteSqlCatalog<'_> {
 }
 
 // ───────────────────────────── VIRTUAL generated columns ─────────────────────────────
+
+/// Columns to read for a query that needs `needed` (all if `None`), or `None` if one of them is
+/// virtual and has to be computed.
+fn stored_columns(info: &TableInfo, needed: Option<&[usize]>) -> Option<Vec<usize>> {
+    let is_virtual = |cid: usize| info.columns[cid].hidden == ColumnHiddenKind::Virtual;
+    let cids: Vec<usize> = match needed {
+        Some(cids) => cids
+            .iter()
+            .copied()
+            .filter(|&cid| cid < info.columns.len())
+            .collect(),
+        None => (0..info.columns.len()).collect(),
+    };
+    (!cids.iter().any(|&cid| is_virtual(cid))).then_some(cids)
+}
 
 pub(crate) struct VirtualColumnPlan<'a> {
     scope_cols: Vec<ScopeColumn>,
@@ -2839,7 +2940,7 @@ fn collect_col_deps(expr: &Expr, table: &TableInfo, out: &mut Vec<usize>) {
     }
 }
 
-fn bound_to_int(v: &SqlValue) -> Option<i64> {
+pub(crate) fn bound_to_int(v: &SqlValue) -> Option<i64> {
     match v {
         SqlValue::Int(i) => Some(*i),
         SqlValue::Real(r) => {

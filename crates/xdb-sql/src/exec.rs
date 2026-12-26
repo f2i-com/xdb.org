@@ -15,11 +15,11 @@ use xdb_parser::{
     join_flag, parse_statement_metered, BinaryOp, CommonTableExpr, CompoundOperator, DistinctKind,
     Expr, FrameBoundType, FrameExclude, FrameUnits, FromSource, FunctionExpr, LikeOperator,
     LimitClause, NullsOrder, OrderByAll, OrderingTerm, ParseOptions, ResultColumn, SelectBody,
-    SelectCore, SelectStmt, SortOrder, Statement, WindowDefinition, WindowRef, WindowSpec,
+    SelectCore, SelectStmt, SortOrder, Statement, UnaryOp, WindowDefinition, WindowRef, WindowSpec,
     WithClause,
 };
 
-use crate::catalog::{Bound, QueryOptions, QueryParams, QueryResult, SqlCatalog, TableScanHint};
+use crate::catalog::{RowOrder, Bound, QueryOptions, QueryParams, QueryResult, SqlCatalog, TableScanHint};
 use crate::errors::{SqlError, SqlResult};
 use crate::eval::{
     collect_aggregates, collect_windows, eval_expr, expr_affinity, expr_collation,
@@ -34,6 +34,12 @@ use crate::functions::{
     ResolvedFrame,
 };
 use crate::utf8::{estimate_value_bytes, MemoryGuard};
+
+mod aliases;
+mod joins;
+mod planner;
+
+use planner::expr_is_seek_const;
 
 /// Maximum nested query/compound/join recursion depth to prevent host stack overflow.
 const MAX_QUERY_DEPTH: usize = 128;
@@ -225,6 +231,14 @@ impl<'a> CatalogSubqueryRunner<'a> {
 }
 
 impl SubqueryRunner for CatalogSubqueryRunner<'_> {
+    fn run_select_first_row(
+        &self,
+        stmt: &SelectStmt,
+        outer_scopes: &[EvalScope<'_>],
+    ) -> SqlResult<SelectWithMeta> {
+        self.exec.run_select_first_row(stmt, outer_scopes)
+    }
+
     fn run_select(
         &self,
         stmt: &SelectStmt,
@@ -399,6 +413,16 @@ impl<'a> QueryExec<'a> {
         stmt: &SelectStmt,
         outer_scopes: &[EvalScope<'_>],
     ) -> SqlResult<SelectRowsMeta> {
+        self.execute_select_stmt_capped(stmt, outer_scopes, None)
+    }
+
+    /// `reader_cap`: how many rows the caller will look at, if fewer than all.
+    fn execute_select_stmt_capped(
+        &self,
+        stmt: &SelectStmt,
+        outer_scopes: &[EvalScope<'_>],
+        reader_cap: Option<usize>,
+    ) -> SqlResult<SelectRowsMeta> {
         self.check_depth(self.query_depth)?;
         if !self.validate_only
             && !self.in_trigger
@@ -411,9 +435,9 @@ impl<'a> QueryExec<'a> {
         }
         if let Some(ref with) = stmt.with {
             let child = self.materialize_with(with, outer_scopes)?;
-            return child.execute_select_no_with(stmt, outer_scopes);
+            return child.execute_select_no_with(stmt, outer_scopes, reader_cap);
         }
-        self.execute_select_no_with(stmt, outer_scopes)
+        self.execute_select_no_with(stmt, outer_scopes, reader_cap)
     }
 
     fn materialize_with(
@@ -1015,6 +1039,7 @@ impl<'a> QueryExec<'a> {
         &self,
         stmt: &SelectStmt,
         outer_scopes: &[EvalScope<'_>],
+        reader_cap: Option<usize>,
     ) -> SqlResult<SelectRowsMeta> {
         match &stmt.body {
             SelectBody::Core(core) => {
@@ -1027,6 +1052,7 @@ impl<'a> QueryExec<'a> {
                     stmt.order_by.as_deref(),
                     stmt.order_by_all.as_ref(),
                     stmt.limit.as_ref(),
+                    reader_cap,
                 )?;
                 let final_rows = self.apply_order_and_limit(
                     &out_cols,
@@ -1097,7 +1123,7 @@ impl<'a> QueryExec<'a> {
         match body {
             SelectBody::Core(core) => {
                 let (cols, expl, rows, _) =
-                    self.execute_select_core(core, outer_scopes, None, None, None)?;
+                    self.execute_select_core(core, outer_scopes, None, None, None, None)?;
                 if let Some(ref mut bn) = branch_names {
                     record_compound_branch_names(bn, &cols, Some(core));
                 }
@@ -1292,7 +1318,18 @@ impl<'a> QueryExec<'a> {
         outer_order_by: Option<&[OrderingTerm]>,
         outer_order_by_all: Option<&OrderByAll>,
         outer_limit: Option<&LimitClause>,
+        reader_cap: Option<usize>,
     ) -> SqlResult<SelectCoreResult> {
+        if let Some(expanded) = self.expand_where_aliases(core, outer_scopes)? {
+            return self.execute_select_core(
+                &expanded,
+                outer_scopes,
+                outer_order_by,
+                outer_order_by_all,
+                outer_limit,
+                reader_cap,
+            );
+        }
         let env = self.make_env();
 
         // 0. Fast-path `SELECT count(*) FROM single_table` without decoding row payloads.
@@ -1415,10 +1452,13 @@ impl<'a> QueryExec<'a> {
             });
             if !has_top_window {
                 if core.where_clause.is_some() || outer_limit.is_none() {
+                    let cap =
+                        self.source_row_cap(core, outer_limit, reader_cap, outer_scopes, &env);
                     if let Some(res) = self.try_streaming_select_where(
                         core,
                         table_needed_names.as_deref(),
                         &env,
+                        cap,
                     )? {
                         return Ok(res);
                     }
@@ -1447,8 +1487,13 @@ impl<'a> QueryExec<'a> {
             }
         }
 
+        let extreme_row = self.min_max_row(core, outer_order_by, table_needed_names.as_deref())?;
+
         // 0d. Streaming fast-path single-table online `GROUP BY <single_col>`
-        let streamed_agg = if !self.validate_only && outer_scopes.is_empty() {
+        let streamed_agg = if !self.validate_only
+            && outer_scopes.is_empty()
+            && extreme_row.is_none()
+        {
             match self.try_streaming_group_by(
                 core,
                 outer_order_by,
@@ -1537,7 +1582,21 @@ impl<'a> QueryExec<'a> {
                         None
                     };
 
+                let limit_cap = if outer_order_by_all.is_none() && core.from.is_some() {
+                    self.source_row_cap(core, outer_limit, reader_cap, outer_scopes, &env)
+                } else {
+                    None
+                };
+                // Enough rows in any order, or enough in `ORDER BY` order.
+                let (row_cap, ordered_cap) = match outer_order_by {
+                    None => (limit_cap, None),
+                    Some(terms) => (None, limit_cap.map(|cap| (core, terms, cap))),
+                };
+
                 // 1. Evaluate FROM clause (with optional single-table WHERE/ORDER/LIMIT pushdown & projection pruning)
+                // `WHERE` was applied to every row, and (second flag) its names were validated.
+                let mut where_enforced = false;
+                let mut where_validated = false;
                 let mut rel = match &core.from {
                     None => {
                         if self.validate_only {
@@ -1549,19 +1608,50 @@ impl<'a> QueryExec<'a> {
                             Relation::single_empty_row()
                         }
                     }
-                    Some(from_src) => self.eval_from_depth(
-                        from_src,
-                        core.where_clause.as_ref(),
-                        order_limit_ctx,
-                        table_needed_names.as_deref(),
-                        outer_scopes,
-                        self.query_depth,
-                    )?,
+                    Some(from_src) => {
+                        if let Some(rel) = extreme_row {
+                            rel
+                        } else if let Some(planned) = self.try_planned_join(
+                            from_src,
+                            core.where_clause.as_ref(),
+                            true,
+                            table_needed_names.as_deref(),
+                            outer_scopes,
+                            &env,
+                            row_cap,
+                            self.query_depth,
+                        )? {
+                            where_enforced = planned.where_enforced;
+                            planned.rel
+                        } else if let Some(rel) = self.try_filtered_scan(
+                            from_src,
+                            core.where_clause.as_ref(),
+                            table_needed_names.as_deref(),
+                            outer_scopes,
+                            &env,
+                            row_cap,
+                            ordered_cap,
+                        )? {
+                            where_enforced = true;
+                            where_validated = true;
+                            rel
+                        } else {
+                            self.eval_from_depth(
+                                from_src,
+                                core.where_clause.as_ref(),
+                                true,
+                                order_limit_ctx,
+                                table_needed_names.as_deref(),
+                                outer_scopes,
+                                self.query_depth,
+                            )?
+                        }
+                    }
                 };
 
                 // 2. Apply WHERE filter (and validate WHERE column/subquery references even on
                 // 0-row tables or short-circuited boolean branches!)
-                if let Some(ref where_expr) = core.where_clause {
+                if let Some(where_expr) = core.where_clause.as_ref().filter(|_| !where_validated) {
                     if rel.rows.is_empty() {
                         let mut scopes = outer_scopes.to_vec();
                         let mut sc = EvalScope::simple(&rel.columns, &[]);
@@ -1569,6 +1659,8 @@ impl<'a> QueryExec<'a> {
                         sc.source_ids = Some(&rel.source_ids);
                         scopes.push(sc);
                         self.validate_expr_and_subqueries(where_expr, &scopes)?;
+                    } else if where_enforced {
+                        // The join planner already applied every conjunct.
                     } else if outer_scopes.is_empty() {
                         if let Some(mut compiled) = CompiledRowPred::try_compile(
                             where_expr,
@@ -2191,7 +2283,7 @@ impl<'a> QueryExec<'a> {
         let hint = if ft.not_indexed {
             TableScanHint::FullScan
         } else {
-            self.extract_scan_hint(&tmeta, alias, where_expr, &[], env)
+            self.extract_scan_hint(schema, &tmeta, alias, where_expr, true, &[], env)
         };
         let needed_indices: Option<Vec<usize>> = table_needed_names.map(|names| {
             tmeta
@@ -2255,6 +2347,7 @@ impl<'a> QueryExec<'a> {
         core: &SelectCore,
         table_needed_names: Option<&[&str]>,
         env: &EvalEnv<'_>,
+        row_cap: Option<usize>,
     ) -> SqlResult<Option<SelectCoreResult>> {
         if core.group_by.is_some()
             || core.group_by_all
@@ -2315,7 +2408,7 @@ impl<'a> QueryExec<'a> {
         };
         let hint = match core.where_clause.as_ref() {
             Some(where_expr) if !ft.not_indexed => {
-                self.extract_scan_hint(&tmeta, alias, where_expr, &[], env)
+                self.extract_scan_hint(schema, &tmeta, alias, where_expr, true, &[], env)
             }
             _ => TableScanHint::FullScan,
         };
@@ -2367,6 +2460,8 @@ impl<'a> QueryExec<'a> {
         let has_meter = self.options.meter.is_some();
         let mut mem = self.make_mem_guard();
         let mut out_rows: Vec<Vec<SqlValue>> = Vec::with_capacity(64);
+        let cap = row_cap.unwrap_or(usize::MAX);
+        let hint = if cap == 0 { TableScanHint::Empty } else { hint };
 
         self.catalog.visit_table(
             schema,
@@ -2391,7 +2486,7 @@ impl<'a> QueryExec<'a> {
                     mem.reserve(estimate_row_bytes(&out_row))?;
                 }
                 out_rows.push(out_row);
-                Ok(true)
+                Ok(out_rows.len() < cap)
             },
         )?;
 
@@ -2563,7 +2658,7 @@ impl<'a> QueryExec<'a> {
         };
 
         let hint = match core.where_clause.as_ref() {
-            Some(we) if !ft.not_indexed => self.extract_scan_hint(&tmeta, alias, we, &[], env),
+            Some(we) if !ft.not_indexed => self.extract_scan_hint(schema, &tmeta, alias, we, true, &[], env),
             _ => TableScanHint::FullScan,
         };
         // Only rowid-ordered scans (`FullScan` / `RowidRange`) guarantee ascending IPK order!
@@ -3656,7 +3751,7 @@ impl<'a> QueryExec<'a> {
         }
 
         let hint = match core.where_clause.as_ref() {
-            Some(we) if !ft.not_indexed => self.extract_scan_hint(&tmeta, alias, we, &[], env),
+            Some(we) if !ft.not_indexed => self.extract_scan_hint(schema, &tmeta, alias, we, true, &[], env),
             _ => TableScanHint::FullScan,
         };
         let needed_indices: Option<Vec<usize>> = table_needed_names.map(|names| {
@@ -4151,10 +4246,399 @@ impl<'a> QueryExec<'a> {
         Ok(())
     }
 
+    /// Number of `FROM` rows (after `WHERE`) that decide the result, when that is fewer than all:
+    /// each output row must come from exactly one source row, taken in order.
+    fn source_row_cap(
+        &self,
+        core: &SelectCore,
+        limit: Option<&LimitClause>,
+        reader_cap: Option<usize>,
+        outer_scopes: &[EvalScope<'_>],
+        env: &EvalEnv<'_>,
+    ) -> Option<usize> {
+        if self.validate_only
+            || (limit.is_none() && reader_cap.is_none())
+            || core.group_by.is_some()
+            || core.group_by_all
+            || core.having.is_some()
+            || core.distinct.is_some()
+            || core.windows.is_some()
+        {
+            return None;
+        }
+        let one_to_one = |e: &Expr| {
+            !expr_contains_aggregate(e, self.options) && !expr_contains_window(e)
+        };
+        let plain = core.columns.iter().all(|rc| match rc {
+            ResultColumn::Expr(re) => one_to_one(&re.expr),
+            ResultColumn::Star(rs) => rs
+                .replace
+                .as_deref()
+                .is_none_or(|reps| reps.iter().all(|r| one_to_one(&r.expr))),
+        });
+        if !plain {
+            return None;
+        }
+        let Some(lim) = limit else {
+            return reader_cap;
+        };
+        let as_const = |e: &Expr| {
+            expr_is_pushdown_const(e, self.options)
+                .then(|| eval_limit_int(e, outer_scopes, env).ok())
+                .flatten()
+        };
+        // A negative LIMIT means no limit; a negative OFFSET means none.
+        let count = usize::try_from(as_const(&lim.count)?).ok();
+        let offset = match &lim.offset {
+            Some(o) => usize::try_from(as_const(o)?.max(0)).ok()?,
+            None => 0,
+        };
+        let wanted = match (count, reader_cap) {
+            (Some(a), Some(b)) => a.min(b),
+            (a, b) => a.or(b)?,
+        };
+        Some(if wanted == 0 {
+            0
+        } else {
+            offset.saturating_add(wanted)
+        })
+    }
+
+    /// The one row that decides `SELECT min(col)` / `max(col) FROM t`, read from the end of the
+    /// table or of an index. `None` if the query is anything else.
+    fn min_max_row(
+        &self,
+        core: &SelectCore,
+        order_by: Option<&[OrderingTerm]>,
+        needed_col_names: Option<&[&str]>,
+    ) -> SqlResult<Option<Relation>> {
+        let (Some(FromSource::Table(ft)), Some([only_column])) = (&core.from, needed_col_names)
+        else {
+            return Ok(None);
+        };
+        if self.validate_only
+            || core.where_clause.is_some()
+            || core.group_by.is_some()
+            || core.group_by_all
+            || core.having.is_some()
+            || core.windows.is_some()
+            || ft.not_indexed
+            || ft.indexed_by.is_some()
+            || order_by.is_some()
+        {
+            return Ok(None);
+        }
+        let mut aggs = Vec::new();
+        for rc in &core.columns {
+            if let ResultColumn::Expr(re) = rc {
+                if expr_contains_window(&re.expr) {
+                    return Ok(None);
+                }
+                collect_aggregates(&re.expr, self.options, &mut aggs);
+            }
+        }
+        let [agg] = aggs.as_slice() else {
+            return Ok(None);
+        };
+        let want_max = agg.name.name.eq_ignore_ascii_case("max");
+        let [arg @ Expr::Column(c)] = agg.args.as_slice() else {
+            return Ok(None);
+        };
+        if !(want_max || agg.name.name.eq_ignore_ascii_case("min"))
+            || agg.filter.is_some()
+            || agg.order_by.is_some()
+            || !c.column.name.eq_ignore_ascii_case(only_column)
+        {
+            return Ok(None);
+        }
+        let schema = ft.schema.as_ref().map(|n| n.name.as_str());
+        if (schema.is_none() && self.ctes.contains_key(&ft.name.name.to_ascii_lowercase()))
+            || !is_valid_schema_name(schema)
+        {
+            return Ok(None);
+        }
+        let Some(tmeta) = self.catalog.get_table_arc(schema, &ft.name.name)? else {
+            return Ok(None);
+        };
+        let alias = ft.alias.as_ref().unwrap_or(&ft.name).name.as_str();
+        let hint = if tmeta.has_rowid && is_rowid_column_ref(arg, &tmeta, alias) {
+            TableScanHint::RowidOrder {
+                desc: want_max,
+                limit: 1,
+            }
+        } else {
+            let cid = match_table_col_ref(arg, &tmeta, alias);
+            let index = tmeta.indexes.iter().find(|ix| {
+                tmeta.has_rowid
+                    && !ix.partial
+                    && cid.is_some()
+                    && ix.key_columns.first() == Some(&cid)
+                    && cid.is_some_and(|i| {
+                        ix.key_collations[0].eq_ignore_ascii_case(&tmeta.columns[i].collation)
+                    })
+            });
+            let Some(ix) = index else {
+                return Ok(None);
+            };
+            TableScanHint::IndexOrder {
+                index_name: ix.name.clone(),
+                desc: want_max ^ ix.key_desc[0],
+                limit: 1,
+            }
+        };
+        let needed = Self::needed_column_indices(&tmeta, needed_col_names);
+        let (mut rel, slots) = Self::table_relation(&tmeta, alias, needed_col_names);
+        rel.rows = self.scan_table_rows(ft, &hint, needed.as_deref(), slots, false)?;
+        // `NULL` sorts first but `min()` ignores it, so then the answer lies further in.
+        let hit_null = rel.rows.first().is_some_and(|row| {
+            rel.columns
+                .iter()
+                .zip(row)
+                .any(|(col, v)| col.name.eq_ignore_ascii_case(only_column) && v.is_null())
+        });
+        Ok((want_max || !hit_null).then_some(rel))
+    }
+
+    /// Scan a base table applying `WHERE` row by row, so only matching rows are copied and the
+    /// scan can stop at `row_cap`. `None` if `source` is anything else or has no `WHERE`.
+    #[allow(clippy::too_many_arguments)]
+    fn try_filtered_scan(
+        &self,
+        source: &FromSource,
+        where_expr: Option<&Expr>,
+        needed_col_names: Option<&[&str]>,
+        outer_scopes: &[EvalScope<'_>],
+        env: &EvalEnv<'_>,
+        row_cap: Option<usize>,
+        ordered_cap: Option<(&SelectCore, &[OrderingTerm], usize)>,
+    ) -> SqlResult<Option<Relation>> {
+        let (false, FromSource::Table(ft), Some(where_expr)) =
+            (self.validate_only, source, where_expr)
+        else {
+            return Ok(None);
+        };
+        let schema = ft.schema.as_ref().map(|n| n.name.as_str());
+        if (schema.is_none() && self.ctes.contains_key(&ft.name.name.to_ascii_lowercase()))
+            || !is_valid_schema_name(schema)
+        {
+            return Ok(None);
+        }
+        let Some(tmeta) = self.catalog.get_table_arc(schema, &ft.name.name)? else {
+            return Ok(None);
+        };
+        let alias = ft.alias.as_ref().unwrap_or(&ft.name).name.as_str();
+        Self::validate_table_indexed_by(&tmeta, ft.indexed_by.as_ref(), Some(where_expr), alias)?;
+        let needed = Self::needed_column_indices(&tmeta, needed_col_names);
+        let (mut rel, slots) = Self::table_relation(&tmeta, alias, needed_col_names);
+
+        let mut compiled = if outer_scopes.is_empty() {
+            CompiledRowPred::try_compile(
+                where_expr,
+                &rel.columns,
+                &rel.using_hidden,
+                &rel.source_ids,
+                env,
+            )?
+        } else {
+            None
+        };
+        if compiled.as_ref().is_none_or(CompiledRowPred::has_subquery) {
+            let mut scopes = outer_scopes.to_vec();
+            let mut sc = EvalScope::simple(&rel.columns, &[]);
+            sc.hidden_unqualified = Some(&rel.using_hidden);
+            sc.source_ids = Some(&rel.source_ids);
+            scopes.push(sc);
+            self.validate_expr_and_subqueries(where_expr, &scopes)?;
+        }
+        let hint = if ft.not_indexed {
+            TableScanHint::FullScan
+        } else {
+            self.extract_scan_hint(schema, &tmeta, alias, where_expr, true, outer_scopes, env)
+        };
+        let ordered = match ordered_cap {
+            Some((core, terms, cap)) if ft.indexed_by.is_none() => self
+                .order_by_column(core, terms, &tmeta, alias)
+                .filter(|(order, nulls_first)| {
+                    *nulls_first != order.desc
+                        && matches!(
+                            self.options.collations.find(order.collation),
+                            Some(Collation::Builtin { .. })
+                        )
+                })
+                .map(|(order, _)| (order, cap)),
+            _ => None,
+        };
+        // Rows wanted from the scan at hand.
+        let cap = std::cell::Cell::new(ordered.map_or(row_cap, |(_, k)| Some(k)).unwrap_or(usize::MAX));
+        let mut rows: Vec<Vec<SqlValue>> = Vec::new();
+        if cap.get() == 0 {
+            return Ok(Some(rel));
+        }
+        let encoding = self.options.collations.encoding();
+        let mut with_rowid: Vec<SqlValue> = Vec::new();
+        let mut visit = |rowid: Option<i64>, vals: &[SqlValue]| -> SqlResult<bool> {
+            self.charge_steps(1)?;
+            let row: &[SqlValue] = if slots == 0 {
+                vals
+            } else {
+                with_rowid.clear();
+                with_rowid.extend_from_slice(vals);
+                let rid = rowid.map_or(SqlValue::Null, SqlValue::Int);
+                with_rowid.extend(std::iter::repeat_n(rid, slots));
+                &with_rowid
+            };
+            let keep = if let Some(pred) = &mut compiled {
+                pred.eval_row(row, env)?
+            } else {
+                let mut sc = EvalScope::simple(&rel.columns, row);
+                sc.hidden_unqualified = Some(&rel.using_hidden);
+                sc.source_ids = Some(&rel.source_ids);
+                let v = match outer_scopes {
+                    [] => eval_expr(where_expr, &[sc], env)?,
+                    [o] => eval_expr(where_expr, &[o.clone(), sc], env)?,
+                    _ => {
+                        let mut scopes = outer_scopes.to_vec();
+                        scopes.push(sc);
+                        eval_expr(where_expr, &scopes, env)?
+                    }
+                };
+                xdb_core::value::boolean_value_enc(&v, false, encoding)
+            };
+            if keep {
+                rows.push(row.to_vec());
+            }
+            Ok(rows.len() < cap.get())
+        };
+        let name = ft.name.name.as_str();
+        let meter = self.options.meter.as_deref();
+        let done = match &ordered {
+            Some((order, _)) => self.catalog.visit_table_ordered(
+                schema,
+                name,
+                &hint,
+                order,
+                needed.as_deref(),
+                meter,
+                &mut visit,
+            )?,
+            None => false,
+        };
+        if !done {
+            cap.set(row_cap.unwrap_or(usize::MAX));
+            self.catalog
+                .visit_table(schema, name, &hint, needed.as_deref(), meter, &mut visit)?;
+        }
+        rel.rows = rows;
+        Ok(Some(rel))
+    }
+
+    fn needed_column_indices(
+        tmeta: &crate::catalog::TableMeta,
+        needed_col_names: Option<&[&str]>,
+    ) -> Option<Vec<usize>> {
+        needed_col_names.map(|names| {
+            tmeta
+                .columns
+                .iter()
+                .enumerate()
+                .filter(|(_, col)| names.iter().any(|n| n.eq_ignore_ascii_case(&col.name)))
+                .map(|(i, _)| i)
+                .collect()
+        })
+    }
+
+    /// Row-less relation for a base table, with synthetic `rowid` / `_rowid_` / `oid` columns when
+    /// the query mentions one that no real column shadows. Also returns how many were added.
+    fn table_relation(
+        tmeta: &crate::catalog::TableMeta,
+        alias: &str,
+        needed_col_names: Option<&[&str]>,
+    ) -> (Relation, usize) {
+        let mut rel = Self::build_table_rel_meta(tmeta, alias);
+        let mut slots = 0;
+        if tmeta.has_rowid
+            && needed_col_names.is_none_or(|names| {
+                names.iter().any(|n| {
+                    ["rowid", "_rowid_", "oid"]
+                        .iter()
+                        .any(|r| n.eq_ignore_ascii_case(r))
+                })
+            })
+        {
+            for rname in ["rowid", "_rowid_", "oid"] {
+                if tmeta
+                    .columns
+                    .iter()
+                    .any(|c| c.name.eq_ignore_ascii_case(rname))
+                {
+                    continue;
+                }
+                rel.columns.push(ScopeColumn {
+                    table: Some(alias.to_string()),
+                    name: rname.to_string(),
+                    affinity: Affinity::Integer,
+                    collation: "BINARY".to_string(),
+                    is_rowid_alias: true,
+                });
+                rel.star_hidden.push(true);
+                rel.using_hidden.push(false);
+                rel.source_ids.push(0);
+                slots += 1;
+            }
+        }
+        (rel, slots)
+    }
+
+    /// Read a base table, appending `synth_rowid_slots` copies of the rowid to each row.
+    /// `table_order` returns the rows of an index lookup in table order rather than index order.
+    fn scan_table_rows(
+        &self,
+        ft: &xdb_parser::FromTable,
+        hint: &TableScanHint,
+        needed: Option<&[usize]>,
+        synth_rowid_slots: usize,
+        table_order: bool,
+    ) -> SqlResult<Vec<Vec<SqlValue>>> {
+        let ordered;
+        let hint = match hint {
+            TableScanHint::IndexEq { .. }
+            | TableScanHint::IndexIn { .. }
+            | TableScanHint::IndexRange { .. }
+                if table_order =>
+            {
+                ordered = TableScanHint::Union {
+                    hints: vec![hint.clone()],
+                };
+                &ordered
+            }
+            other => other,
+        };
+        let scanned = self.catalog.scan_table(
+            ft.schema.as_ref().map(|n| n.name.as_str()),
+            &ft.name.name,
+            hint,
+            needed,
+            self.options.meter.as_deref(),
+        )?;
+        Ok(scanned
+            .into_iter()
+            .map(|srow| {
+                let mut vals = srow.values;
+                if synth_rowid_slots > 0 {
+                    let rid = srow.rowid.map_or(SqlValue::Null, SqlValue::Int);
+                    vals.extend(std::iter::repeat_n(rid, synth_rowid_slots));
+                }
+                vals
+            })
+            .collect())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn eval_from_depth(
         &self,
         source: &FromSource,
         where_hint_expr: Option<&Expr>,
+        names_complete: bool,
         order_limit_ctx: Option<(&SelectCore, Option<&[OrderingTerm]>, usize)>,
         needed_col_names: Option<&[&str]>,
         outer_scopes: &[EvalScope<'_>],
@@ -4226,12 +4710,22 @@ impl<'a> QueryExec<'a> {
                         where_hint_expr,
                         &alias,
                     )?;
-                    let hint = if let Some(we) = where_hint_expr {
+                    let hint = if self.validate_only {
+                        TableScanHint::FullScan
+                    } else if let Some(we) = where_hint_expr {
                         if ft.not_indexed {
                             TableScanHint::FullScan
                         } else {
                             let hint_env = self.make_env();
-                            self.extract_scan_hint(&tmeta, &alias, we, outer_scopes, &hint_env)
+                            self.extract_scan_hint(
+                                schema,
+                                &tmeta,
+                                &alias,
+                                we,
+                                names_complete,
+                                outer_scopes,
+                                &hint_env,
+                            )
                         }
                     } else if let Some((core, ob, limit_k)) = order_limit_ctx {
                         self.extract_order_limit_hint(
@@ -4246,95 +4740,19 @@ impl<'a> QueryExec<'a> {
                     } else {
                         TableScanHint::FullScan
                     };
-                    let needed_indices: Option<Vec<usize>> = needed_col_names.map(|names| {
-                        let mut idxs = Vec::new();
-                        for (i, col) in tmeta.columns.iter().enumerate() {
-                            if names.iter().any(|n| n.eq_ignore_ascii_case(&col.name)) {
-                                idxs.push(i);
-                            }
-                        }
-                        idxs
-                    });
-                    let scanned = if self.validate_only {
-                        Vec::new()
-                    } else {
-                        self.catalog.scan_table(
-                            schema,
-                            &ft.name.name,
+                    let needed = Self::needed_column_indices(&tmeta, needed_col_names);
+                    let (mut rel, synth_rowid_slots) =
+                        Self::table_relation(&tmeta, &alias, needed_col_names);
+                    if !self.validate_only {
+                        rel.rows = self.scan_table_rows(
+                            ft,
                             &hint,
-                            needed_indices.as_deref(),
-                            self.options.meter.as_deref(),
-                        )?
-                    };
-                    let synth_rowid_needed = tmeta.has_rowid
-                        && needed_col_names.is_none_or(|names| {
-                            names.iter().any(|n| {
-                                n.eq_ignore_ascii_case("rowid")
-                                    || n.eq_ignore_ascii_case("_rowid_")
-                                    || n.eq_ignore_ascii_case("oid")
-                            })
-                        });
-                    let mut columns = Vec::with_capacity(
-                        tmeta.columns.len() + if synth_rowid_needed { 3 } else { 0 },
-                    );
-                    let mut star_hidden = Vec::with_capacity(columns.capacity());
-                    for col in &tmeta.columns {
-                        columns.push(ScopeColumn {
-                            table: Some(alias.clone()),
-                            name: col.name.clone(),
-                            affinity: col.affinity,
-                            collation: col.collation.clone(),
-                            is_rowid_alias: false,
-                        });
-                        star_hidden.push(col.is_hidden);
+                            needed.as_deref(),
+                            synth_rowid_slots,
+                            false,
+                        )?;
                     }
-                    // Add synthetic rowid aliases (`rowid`, `_rowid_`, `oid`) for rowid tables
-                    // unless a real column already has that name or the query never references them.
-                    let mut synth_rowid_slots = 0usize;
-                    if synth_rowid_needed {
-                        for rname in ["rowid", "_rowid_", "oid"] {
-                            let exists = tmeta
-                                .columns
-                                .iter()
-                                .any(|c| c.name.eq_ignore_ascii_case(rname));
-                            if !exists {
-                                columns.push(ScopeColumn {
-                                    table: Some(alias.clone()),
-                                    name: rname.to_string(),
-                                    affinity: Affinity::Integer,
-                                    collation: "BINARY".to_string(),
-                                    is_rowid_alias: true,
-                                });
-                                star_hidden.push(true);
-                                synth_rowid_slots += 1;
-                            }
-                        }
-                    }
-
-                    let rows: Vec<Vec<SqlValue>> = if synth_rowid_slots == 0 {
-                        scanned.into_iter().map(|s| s.values).collect()
-                    } else {
-                        let mut out = Vec::with_capacity(scanned.len());
-                        for srow in scanned {
-                            let mut vals = srow.values;
-                            let rid_val = srow.rowid.map_or(SqlValue::Null, SqlValue::Int);
-                            vals.reserve(synth_rowid_slots);
-                            for _ in 0..synth_rowid_slots {
-                                vals.push(rid_val.clone());
-                            }
-                            out.push(vals);
-                        }
-                        out
-                    };
-                    let using_hidden = vec![false; columns.len()];
-                    let source_ids = vec![0u32; columns.len()];
-                    return Ok(Relation {
-                        columns,
-                        star_hidden,
-                        using_hidden,
-                        source_ids,
-                        rows,
-                    });
+                    return Ok(rel);
                 }
 
                 // 3. Check catalog views
@@ -4445,10 +4863,10 @@ impl<'a> QueryExec<'a> {
                     }
                 }
 
-                Err(SqlError::runtime(format!(
-                    "no such table: {}",
-                    ft.name.name
-                )))
+                Err(SqlError::runtime(match &ft.schema {
+                    Some(s) => format!("no such table: {}.{}", s.name, ft.name.name),
+                    None => format!("no such table: {}", ft.name.name),
+                }))
             }
             FromSource::Function(ff) => {
                 let env = self.make_env();
@@ -4516,6 +4934,7 @@ impl<'a> QueryExec<'a> {
                 let mut rel = self.eval_from_depth(
                     &fg.source,
                     None,
+                    true,
                     None,
                     needed_col_names,
                     outer_scopes,
@@ -4553,6 +4972,22 @@ impl<'a> QueryExec<'a> {
                 using,
                 ..
             } => {
+                if !self.validate_only {
+                    let env = self.make_env();
+                    if let Some(planned) = self.try_planned_join(
+                        source,
+                        where_hint_expr,
+                        names_complete,
+                        needed_col_names,
+                        outer_scopes,
+                        &env,
+                        None,
+                        depth,
+                    )? {
+                        return Ok(planned.rel);
+                    }
+                }
+
                 // Support correlated table-valued function on RHS (e.g. `FROM t, json_each(t.j)` or
                 // `LEFT JOIN json_each(t.j) ON ...`)
                 if let FromSource::Function(ff) = right.as_ref() {
@@ -4561,9 +4996,11 @@ impl<'a> QueryExec<'a> {
                         && (operator.flags & join_flag::NATURAL) == 0
                         && ff.args.iter().any(expr_has_column_ref)
                     {
+                        // Names the function defines are unknown here, hence `names_complete: false`.
                         let lrel = self.eval_from_depth(
                             left,
-                            None,
+                            where_hint_expr,
+                            false,
                             None,
                             needed_col_names,
                             outer_scopes,
@@ -4583,6 +5020,7 @@ impl<'a> QueryExec<'a> {
                 let lrel = self.eval_from_depth(
                     left,
                     None,
+                    true,
                     None,
                     needed_col_names,
                     outer_scopes,
@@ -4591,6 +5029,7 @@ impl<'a> QueryExec<'a> {
                 let rrel = self.eval_from_depth(
                     right,
                     None,
+                    true,
                     None,
                     needed_col_names,
                     outer_scopes,
@@ -5362,6 +5801,105 @@ impl<'a> QueryExec<'a> {
         })
     }
 
+    /// Resolve a single-term `ORDER BY` to a plain column of `tmeta`, or to its rowid (which an
+    /// `INTEGER PRIMARY KEY` counts as). The second value tells whether `NULL`s come first.
+    fn order_by_column<'t>(
+        &self,
+        core: &'t SelectCore,
+        terms: &'t [OrderingTerm],
+        tmeta: &'t crate::catalog::TableMeta,
+        alias: &str,
+    ) -> Option<(RowOrder<'t>, bool)> {
+        let [term] = terms else {
+            return None;
+        };
+
+        // Extract outermost explicit COLLATE override (if any) and validate all stacked collations.
+        let mut explicit_coll: Option<&str> = None;
+        let mut inner_expr = &term.expr;
+        while let Expr::Collate {
+            operand, collation, ..
+        } = inner_expr
+        {
+            self.options.collations.find(&collation.name)?;
+            if explicit_coll.is_none() {
+                explicit_coll = Some(collation.name.as_str());
+            }
+            inner_expr = operand;
+        }
+
+        // Resolve ordinal (1..=N) or explicit SELECT alias to an underlying expression.
+        let mut resolved_expr: &Expr = inner_expr;
+        if let Some((ord, _)) = integer_ordinal_with_collation(&term.expr) {
+            let has_star = core
+                .columns
+                .iter()
+                .any(|rc| matches!(rc, ResultColumn::Star(_)));
+            if has_star || ord < 1 || ord > core.columns.len() {
+                return None;
+            }
+            if let ResultColumn::Expr(re) = &core.columns[ord - 1] {
+                resolved_expr = &re.expr;
+            } else {
+                return None;
+            }
+        } else if let Some((bare_name, _)) = bare_unqualified_col_and_coll(&term.expr) {
+            if let Some(expr) = core.columns.iter().find_map(|rc| match rc {
+                ResultColumn::Expr(re)
+                    if re
+                        .alias
+                        .as_ref()
+                        .is_some_and(|a| a.name.eq_ignore_ascii_case(bare_name)) =>
+                {
+                    Some(&re.expr)
+                }
+                ResultColumn::Star(rs) => rs.replace.as_deref().and_then(|reps| {
+                    reps.iter()
+                        .find(|rep| rep.name.name.eq_ignore_ascii_case(bare_name))
+                        .map(|rep| &rep.expr)
+                }),
+                _ => None,
+            }) {
+                resolved_expr = expr;
+            }
+        }
+
+        // Unwrap any COLLATE inside the resolved alias/ordinal expression as well.
+        while let Expr::Collate {
+            operand, collation, ..
+        } = resolved_expr
+        {
+            self.options.collations.find(&collation.name)?;
+            if explicit_coll.is_none() {
+                explicit_coll = Some(collation.name.as_str());
+            }
+            resolved_expr = operand;
+        }
+
+        let want_desc = term.order == Some(SortOrder::Desc);
+        let nulls_first = match term.nulls {
+            Some(NullsOrder::First) => true,
+            Some(NullsOrder::Last) => false,
+            None => !want_desc,
+        };
+
+        let (column, collation) = if tmeta.has_rowid
+            && is_rowid_column_ref(resolved_expr, tmeta, alias)
+        {
+            (None, "BINARY")
+        } else {
+            let cid = match_table_col_ref(resolved_expr, tmeta, alias)?;
+            let own = tmeta.columns[cid].collation.as_str();
+            (Some(cid), explicit_coll.unwrap_or(own))
+        };
+        let order = RowOrder {
+            column,
+            collation,
+            desc: want_desc,
+        };
+        Some((order, nulls_first))
+    }
+
     /// Derive a safe `RowidOrder`, `IndexOrder`, or `TopK` scan hint for single-table queries
     /// with `LIMIT` and no `WHERE` / `GROUP BY` / `HAVING` / `DISTINCT` / aggregates / windows.
     #[allow(clippy::too_many_arguments)]
@@ -5390,99 +5928,25 @@ impl<'a> QueryExec<'a> {
             }
             return TableScanHint::FullScan;
         };
-        if terms.len() != 1 {
+        let Some((order, nulls_first)) = self.order_by_column(core, terms, tmeta, alias) else {
             return TableScanHint::FullScan;
-        }
-        let term = &terms[0];
-
-        // Extract outermost explicit COLLATE override (if any) and validate all stacked collations.
-        let mut explicit_coll: Option<&str> = None;
-        let mut inner_expr = &term.expr;
-        while let Expr::Collate {
-            operand, collation, ..
-        } = inner_expr
-        {
-            if self.options.collations.find(&collation.name).is_none() {
-                return TableScanHint::FullScan;
-            }
-            if explicit_coll.is_none() {
-                explicit_coll = Some(collation.name.as_str());
-            }
-            inner_expr = operand;
-        }
-
-        // Resolve ordinal (1..=N) or explicit SELECT alias to an underlying expression.
-        let mut resolved_expr: &Expr = inner_expr;
-        if let Some((ord, _)) = integer_ordinal_with_collation(&term.expr) {
-            let has_star = core
-                .columns
-                .iter()
-                .any(|rc| matches!(rc, ResultColumn::Star(_)));
-            if has_star || ord < 1 || ord > core.columns.len() {
-                return TableScanHint::FullScan;
-            }
-            if let ResultColumn::Expr(re) = &core.columns[ord - 1] {
-                resolved_expr = &re.expr;
-            } else {
-                return TableScanHint::FullScan;
-            }
-        } else if let Some((bare_name, _)) = bare_unqualified_col_and_coll(&term.expr) {
-            if let Some(expr) = core.columns.iter().find_map(|rc| match rc {
-                ResultColumn::Expr(re)
-                    if re
-                        .alias
-                        .as_ref()
-                        .is_some_and(|a| a.name.eq_ignore_ascii_case(bare_name)) =>
-                {
-                    Some(&re.expr)
-                }
-                ResultColumn::Star(rs) => rs.replace.as_deref().and_then(|reps| {
-                    reps.iter()
-                        .find(|rep| rep.name.name.eq_ignore_ascii_case(bare_name))
-                        .map(|rep| &rep.expr)
-                }),
-                _ => None,
-            }) {
-                resolved_expr = expr;
-            }
-        }
-
-        // Unwrap any COLLATE inside the resolved alias/ordinal expression as well.
-        while let Expr::Collate {
-            operand, collation, ..
-        } = resolved_expr
-        {
-            if self.options.collations.find(&collation.name).is_none() {
-                return TableScanHint::FullScan;
-            }
-            if explicit_coll.is_none() {
-                explicit_coll = Some(collation.name.as_str());
-            }
-            resolved_expr = operand;
-        }
-
-        let want_desc = term.order == Some(SortOrder::Desc);
-        let nulls_first = match term.nulls {
-            Some(NullsOrder::First) => true,
-            Some(NullsOrder::Last) => false,
-            None => !want_desc,
         };
+        let want_desc = order.desc;
 
         // 1. Rowid / INTEGER PRIMARY KEY ordering -> O(log N + K) reverse or forward table scan!
-        if tmeta.has_rowid && indexed_by.is_none() && is_rowid_column_ref(resolved_expr, tmeta, alias)
-        {
+        let Some(cid) = order.column else {
+            if indexed_by.is_some() {
+                return TableScanHint::FullScan;
+            }
             return TableScanHint::RowidOrder {
                 desc: want_desc,
                 limit: limit_k,
             };
-        }
+        };
 
         // 2. Direct table column -> secondary index ordered scan or bounded storage Top-K!
-        let Some(cid) = match_table_col_ref(resolved_expr, tmeta, alias) else {
-            return TableScanHint::FullScan;
-        };
         let col_meta = &tmeta.columns[cid];
-        let eff_coll_name = explicit_coll.unwrap_or(col_meta.collation.as_str());
+        let eff_coll_name = order.collation;
         let Ok(eff_coll) = self
             .options
             .collations
@@ -5541,445 +6005,6 @@ impl<'a> QueryExec<'a> {
         TableScanHint::FullScan
     }
 
-    /// Inspect top-level `WHERE` conjuncts to produce a safe rowid or index seek hint.
-    fn extract_scan_hint(
-        &self,
-        tmeta: &crate::catalog::TableMeta,
-        alias: &str,
-        where_expr: &Expr,
-        outer_scopes: &[EvalScope<'_>],
-        env: &EvalEnv<'_>,
-    ) -> TableScanHint {
-        let mut conjuncts = Vec::new();
-        collect_and_conjuncts(where_expr, &mut conjuncts);
-
-        // 1. Check rowid / IPK range, BETWEEN, point lookup, or IN list
-        if tmeta.has_rowid {
-            let mut low = Bound::Unbounded;
-            let mut high = Bound::Unbounded;
-            let mut found_rowid_pred = false;
-            let mut found_rowid_eq = false;
-            let mut rowid_in: Option<Vec<i64>> = None;
-            for conj in &conjuncts {
-                match conj {
-                    Expr::Binary {
-                        op, left, right, ..
-                    } => {
-                        let is_cmp = matches!(
-                            op,
-                            BinaryOp::Eq | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
-                        );
-                        if !is_cmp {
-                            continue;
-                        }
-                        let (col_is_rid, val_expr, eff_op) =
-                            if is_rowid_column_ref(left, tmeta, alias)
-                                && expr_is_pushdown_const(right, self.options)
-                            {
-                                (true, right.as_ref(), *op)
-                            } else if is_rowid_column_ref(right, tmeta, alias)
-                                && expr_is_pushdown_const(left, self.options)
-                            {
-                                (true, left.as_ref(), flip_cmp(*op))
-                            } else {
-                                (false, right.as_ref(), *op)
-                            };
-                        if col_is_rid {
-                            if let Ok(v) = eval_expr(val_expr, outer_scopes, env) {
-                                if !v.is_null() {
-                                    let cv = coerce_index_seek_value(v, Affinity::Integer);
-                                    found_rowid_pred = true;
-                                    match eff_op {
-                                        BinaryOp::Eq => {
-                                            low = tighten_low_bound(
-                                                low,
-                                                Bound::Included(cv.clone()),
-                                                None,
-                                            );
-                                            high = tighten_high_bound(
-                                                high,
-                                                Bound::Included(cv),
-                                                None,
-                                            );
-                                            found_rowid_eq = true;
-                                        }
-                                        BinaryOp::Ge => {
-                                            low = tighten_low_bound(low, Bound::Included(cv), None);
-                                        }
-                                        BinaryOp::Gt => {
-                                            low = tighten_low_bound(low, Bound::Excluded(cv), None);
-                                        }
-                                        BinaryOp::Le => {
-                                            high =
-                                                tighten_high_bound(high, Bound::Included(cv), None);
-                                        }
-                                        BinaryOp::Lt => {
-                                            high =
-                                                tighten_high_bound(high, Bound::Excluded(cv), None);
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Expr::Between {
-                        not: false,
-                        operand,
-                        low: lo_e,
-                        high: hi_e,
-                        ..
-                    } if is_rowid_column_ref(operand, tmeta, alias)
-                        && expr_is_pushdown_const(lo_e, self.options)
-                        && expr_is_pushdown_const(hi_e, self.options) =>
-                    {
-                        if let (Ok(lv), Ok(hv)) = (
-                            eval_expr(lo_e, outer_scopes, env),
-                            eval_expr(hi_e, outer_scopes, env),
-                        ) {
-                            if !lv.is_null() {
-                                let clv = coerce_index_seek_value(lv, Affinity::Integer);
-                                low = tighten_low_bound(low, Bound::Included(clv), None);
-                                found_rowid_pred = true;
-                            }
-                            if !hv.is_null() {
-                                let chv = coerce_index_seek_value(hv, Affinity::Integer);
-                                high = tighten_high_bound(high, Bound::Included(chv), None);
-                                found_rowid_pred = true;
-                            }
-                        }
-                    }
-                    Expr::InList {
-                        not: false,
-                        operand,
-                        items,
-                        ..
-                    } if rowid_in.is_none()
-                        && is_rowid_column_ref(operand, tmeta, alias)
-                        && !items.is_empty()
-                        && items.iter().all(|i| expr_is_pushdown_const(i, self.options)) =>
-                    {
-                        let mut vals = Vec::with_capacity(items.len());
-                        let mut all_ok = true;
-                        for it in items {
-                            match eval_expr(it, outer_scopes, env) {
-                                Ok(SqlValue::Int(i)) => vals.push(i),
-                                Ok(SqlValue::Real(r)) => {
-                                    if let Some(i) = real_to_exact_i64(r) {
-                                        vals.push(i);
-                                    }
-                                }
-                                Ok(SqlValue::Text(b)) => {
-                                    if let Some(num) = apply_numeric_affinity(&b, false) {
-                                        match num {
-                                            SqlValue::Int(i) => vals.push(i),
-                                            SqlValue::Real(r) => {
-                                                if let Some(i) = real_to_exact_i64(r) {
-                                                    vals.push(i);
-                                                }
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-                                }
-                                Ok(SqlValue::Null | SqlValue::Blob(_)) => {}
-                                Err(_) => {
-                                    all_ok = false;
-                                    break;
-                                }
-                            }
-                        }
-                        if all_ok {
-                            vals.sort_unstable();
-                            vals.dedup();
-                            rowid_in = Some(vals);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if found_rowid_eq {
-                return TableScanHint::RowidRange { low, high };
-            }
-            if let Some(values) = rowid_in {
-                if !found_rowid_pred {
-                    return TableScanHint::RowidIn { values };
-                }
-            }
-            if found_rowid_pred {
-                return TableScanHint::RowidRange { low, high };
-            }
-        }
-
-        // Helper verifying effective comparison collation & affinity match an index column.
-        let index_col_matches = |idx: &crate::catalog::IndexMeta,
-                                 kpos: usize,
-                                 cid: usize,
-                                 val_aff: Option<Affinity>,
-                                 val_coll: &ExprCollation,
-                                 col_on_left: bool|
-         -> bool {
-            let col_meta = &tmeta.columns[cid];
-            let col_op_coll = Some(OperandCollation {
-                name: Some(&col_meta.collation),
-                explicit: false,
-            });
-            let eff_coll = if col_on_left {
-                comparison_collation_name(col_op_coll, val_coll.as_operand())
-            } else {
-                comparison_collation_name(val_coll.as_operand(), col_op_coll)
-            }
-            .unwrap_or("BINARY");
-            if !idx.key_collations[kpos].eq_ignore_ascii_case(eff_coll) {
-                return false;
-            }
-            let comp_aff = comparison_affinity(Some(col_meta.affinity), val_aff);
-            comp_aff == col_meta.affinity
-        };
-
-        // 2. Check secondary index equality prefix on non-partial indexes.
-        let mut eq_by_col: HashMap<usize, (SqlValue, Option<Affinity>, ExprCollation, bool)> =
-            HashMap::new();
-        for conj in &conjuncts {
-            if let Expr::Binary {
-                op: BinaryOp::Eq,
-                left,
-                right,
-                ..
-            } = conj
-            {
-                let pair = if let Some(cid) = match_table_col_ref(left, tmeta, alias) {
-                    if expr_is_pushdown_const(right, self.options) {
-                        Some((cid, right.as_ref(), true))
-                    } else {
-                        None
-                    }
-                } else if let Some(cid) = match_table_col_ref(right, tmeta, alias) {
-                    if expr_is_pushdown_const(left, self.options) {
-                        Some((cid, left.as_ref(), false))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                if let Some((cid, val_expr, col_on_left)) = pair {
-                    let val_aff = expr_affinity(val_expr, outer_scopes);
-                    let val_coll = expr_collation(val_expr, outer_scopes);
-                    if let Ok(v) = eval_expr(val_expr, outer_scopes, env) {
-                        if !v.is_null() {
-                            eq_by_col
-                                .entry(cid)
-                                .or_insert((v, val_aff, val_coll, col_on_left));
-                        }
-                    }
-                }
-            }
-        }
-        if !eq_by_col.is_empty() {
-            let mut best: Option<(String, Vec<SqlValue>)> = None;
-            for idx in &tmeta.indexes {
-                if idx.partial || idx.key_columns.is_empty() {
-                    continue;
-                }
-                let mut prefix_vals = Vec::new();
-                for (kpos, maybe_cid) in idx.key_columns.iter().enumerate() {
-                    let Some(cid) = maybe_cid else { break };
-                    let Some((v, val_aff, val_coll, col_on_left)) = eq_by_col.get(cid) else {
-                        break;
-                    };
-                    if !index_col_matches(idx, kpos, *cid, *val_aff, val_coll, *col_on_left) {
-                        break;
-                    }
-                    let col_meta = &tmeta.columns[*cid];
-                    prefix_vals.push(coerce_index_seek_value(v.clone(), col_meta.affinity));
-                }
-                if !prefix_vals.is_empty()
-                    && best
-                        .as_ref()
-                        .is_none_or(|(_, prev)| prefix_vals.len() > prev.len())
-                {
-                    best = Some((idx.name.clone(), prefix_vals));
-                }
-            }
-            if let Some((index_name, values)) = best {
-                return TableScanHint::IndexEq { index_name, values };
-            }
-        }
-
-        // 3. Check secondary index IN list or range scan on leading key column.
-        for idx in &tmeta.indexes {
-            if idx.partial || idx.key_columns.is_empty() {
-                continue;
-            }
-            let Some(lead_cid) = idx.key_columns[0] else {
-                continue;
-            };
-            let Ok(lead_coll) = env.lookup_collation(&idx.key_collations[0]) else {
-                continue;
-            };
-            let col_meta = &tmeta.columns[lead_cid];
-            let mut low = Bound::Unbounded;
-            let mut high = Bound::Unbounded;
-            let mut found_range = false;
-
-            for conj in &conjuncts {
-                match conj {
-                    Expr::InList {
-                        not: false,
-                        operand,
-                        items,
-                        ..
-                    } if match_table_col_ref(operand, tmeta, alias) == Some(lead_cid)
-                        && !items.is_empty()
-                        && items.iter().all(|i| expr_is_pushdown_const(i, self.options)) =>
-                    {
-                        let mut vals = Vec::with_capacity(items.len());
-                        let mut ok = true;
-                        for it in items {
-                            let vaff = expr_affinity(it, outer_scopes);
-                            let vcoll = expr_collation(it, outer_scopes);
-                            if !index_col_matches(idx, 0, lead_cid, vaff, &vcoll, true) {
-                                ok = false;
-                                break;
-                            }
-                            match eval_expr(it, outer_scopes, env) {
-                                Ok(v) if !v.is_null() => {
-                                    vals.push(coerce_index_seek_value(v, col_meta.affinity));
-                                }
-                                Ok(_) => {}
-                                Err(_) => {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                        }
-                        if ok {
-                            return TableScanHint::IndexIn {
-                                index_name: idx.name.clone(),
-                                values: vals,
-                            };
-                        }
-                    }
-                    Expr::Between {
-                        not: false,
-                        operand,
-                        low: lo_e,
-                        high: hi_e,
-                        ..
-                    } if match_table_col_ref(operand, tmeta, alias) == Some(lead_cid)
-                        && expr_is_pushdown_const(lo_e, self.options)
-                        && expr_is_pushdown_const(hi_e, self.options) =>
-                    {
-                        let laff = expr_affinity(lo_e, outer_scopes);
-                        let lcoll = expr_collation(lo_e, outer_scopes);
-                        let haff = expr_affinity(hi_e, outer_scopes);
-                        let hcoll = expr_collation(hi_e, outer_scopes);
-                        if index_col_matches(idx, 0, lead_cid, laff, &lcoll, true)
-                            && index_col_matches(idx, 0, lead_cid, haff, &hcoll, true)
-                        {
-                            if let (Ok(lv), Ok(hv)) = (
-                                eval_expr(lo_e, outer_scopes, env),
-                                eval_expr(hi_e, outer_scopes, env),
-                            ) {
-                                if !lv.is_null() {
-                                    let clv = coerce_index_seek_value(lv, col_meta.affinity);
-                                    low = tighten_low_bound(
-                                        low,
-                                        Bound::Included(clv),
-                                        Some(lead_coll),
-                                    );
-                                    found_range = true;
-                                }
-                                if !hv.is_null() {
-                                    let chv = coerce_index_seek_value(hv, col_meta.affinity);
-                                    high = tighten_high_bound(
-                                        high,
-                                        Bound::Included(chv),
-                                        Some(lead_coll),
-                                    );
-                                    found_range = true;
-                                }
-                            }
-                        }
-                    }
-                    Expr::Binary {
-                        op, left, right, ..
-                    } if matches!(
-                        op,
-                        BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
-                    ) =>
-                    {
-                        let pair = if match_table_col_ref(left, tmeta, alias) == Some(lead_cid)
-                            && expr_is_pushdown_const(right, self.options)
-                        {
-                            Some((right.as_ref(), *op, true))
-                        } else if match_table_col_ref(right, tmeta, alias) == Some(lead_cid)
-                            && expr_is_pushdown_const(left, self.options)
-                        {
-                            Some((left.as_ref(), flip_cmp(*op), false))
-                        } else {
-                            None
-                        };
-                        if let Some((ve, eff_op, col_on_left)) = pair {
-                            let vaff = expr_affinity(ve, outer_scopes);
-                            let vcoll = expr_collation(ve, outer_scopes);
-                            if index_col_matches(idx, 0, lead_cid, vaff, &vcoll, col_on_left) {
-                                if let Ok(v) = eval_expr(ve, outer_scopes, env) {
-                                    if !v.is_null() {
-                                        let cv = coerce_index_seek_value(v, col_meta.affinity);
-                                        found_range = true;
-                                        match eff_op {
-                                            BinaryOp::Ge => {
-                                                low = tighten_low_bound(
-                                                    low,
-                                                    Bound::Included(cv),
-                                                    Some(lead_coll),
-                                                );
-                                            }
-                                            BinaryOp::Gt => {
-                                                low = tighten_low_bound(
-                                                    low,
-                                                    Bound::Excluded(cv),
-                                                    Some(lead_coll),
-                                                );
-                                            }
-                                            BinaryOp::Le => {
-                                                high = tighten_high_bound(
-                                                    high,
-                                                    Bound::Included(cv),
-                                                    Some(lead_coll),
-                                                );
-                                            }
-                                            BinaryOp::Lt => {
-                                                high = tighten_high_bound(
-                                                    high,
-                                                    Bound::Excluded(cv),
-                                                    Some(lead_coll),
-                                                );
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if found_range {
-                return TableScanHint::IndexRange {
-                    index_name: idx.name.clone(),
-                    low,
-                    high,
-                };
-            }
-        }
-
-        TableScanHint::FullScan
-    }
-
     // ───────────────────────────── GROUP BY / AGGREGATION ─────────────────────────────
 
     fn eval_aggregation(
@@ -6001,6 +6026,7 @@ impl<'a> QueryExec<'a> {
         if let Some(ref hav) = core.having {
             collect_aggregates(hav, self.options, &mut agg_calls);
         }
+        let having_end = agg_calls.len();
         if let Some(ob) = outer_order_by {
             for t in ob {
                 collect_aggregates(&t.expr, self.options, &mut agg_calls);
@@ -6595,15 +6621,55 @@ impl<'a> QueryExec<'a> {
             }
         }
 
-        // Check SQLite single min()/max() bare-column rule:
-        // If there is exactly 1 aggregate call in SELECT and it is 1-arg `min` or `max`
-        // (even if HAVING/ORDER BY repeats that same aggregate!), non-aggregated bare columns
-        // in SELECT/HAVING come from the row that produced the min/max!
-        let single_minmax = select_agg_count == 1
-            && (agg_calls[0].name.name.eq_ignore_ascii_case("min")
-                || agg_calls[0].name.name.eq_ignore_ascii_case("max"))
-            && agg_calls[0].args.len() == 1
-            && !agg_calls[0].star;
+        // Columns outside any aggregate come from the row that produced the last `min()`/`max()`
+        // of the query, or from the group's first row if there is none.
+        // `HAVING` counts last, and repeating an earlier call changes nothing.
+        let mut extremes: Vec<usize> = Vec::new();
+        for i in (0..select_agg_count)
+            .chain(having_end..agg_calls.len())
+            .chain(select_agg_count..having_end)
+        {
+            let call = agg_calls[i];
+            if is_min_or_max(call) && !extremes.iter().any(|&e| same_call(agg_calls[e], call)) {
+                extremes.push(i);
+            }
+        }
+        let bare_row_agg = extremes.last().copied();
+        // A result expression that is also a `GROUP BY` term keeps the value of the group's first
+        // row even then. (Equal keys can still differ in type or case.)
+        let key_items: Vec<&Expr> = match (bare_row_agg, &core.group_by) {
+            (Some(_), Some(terms)) => terms
+                .iter()
+                .filter_map(|term| {
+                    let item = match integer_ordinal_with_collation(term) {
+                        Some((n, _)) => expanded.get(n.wrapping_sub(1)),
+                        None => {
+                            let alias = bare_unqualified_col_and_coll(term)
+                                .map(|(name, _)| name)
+                                .filter(|n| {
+                                    !rel.columns.iter().any(|c| c.name.eq_ignore_ascii_case(n))
+                                });
+                            expanded.iter().find(|p| match alias {
+                                Some(n) => p
+                                    .explicit_alias
+                                    .as_deref()
+                                    .is_some_and(|a| a.eq_ignore_ascii_case(n)),
+                                None => crate::eval::expr_structural_eq_ci(&p.expr, term),
+                            })
+                        }
+                    };
+                    item.map(|p| &p.expr)
+                })
+                .filter(|e| {
+                    let mut base = *e;
+                    while let Expr::Collate { operand, .. } = base {
+                        base = operand;
+                    }
+                    !matches!(base, Expr::Column(_))
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
 
         let mut out_rows = Vec::with_capacity(groups.len());
         let mut out_pre = Vec::with_capacity(groups.len());
@@ -6624,11 +6690,25 @@ impl<'a> QueryExec<'a> {
                     outer_scopes,
                     &env,
                 )?;
-                if single_minmax && aidx == 0 && winner.is_some() {
+                if bare_row_agg == Some(aidx) && winner.is_some() {
                     chosen_row_idx = winner;
                 }
                 let is_j = is_json_aggregate_name(&fcall.name.name);
                 pre.push(fcall.span.start, fcall.span.end, val, is_j);
+            }
+
+            if let (false, Some(&first)) = (key_items.is_empty(), row_indices.first()) {
+                if chosen_row_idx != Some(first) {
+                    let mut scopes = outer_scopes.to_vec();
+                    let mut scope = EvalScope::simple(&rel.columns, &rel.rows[first]);
+                    scope.hidden_unqualified = Some(&rel.using_hidden);
+                    scope.source_ids = Some(&rel.source_ids);
+                    scopes.push(scope);
+                    for item in &key_items {
+                        let span = item.span();
+                        pre.push(span.start, span.end, eval_expr(item, &scopes, &env)?, false);
+                    }
+                }
             }
 
             let rep_row = match chosen_row_idx {
@@ -8921,7 +9001,25 @@ impl<'a> QueryExec<'a> {
     }
 }
 
+fn split_column_meta((cols, colls, rows): SelectRowsMeta) -> SelectWithMeta {
+    let affinities = cols
+        .iter()
+        .map(|c| (c.affinity != Affinity::None).then_some(c.affinity))
+        .collect();
+    let names = cols.into_iter().map(|c| c.name).collect();
+    (names, affinities, colls, rows)
+}
+
 impl SubqueryRunner for QueryExec<'_> {
+    fn run_select_first_row(
+        &self,
+        stmt: &SelectStmt,
+        outer_scopes: &[EvalScope<'_>],
+    ) -> SqlResult<SelectWithMeta> {
+        self.execute_select_stmt_capped(stmt, outer_scopes, Some(1))
+            .map(split_column_meta)
+    }
+
     fn run_select(
         &self,
         stmt: &SelectStmt,
@@ -8945,19 +9043,8 @@ impl SubqueryRunner for QueryExec<'_> {
         stmt: &SelectStmt,
         outer_scopes: &[EvalScope<'_>],
     ) -> SqlResult<SelectWithMeta> {
-        let (cols, colls, rows) = self.execute_select_stmt_meta(stmt, outer_scopes)?;
-        let names = cols.iter().map(|c| c.name.clone()).collect();
-        let affs = cols
-            .iter()
-            .map(|c| {
-                if c.affinity == Affinity::None {
-                    None
-                } else {
-                    Some(c.affinity)
-                }
-            })
-            .collect();
-        Ok((names, affs, colls, rows))
+        self.execute_select_stmt_meta(stmt, outer_scopes)
+            .map(split_column_meta)
     }
 
     fn is_select_uncorrelated(&self, stmt: &SelectStmt, outer_scopes: &[EvalScope<'_>]) -> bool {
@@ -9439,9 +9526,32 @@ fn relation_from_tvf(alias: &str, tvf: crate::functions::TableValuedResult) -> R
     }
 }
 
+fn is_min_or_max(f: &FunctionExpr) -> bool {
+    let name = f.name.name.as_str();
+    (name.eq_ignore_ascii_case("min") || name.eq_ignore_ascii_case("max"))
+        && f.args.len() == 1
+        && !f.star
+}
+
+/// Are `a` and `b` the same aggregate of the same column? (`false` when unsure.)
+fn same_call(a: &FunctionExpr, b: &FunctionExpr) -> bool {
+    let (Some(Expr::Column(x)), Some(Expr::Column(y))) = (a.args.first(), b.args.first()) else {
+        return false;
+    };
+    let same_table = match (&x.table, &y.table) {
+        (Some(s), Some(t)) => s.name.eq_ignore_ascii_case(&t.name),
+        _ => true,
+    };
+    a.name.name.eq_ignore_ascii_case(&b.name.name)
+        && a.args.len() == b.args.len()
+        && a.filter.is_none()
+        && b.filter.is_none()
+        && same_table
+        && x.column.name.eq_ignore_ascii_case(&y.column.name)
+}
+
 /// Parse an integer ordinal term (`1`, `2`, `1 COLLATE NOCASE`).
-/// Overflowing integer literals return `Some((usize::MAX, coll))` so the caller emits
-/// SQLite's exact `"Nth ORDER BY/GROUP BY term out of range"` error instead of evaluating a constant!
+/// As in SQLite, a literal that does not fit in 32 bits is an ordinary constant, not a position.
 fn integer_ordinal_with_collation(expr: &Expr) -> Option<(usize, Option<&str>)> {
     let mut cur = expr;
     let mut outer_coll: Option<&str> = None;
@@ -9454,13 +9564,31 @@ fn integer_ordinal_with_collation(expr: &Expr) -> Option<(usize, Option<&str>)> 
         }
         cur = operand;
     }
-    if let Expr::Number(n) = cur {
-        if !n.is_float && !n.is_hex {
-            let ord = n.text.parse::<usize>().unwrap_or(usize::MAX);
-            return Some((ord, outer_coll));
-        }
+    // `+2` is position 2; `-2` is a position too, and always out of range.
+    let mut negative = false;
+    while let Expr::Unary {
+        op: op @ (UnaryOp::Neg | UnaryOp::Pos),
+        operand,
+        ..
+    } = cur
+    {
+        negative |= *op == UnaryOp::Neg;
+        cur = operand;
     }
-    None
+    match cur {
+        Expr::Number(n) if !n.is_float => {
+            let position = if n.is_hex {
+                let digits = n.text.trim_start_matches(['0', 'x', 'X']);
+                let digits = if digits.is_empty() { "0" } else { digits };
+                i32::from_str_radix(digits, 16).ok()?
+            } else {
+                n.text.parse::<i32>().ok()?
+            };
+            let ord = if negative { 0 } else { position as usize };
+            Some((ord, outer_coll))
+        }
+        _ => None,
+    }
 }
 
 fn bare_unqualified_col_and_coll(expr: &Expr) -> Option<(&str, Option<&str>)> {
@@ -9857,22 +9985,6 @@ fn ordinal_label(n: usize) -> String {
 fn is_json_aggregate_name(name: &str) -> bool {
     name.eq_ignore_ascii_case("json_group_array")
         || name.eq_ignore_ascii_case("json_group_object")
-}
-
-/// Coerce a comparison RHS value for an index or rowid seek matching SQLite's
-/// `apply_comparison_affinity` rules without lossy `i64 -> f64` conversion on `REAL` columns
-/// (preserving exact `int_float_compare` in B-tree `SearchKey`).
-fn coerce_index_seek_value(v: SqlValue, col_aff: Affinity) -> SqlValue {
-    if col_aff >= Affinity::Numeric {
-        match v {
-            SqlValue::Text(ref b) => apply_numeric_affinity(b, false).unwrap_or(v),
-            other => other,
-        }
-    } else if col_aff == Affinity::Text {
-        apply_affinity(v, Affinity::Text)
-    } else {
-        v
-    }
 }
 
 /// Intersect two lower range bounds, returning the tighter (greater) bound.
@@ -10460,59 +10572,7 @@ fn expr_references_table(expr: &Expr, name: &str) -> bool {
 }
 
 fn expr_is_pushdown_const(expr: &Expr, options: &QueryOptions) -> bool {
-    match expr {
-        Expr::Number(_)
-        | Expr::String(_)
-        | Expr::Blob(_)
-        | Expr::Null { .. }
-        | Expr::Boolean { .. }
-        | Expr::Variable(_) => true,
-        Expr::Unary { operand, .. }
-        | Expr::IsNull { operand, .. }
-        | Expr::Cast { operand, .. }
-        | Expr::Collate { operand, .. } => expr_is_pushdown_const(operand, options),
-        Expr::Binary { left, right, .. } => {
-            expr_is_pushdown_const(left, options) && expr_is_pushdown_const(right, options)
-        }
-        Expr::Function(f) => {
-            let lower = f.name.name.to_ascii_lowercase();
-            if matches!(
-                lower.as_str(),
-                "random"
-                    | "randomblob"
-                    | "changes"
-                    | "total_changes"
-                    | "last_insert_rowid"
-                    | "sqlite_offset"
-            ) || options.functions.has_custom_scalar(&lower, f.args.len())
-            {
-                return false;
-            }
-            f.over.is_none()
-                && !options
-                    .functions
-                    .is_aggregate(&f.name.name, f.args.len(), f.star)
-                && f.args.iter().all(|a| expr_is_pushdown_const(a, options))
-        }
-        Expr::Case {
-            operand,
-            whens,
-            else_expr,
-            ..
-        } => {
-            operand
-                .as_deref()
-                .is_none_or(|e| expr_is_pushdown_const(e, options))
-                && whens.iter().all(|w| {
-                    expr_is_pushdown_const(&w.when, options)
-                        && expr_is_pushdown_const(&w.then, options)
-                })
-                && else_expr
-                    .as_deref()
-                    .is_none_or(|e| expr_is_pushdown_const(e, options))
-        }
-        _ => false,
-    }
+    expr_is_seek_const(expr, options, &|_| false)
 }
 
 #[derive(Clone, Copy)]

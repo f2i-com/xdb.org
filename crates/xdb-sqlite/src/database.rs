@@ -681,6 +681,12 @@ impl TableReader {
         Ok(Some(decode_row(&plan, rec, found_rowid)?))
     }
 
+    /// Rough row count from the fan-out along one path of the B-tree. `None` if a page is
+    /// unreadable; the scan that follows reports why.
+    pub(crate) fn estimate_rows(&self) -> Option<u64> {
+        self.btree.estimate_entries(self.info.root_page)
+    }
+
     /// Count rows by walking B-tree leaves (no record decoding).
     pub fn count(&self) -> SqliteResult<u64> {
         self.check_open()?;
@@ -865,6 +871,28 @@ impl RowCursor {
         };
         self.valid = res != SeekResult::Eof;
         Ok(res)
+    }
+
+    /// Seek by primary key (`WITHOUT ROWID` tables only).
+    pub(crate) fn seek_key(&mut self, key: &mut dyn RecordKey, op: SeekOp) -> SqliteResult<bool> {
+        self.check_open()?;
+        self.started = true;
+        self.valid = match &mut self.cur {
+            RowCursorInner::WithoutRowid(c) => c.seek_key(key, op)?,
+            RowCursorInner::Rowid(_) => {
+                return Err(SqliteError::misuse("a rowid table has no primary-key b-tree"));
+            }
+        };
+        Ok(self.valid)
+    }
+
+    /// Field `i` of the stored record, without defaults or affinity applied.
+    pub(crate) fn stored_field(&mut self, i: usize) -> SqliteResult<SqlValue> {
+        self.check_open()?;
+        match &mut self.cur {
+            RowCursorInner::Rowid(c) => c.record()?.value(i),
+            RowCursorInner::WithoutRowid(c) => c.record()?.value(i),
+        }
     }
 
     /// Rowid of the current row (rowid tables only).

@@ -1196,7 +1196,7 @@ fn infer_value_type(v: &JsonVal) -> InferredType {
     match v {
         JsonVal::Null => InferredType::Unknown,
         JsonVal::Bool(_) | JsonVal::Int(_) => InferredType::Integer,
-        JsonVal::Real(_) => InferredType::Real,
+        JsonVal::Real(_) | JsonVal::Number { .. } => InferredType::Real,
         JsonVal::Str(_) | JsonVal::Array(_) => InferredType::Text,
         JsonVal::Object(entries) if is_valid_blob_object(entries) => InferredType::Blob,
         JsonVal::Object(_) => InferredType::Text,
@@ -1449,7 +1449,7 @@ pub(crate) fn seed_json_to_sql_value_owned_metered(
         JsonVal::Null => Ok(SqlValue::Null),
         JsonVal::Bool(b) => Ok(SqlValue::Int(i64::from(b))),
         JsonVal::Int(i) => Ok(SqlValue::Int(i)),
-        JsonVal::Real(r) => Ok(SqlValue::real(r)),
+        JsonVal::Real(r) | JsonVal::Number { value: r, .. } => Ok(SqlValue::real(r)),
         JsonVal::Str(s) => Ok(SqlValue::Text(s.into_bytes().into_boxed_slice())),
         other => seed_json_to_sql_value_metered(&other, meter),
     }
@@ -1463,7 +1463,7 @@ pub(crate) fn seed_json_to_sql_value_metered(
         JsonVal::Null => Ok(SqlValue::Null),
         JsonVal::Bool(b) => Ok(SqlValue::Int(i64::from(*b))),
         JsonVal::Int(i) => Ok(SqlValue::Int(*i)),
-        JsonVal::Real(r) => Ok(SqlValue::real(*r)),
+        JsonVal::Real(r) | JsonVal::Number { value: r, .. } => Ok(SqlValue::real(*r)),
         JsonVal::Str(s) => Ok(SqlValue::text(s.as_str())),
         JsonVal::Object(entries) if entries.len() == 1 => {
             if entries[0].0 == "__blob" {
@@ -1522,7 +1522,7 @@ pub fn seed_json_to_sql_value(v: &JsonVal) -> SqlValue {
         JsonVal::Null => SqlValue::Null,
         JsonVal::Bool(b) => SqlValue::Int(i64::from(*b)),
         JsonVal::Int(i) => SqlValue::Int(*i),
-        JsonVal::Real(r) => SqlValue::real(*r),
+        JsonVal::Real(r) | JsonVal::Number { value: r, .. } => SqlValue::real(*r),
         JsonVal::Str(s) => SqlValue::text(s.as_str()),
         JsonVal::Object(entries) if entries.len() == 1 => {
             if entries[0].0 == "__blob" {

@@ -732,6 +732,9 @@ fn substr_fn(args: &[SqlValue], ctx: &FunctionContext<'_>) -> SqlResult<SqlValue
     }
 
     if let SqlValue::Blob(bytes) = &args[0] {
+        if bytes.is_empty() {
+            return Ok(SqlValue::Null);
+        }
         let len = bytes.len() as i64;
         if p1 < 0 {
             p1 = len.saturating_add(p1);

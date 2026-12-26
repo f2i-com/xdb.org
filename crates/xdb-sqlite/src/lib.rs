@@ -9,6 +9,8 @@ pub mod btree;
 pub mod database;
 pub mod errors;
 pub mod format;
+mod keyed_scan;
+mod ordered_scan;
 pub mod page_source;
 pub mod schema;
 pub mod snapshot;

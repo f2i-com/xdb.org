@@ -113,6 +113,13 @@ pub enum TableScanHint {
         index_name: String,
         values: Vec<SqlValue>,
     },
+    /// No row can match (`col = NULL`).
+    Empty,
+    /// Rows found by any of several point lookups (`a = ? OR b = ?`), without duplicates and in
+    /// table order.
+    Union {
+        hints: Vec<TableScanHint>,
+    },
     /// Ordered rowid scan capped at `limit` rows (`ORDER BY rowid [ASC|DESC] LIMIT k` or `LIMIT k`).
     RowidOrder {
         desc: bool,
@@ -134,6 +141,15 @@ pub enum TableScanHint {
         collation: String,
         limit: usize,
     },
+}
+
+/// Row order asked of [`SqlCatalog::visit_table_ordered`]. `NULL` sorts lowest.
+#[derive(Debug, Clone, Copy)]
+pub struct RowOrder<'a> {
+    /// Table column index, or `None` for the rowid.
+    pub column: Option<usize>,
+    pub collation: &'a str,
+    pub desc: bool,
 }
 
 /// One scanned row returned by [`SqlCatalog::scan_table`].
@@ -159,7 +175,7 @@ pub trait SqlCatalog {
         Ok(None)
     }
 
-    /// Optional `WITHOUT ROWID` primary-key index metadata (used by `EXPLAIN QUERY PLAN`).
+    /// Optional `WITHOUT ROWID` primary-key index metadata. Scan hints may name this index too.
     fn get_without_rowid_pk(&self, schema: Option<&str>, name: &str) -> SqlResult<Option<IndexMeta>> {
         let _ = (schema, name);
         Ok(None)
@@ -205,6 +221,22 @@ pub trait SqlCatalog {
         Ok(())
     }
 
+    /// Like [`Self::visit_table`], but with rows in `order`, so that the caller may stop at a
+    /// `LIMIT`. Returns `false`, having visited nothing, if storage cannot deliver that order.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn visit_table_ordered(
+        &self,
+        _schema: Option<&str>,
+        _name: &str,
+        _hint: &TableScanHint,
+        _order: &RowOrder<'_>,
+        _needed_columns: Option<&[usize]>,
+        _meter: Option<&dyn Meter>,
+        _visit: &mut dyn FnMut(Option<i64>, &[SqlValue]) -> SqlResult<bool>,
+    ) -> SqlResult<bool> {
+        Ok(false)
+    }
+
     /// Optional fast path for `SELECT count(*) FROM table` without decoding row payloads.
     /// Returns `Ok(None)` to fall back to `scan_table`.
     fn count_table_rows(
@@ -215,6 +247,12 @@ pub trait SqlCatalog {
     ) -> SqlResult<Option<u64>> {
         let _ = (schema, name, meter);
         Ok(None)
+    }
+
+    /// Cheap guess at a table's row count (a few page reads), used only to choose between plans.
+    fn estimate_table_rows(&self, schema: Option<&str>, name: &str) -> Option<u64> {
+        let _ = (schema, name);
+        None
     }
 
     /// Resolve a catalog-provided table-valued function (e.g., `pragma_table_info('t')`).

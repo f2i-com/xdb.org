@@ -107,6 +107,16 @@ pub trait SubqueryRunner {
         outer_scopes: &[EvalScope<'_>],
     ) -> SqlResult<(Vec<String>, Vec<Vec<SqlValue>>)>;
 
+    /// Like [`run_select_with_meta`](Self::run_select_with_meta) for a caller that only looks at the first row
+    /// (`EXISTS`, scalar subqueries), so later rows need not be produced.
+    fn run_select_first_row(
+        &self,
+        stmt: &SelectStmt,
+        outer_scopes: &[EvalScope<'_>],
+    ) -> SqlResult<SelectWithMeta> {
+        self.run_select_with_meta(stmt, outer_scopes)
+    }
+
     fn run_select_with_affinities(
         &self,
         stmt: &SelectStmt,
@@ -300,6 +310,13 @@ struct SortedInLookup<'a> {
 
 type SortedIn1ColCache<'a> = Vec<((Affinity, CollKey), Rc<SortedInLookup<'a>>)>;
 
+/// Single column read from the subquery cache (see [`EvalEnv::cached_select_column`]).
+pub(crate) struct CachedColumn {
+    pub(crate) affinity: Option<Affinity>,
+    pub(crate) explicit_collation: bool,
+    pub(crate) values: Vec<SqlValue>,
+}
+
 struct CachedSelect<'a> {
     cols: Vec<String>,
     affs: Vec<Option<Affinity>>,
@@ -411,10 +428,12 @@ impl<'a> EvalEnv<'a> {
         self
     }
 
+    /// `first_row`: the caller never looks past the first row.
     fn get_cached_select(
         &self,
         select: &SelectStmt,
         scopes: &[EvalScope<'_>],
+        first_row: bool,
     ) -> SqlResult<Option<Rc<CachedSelect<'a>>>> {
         if !self.cache_subqueries {
             return Ok(None);
@@ -434,13 +453,34 @@ impl<'a> EvalEnv<'a> {
             self.subquery_cache.borrow_mut().push((key, None));
             return Ok(None);
         }
-        self.get_cached_select_verified(select, key)
+        self.get_cached_select_verified(select, key, first_row)
+    }
+
+    /// Rows of an uncorrelated one-column subquery, evaluated once and kept in this cache.
+    /// `None` if the subquery is correlated, has several columns, or caching is off.
+    pub(crate) fn cached_select_column(
+        &self,
+        select: &SelectStmt,
+        scopes: &[EvalScope<'_>],
+    ) -> SqlResult<Option<CachedColumn>> {
+        let Some(cached) = self.get_cached_select(select, scopes, false)? else {
+            return Ok(None);
+        };
+        if cached.cols.len() != 1 {
+            return Ok(None);
+        }
+        Ok(Some(CachedColumn {
+            affinity: cached.affs.first().copied().flatten(),
+            explicit_collation: cached.colls.first().is_some_and(|c| c.explicit),
+            values: cached.rows.iter().filter_map(|r| r.first().cloned()).collect(),
+        }))
     }
 
     fn get_cached_select_verified(
         &self,
         select: &SelectStmt,
         key: (usize, usize, usize),
+        first_row: bool,
     ) -> SqlResult<Option<Rc<CachedSelect<'a>>>> {
         if !self.cache_subqueries {
             return Ok(None);
@@ -451,7 +491,11 @@ impl<'a> EvalEnv<'a> {
                 return Ok(entry.clone());
             }
         }
-        let (cols, affs, colls, rows) = self.subqueries.run_select_with_meta(select, &[])?;
+        let (cols, affs, colls, rows) = if first_row {
+            self.subqueries.run_select_first_row(select, &[])?
+        } else {
+            self.subqueries.run_select_with_meta(select, &[])?
+        };
         let mut mem = MemoryGuard::new(self.fn_ctx.meter);
         mem.reserve(estimate_rows_bytes(&rows))?;
         let cached = Rc::new(CachedSelect {
@@ -588,6 +632,19 @@ impl<'a> BorrowedCollation<'a> {
     }
 }
 
+/// Error text for an unqualified name that matches no column. In double quotes it was often
+/// meant as a string.
+pub fn no_such_column(name: &xdb_parser::Name) -> String {
+    if name.quote == QuoteStyle::Double {
+        format!(
+            "no such column: \"{}\" - should this be a string literal in single-quotes?",
+            name.name
+        )
+    } else {
+        format!("no such column: {}", name.name)
+    }
+}
+
 /// Resolve a column reference across `scopes` without allocating a collation `String`.
 /// Returns `(value, column_affinity, implicit_collation)` where `None` indicates a
 /// boolean-literal (`true`/`false`) or DQS fallback rather than a real column/alias.
@@ -715,7 +772,7 @@ fn resolve_column_ref<'s>(
         (Some(s), Some(t)) => format!("{s}.{t}.{want_col}"),
         (None, Some(t)) => format!("{t}.{want_col}"),
         (Some(s), None) => format!("{s}.{want_col}"),
-        (None, None) => want_col.to_string(),
+        (None, None) => return Err(SqlError::runtime(no_such_column(&col_ref.column))),
     };
     Err(SqlError::runtime(format!("no such column: {full}")))
 }
@@ -1231,14 +1288,14 @@ pub fn eval_expr_tagged(
             eval_in_rows(*not, operand, &rhs_affs, &rhs_colls, &rows, scopes, env)
         }
         Expr::Exists { select, .. } => {
-            if let Some(cached) = env.get_cached_select(select, scopes)? {
+            if let Some(cached) = env.get_cached_select(select, scopes, true)? {
                 return Ok((SqlValue::Int(i64::from(!cached.rows.is_empty())), false));
             }
-            let (_, rows) = env.subqueries.run_select(select, scopes)?;
+            let (.., rows) = env.subqueries.run_select_first_row(select, scopes)?;
             Ok((SqlValue::Int(i64::from(!rows.is_empty())), false))
         }
         Expr::Subquery { select, .. } => {
-            if let Some(cached) = env.get_cached_select(select, scopes)? {
+            if let Some(cached) = env.get_cached_select(select, scopes, true)? {
                 if cached.cols.len() != 1 {
                     return Err(SqlError::runtime(
                         "sub-select returns more than 1 column",
@@ -1252,7 +1309,7 @@ pub fn eval_expr_tagged(
                     .unwrap_or(SqlValue::Null);
                 return Ok((val, false));
             }
-            let (cols, rows) = env.subqueries.run_select(select, scopes)?;
+            let (cols, _, _, rows) = env.subqueries.run_select_first_row(select, scopes)?;
             if cols.len() != 1 {
                 return Err(SqlError::runtime(
                     "sub-select returns more than 1 column",
@@ -1773,7 +1830,7 @@ fn eval_compare_operand<'a>(
         }
         Expr::Subquery { select, .. } => {
             env.fn_ctx.charge_steps(1)?;
-            if let Some(cached) = env.get_cached_select(select, scopes)? {
+            if let Some(cached) = env.get_cached_select(select, scopes, true)? {
                 if cached.cols.len() != 1 {
                     return Err(SqlError::runtime(
                         "sub-select returns more than 1 column",
@@ -1788,7 +1845,7 @@ fn eval_compare_operand<'a>(
                 let aff = cached.affs.first().copied().flatten();
                 return Ok((val, aff, BorrowedCollation::NONE));
             }
-            let (cols, affs, _colls, rows) = env.subqueries.run_select_with_meta(select, scopes)?;
+            let (cols, affs, _, rows) = env.subqueries.run_select_first_row(select, scopes)?;
             if cols.len() != 1 {
                 return Err(SqlError::runtime(
                     "sub-select returns more than 1 column",
@@ -1852,7 +1909,7 @@ fn eval_row_vector(
             Ok((vals, affs, colls))
         }
         Expr::Subquery { select, .. } => {
-            if let Some(cached) = env.get_cached_select(select, scopes)? {
+            if let Some(cached) = env.get_cached_select(select, scopes, true)? {
                 let width = cached.cols.len();
                 let vals = cached
                     .rows
@@ -1861,7 +1918,7 @@ fn eval_row_vector(
                     .unwrap_or_else(|| vec![SqlValue::Null; width]);
                 return Ok((vals, cached.affs.clone(), cached.colls.clone()));
             }
-            let (cols, affs, colls, rows) = env.subqueries.run_select_with_meta(select, scopes)?;
+            let (cols, affs, colls, rows) = env.subqueries.run_select_first_row(select, scopes)?;
             let width = cols.len();
             let vals = rows
                 .into_iter()
@@ -2806,7 +2863,7 @@ fn eval_in_select(
     scopes: &[EvalScope<'_>],
     env: &EvalEnv<'_>,
 ) -> SqlResult<(SqlValue, bool)> {
-    if let Some(cached) = env.get_cached_select(select, scopes)? {
+    if let Some(cached) = env.get_cached_select(select, scopes, false)? {
         return eval_in_cached(not, operand, &cached, true, scopes, env);
     }
     let (cols, rhs_affs, rhs_colls, rows) = env.subqueries.run_select_with_meta(select, scopes)?;
@@ -3969,7 +4026,7 @@ impl<'ast, 'env> CompiledRowPredKind<'ast, 'env> {
                                 select.span.end,
                             );
                             let cached = env
-                                .get_cached_select_verified(select, key)?
+                                .get_cached_select_verified(select, key, false)?
                                 .ok_or_else(|| {
                                     SqlError::runtime(
                                         "unexpected correlated subquery in compiled predicate",
@@ -4043,3 +4100,165 @@ impl<'ast, 'env> CompiledRowPredKind<'ast, 'env> {
 /// Ensure `SqlCatalog` trait is imported cleanly if needed by callers.
 #[allow(dead_code)]
 fn _assert_catalog_object_safe(_: &dyn SqlCatalog) {}
+
+pub fn expr_structural_eq_ci(a: &Expr, b: &Expr) -> bool {
+    match (a, b) {
+        (
+            Expr::Collate {
+                operand: oa,
+                collation: ca,
+                ..
+            },
+            Expr::Collate {
+                operand: ob,
+                collation: cb,
+                ..
+            },
+        ) => ca.name.eq_ignore_ascii_case(&cb.name) && expr_structural_eq_ci(oa, ob),
+        (Expr::Column(ca), Expr::Column(cb)) => {
+            ca.column.name.eq_ignore_ascii_case(&cb.column.name)
+        }
+        (Expr::Number(na), Expr::Number(nb)) => na.text == nb.text,
+        (Expr::String(sa), Expr::String(sb)) => sa.value == sb.value,
+        (Expr::Blob(ba), Expr::Blob(bb)) => ba.value == bb.value,
+        (Expr::Null { .. }, Expr::Null { .. }) => true,
+        (Expr::Boolean { value: va, .. }, Expr::Boolean { value: vb, .. }) => va == vb,
+        (
+            Expr::Unary {
+                op: oa,
+                operand: xa,
+                ..
+            },
+            Expr::Unary {
+                op: ob,
+                operand: xb,
+                ..
+            },
+        ) => oa == ob && expr_structural_eq_ci(xa, xb),
+        (
+            Expr::IsNull {
+                not: na,
+                operand: xa,
+                ..
+            },
+            Expr::IsNull {
+                not: nb,
+                operand: xb,
+                ..
+            },
+        ) => na == nb && expr_structural_eq_ci(xa, xb),
+        (
+            Expr::Binary {
+                op: oa,
+                left: la,
+                right: ra,
+                ..
+            },
+            Expr::Binary {
+                op: ob,
+                left: lb,
+                right: rb,
+                ..
+            },
+        ) => oa == ob && expr_structural_eq_ci(la, lb) && expr_structural_eq_ci(ra, rb),
+        (
+            Expr::Between {
+                not: na,
+                operand: oa,
+                low: la,
+                high: ha,
+                ..
+            },
+            Expr::Between {
+                not: nb,
+                operand: ob,
+                low: lb,
+                high: hb,
+                ..
+            },
+        ) => {
+            na == nb
+                && expr_structural_eq_ci(oa, ob)
+                && expr_structural_eq_ci(la, lb)
+                && expr_structural_eq_ci(ha, hb)
+        }
+        (
+            Expr::InList {
+                not: na,
+                operand: oa,
+                items: ia,
+                ..
+            },
+            Expr::InList {
+                not: nb,
+                operand: ob,
+                items: ib,
+                ..
+            },
+        ) => {
+            na == nb
+                && ia.len() == ib.len()
+                && expr_structural_eq_ci(oa, ob)
+                && ia
+                    .iter()
+                    .zip(ib)
+                    .all(|(x, y)| expr_structural_eq_ci(x, y))
+        }
+        (
+            Expr::Like {
+                op: oa,
+                not: na,
+                left: la,
+                right: ra,
+                escape: ea,
+                ..
+            },
+            Expr::Like {
+                op: ob,
+                not: nb,
+                left: lb,
+                right: rb,
+                escape: eb,
+                ..
+            },
+        ) => {
+            oa == ob
+                && na == nb
+                && expr_structural_eq_ci(la, lb)
+                && expr_structural_eq_ci(ra, rb)
+                && match (ea, eb) {
+                    (None, None) => true,
+                    (Some(x), Some(y)) => expr_structural_eq_ci(x, y),
+                    _ => false,
+                }
+        }
+        (Expr::Function(fa), Expr::Function(fb)) => {
+            fa.name.name.eq_ignore_ascii_case(&fb.name.name)
+                && fa.star == fb.star
+                && fa.quantifier == fb.quantifier
+                && fa.args.len() == fb.args.len()
+                && fa
+                    .args
+                    .iter()
+                    .zip(&fb.args)
+                    .all(|(x, y)| expr_structural_eq_ci(x, y))
+        }
+        (
+            Expr::Cast {
+                operand: oa,
+                type_name: ta,
+                ..
+            },
+            Expr::Cast {
+                operand: ob,
+                type_name: tb,
+                ..
+            },
+        ) => {
+            expr_structural_eq_ci(oa, ob)
+                && ta.as_ref().map(|t| t.text.to_ascii_uppercase())
+                    == tb.as_ref().map(|t| t.text.to_ascii_uppercase())
+        }
+        _ => false,
+    }
+}

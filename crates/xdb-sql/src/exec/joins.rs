@@ -1,0 +1,1485 @@
+//! Join planner for `FROM` clauses made of inner, cross, comma and left joins.
+//!
+//! The rows produced are exactly those of the textbook nested loop in `FROM` order, in the same
+//! order. Only the work to find them changes:
+//!
+//! 1. Each base table is read with the best hint its own predicates allow. Tables already read
+//!    then narrow the others: `u.id = p.user_id` with one surviving `u` row becomes an index
+//!    lookup on `p.user_id`.
+//! 2. Tables are joined with hash tables over every available equality, whether it was written in
+//!    `ON`, `USING` or `WHERE`. Results are kept as tuples of row numbers until the end, so inner
+//!    joins can run in any order and be sorted back.
+//!
+//! With a row cap (`LIMIT` without sorting, `EXISTS`) the first table is joined in growing batches
+//! until enough rows have come out.
+//!
+//! Dropping a table row early is sound because every predicate used for it rejects `NULL`: a row
+//! that fails the predicate cannot reach the result, and neither can the null-extended row that a
+//! `LEFT JOIN` would produce in its place.
+
+use std::sync::Arc;
+
+use super::planner::{
+    coerce_seek_value, hint_rank, index_affinity_ok, rowid_equal_to, seek_list_is_cheaper,
+    sort_dedup_values, SeekCol, SeekTarget, TaggedConj,
+};
+use super::{
+    apply_numeric_affinity, collect_and_conjuncts, compare_op, comparison_affinity,
+    comparison_collation_name, estimate_row_bytes, eval_expr, is_valid_schema_name, join_flag,
+    real_to_exact_i64, Affinity, BinaryOp, BuiltinCollation, Collation, CompareOp, EvalEnv,
+    EvalScope, Expr, FromSource, LikeOperator, OperandCollation, QueryExec, Relation, ScopeColumn,
+    SqlError, SqlResult, SqlValue, TableScanHint, TextEncoding,
+};
+use crate::catalog::{IndexMeta, TableMeta};
+use xdb_core::value::number_to_text;
+use xdb_parser::{ColumnRef, FromTable, JoinOperator, Name};
+
+/// Tuple slot of a table that a `LEFT JOIN` null-extended.
+const NULL_ROW: u32 = u32::MAX;
+/// End of a hash chain.
+const NIL: u32 = u32::MAX;
+/// Candidate pairs below which comparing directly beats building a hash table.
+const MIN_PAIRS_FOR_HASH: usize = 48;
+
+pub(super) struct PlannedJoin {
+    pub rel: Relation,
+    /// Every `WHERE` conjunct was already applied to `rel.rows`.
+    pub where_enforced: bool,
+}
+
+struct JoinPart<'q> {
+    source: &'q FromSource,
+    left_join: bool,
+    on: Option<&'q Expr>,
+    using: Option<&'q [Name]>,
+}
+
+/// Base table that can be read through an index.
+struct TableLeaf<'q> {
+    ft: &'q FromTable,
+    tmeta: Arc<TableMeta>,
+    pk: Option<IndexMeta>,
+    needed: Option<Vec<usize>>,
+    synth_rowid_slots: usize,
+    estimated_rows: Option<u64>,
+}
+
+/// All columns of the join, laid out in `FROM` order.
+struct JoinScope {
+    columns: Vec<ScopeColumn>,
+    star_hidden: Vec<bool>,
+    using_hidden: Vec<bool>,
+    source_ids: Vec<u32>,
+    leaf_of: Vec<usize>,
+    /// First column of each leaf, plus the total width.
+    base: Vec<usize>,
+    names_complete: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Resolved {
+    Col(usize),
+    Outer,
+    Unknown,
+}
+
+/// `left = right` between columns of two different leaves (indices into [`JoinScope::columns`]).
+struct Edge<'e> {
+    left: usize,
+    right: usize,
+    aff: Affinity,
+    coll: Option<&'e Collation>,
+    coll_name: String,
+    /// `coll` when it is a built-in UTF-8 collation, i.e. when equal values can share a hash.
+    hash_kind: Option<BuiltinCollation>,
+}
+
+struct Conj<'q, 'e> {
+    /// `None` for an equality implied by `USING`.
+    expr: Option<&'q Expr>,
+    /// Join whose `ON` / `USING` this came from; `None` for `WHERE`.
+    on_of: Option<usize>,
+    /// Last leaf whose columns are in scope.
+    upto: usize,
+    /// Leaves referenced.
+    mask: u64,
+    refs: Vec<usize>,
+    /// Every column reference was resolved.
+    resolved: bool,
+    /// Cannot fail, has no side effects and contains no subquery, so it may run early.
+    pure: bool,
+    edge: Option<Edge<'e>>,
+    done: bool,
+}
+
+struct ExprFacts {
+    refs: Vec<usize>,
+    resolved: bool,
+    pure: bool,
+    /// Only column references, literals and operators: nothing that needs separate validation.
+    simple: bool,
+}
+
+fn bit(leaf: usize) -> u64 {
+    1u64 << leaf
+}
+
+/// Split a left-deep join into its leaves. `false` if it needs the general join code
+/// (`RIGHT`/`FULL`/`NATURAL` joins, or a table-valued function reading earlier columns).
+fn flatten_left_deep<'q>(source: &'q FromSource, out: &mut Vec<JoinPart<'q>>) -> bool {
+    let mut cur = source;
+    while let FromSource::Join {
+        left,
+        operator,
+        right,
+        on,
+        using,
+        ..
+    } = cur
+    {
+        let JoinOperator { flags, .. } = *operator;
+        if (flags & (join_flag::RIGHT | join_flag::NATURAL)) != 0 {
+            return false;
+        }
+        if matches!(right.as_ref(), FromSource::Function(f) if f.args.iter().any(super::expr_has_column_ref))
+        {
+            return false;
+        }
+        out.push(JoinPart {
+            source: right,
+            left_join: (flags & join_flag::LEFT) != 0,
+            on: on.as_deref(),
+            using: using.as_deref(),
+        });
+        cur = left;
+    }
+    out.push(JoinPart {
+        source: cur,
+        left_join: false,
+        on: None,
+        using: None,
+    });
+    out.reverse();
+    true
+}
+
+/// Built-in scalar functions that never raise for the right number of arguments.
+fn is_total_function(name: &str, argc: usize) -> bool {
+    match name {
+        "lower" | "upper" | "length" | "typeof" | "hex" | "unicode" | "quote" | "sign"
+        | "json_valid" => argc == 1,
+        "trim" | "ltrim" | "rtrim" | "round" => argc == 1 || argc == 2,
+        "ifnull" | "nullif" | "instr" => argc == 2,
+        "iif" => argc == 3,
+        "substr" | "substring" => argc == 2 || argc == 3,
+        "coalesce" | "min" | "max" => argc >= 2,
+        "date" | "time" | "datetime" | "julianday" | "unixepoch" => argc >= 1,
+        _ => false,
+    }
+}
+
+impl JoinScope {
+    fn width(&self) -> usize {
+        self.columns.len()
+    }
+
+    fn end_of(&self, leaf: usize) -> usize {
+        self.base[leaf + 1]
+    }
+
+    /// Resolve a name against leaves `0..=upto`, following the evaluator's lookup rules.
+    fn resolve(&self, c: &ColumnRef, upto: usize) -> Resolved {
+        if c.schema.is_some() {
+            return Resolved::Unknown;
+        }
+        let name = c.column.name.as_str();
+        let table = c.table.as_ref().map(|n| n.name.as_str());
+        let mut found: Option<usize> = None;
+        let mut table_seen = false;
+        for (i, col) in self.columns[..self.end_of(upto)].iter().enumerate() {
+            match table {
+                Some(t) => {
+                    if !col.table.as_deref().is_some_and(|ct| ct.eq_ignore_ascii_case(t)) {
+                        continue;
+                    }
+                    table_seen = true;
+                }
+                None if self.using_hidden[i] => continue,
+                None => {}
+            }
+            if !col.name.eq_ignore_ascii_case(name) {
+                continue;
+            }
+            match found {
+                None => found = Some(i),
+                Some(prev) => match (self.columns[prev].is_rowid_alias, col.is_rowid_alias) {
+                    (true, false) => found = Some(i),
+                    (false, true) => {}
+                    _ if self.source_ids[prev] == self.source_ids[i] => {}
+                    _ => return Resolved::Unknown,
+                },
+            }
+        }
+        if let Some(i) = found {
+            return Resolved::Col(i);
+        }
+        let is_rowid_name = ["rowid", "_rowid_", "oid"]
+            .iter()
+            .any(|r| name.eq_ignore_ascii_case(r));
+        let known_later = self.columns[self.end_of(upto)..].iter().any(|col| {
+            table.is_none_or(|t| col.table.as_deref().is_some_and(|ct| ct.eq_ignore_ascii_case(t)))
+                && (table.is_some() || col.name.eq_ignore_ascii_case(name))
+        });
+        if !self.names_complete || table_seen || known_later || (table.is_none() && is_rowid_name) {
+            return Resolved::Unknown;
+        }
+        Resolved::Outer
+    }
+}
+
+fn walk_facts(exec: &QueryExec<'_>, scope: &JoinScope, e: &Expr, upto: usize, out: &mut ExprFacts) {
+    let opaque = |out: &mut ExprFacts| {
+        out.resolved = false;
+        out.pure = false;
+        out.simple = false;
+    };
+    match e {
+        Expr::Number(_)
+        | Expr::String(_)
+        | Expr::Blob(_)
+        | Expr::Null { .. }
+        | Expr::Boolean { .. }
+        | Expr::CurrentTime { .. }
+        | Expr::Variable(_) => {}
+        Expr::Column(c) => match scope.resolve(c, upto) {
+            Resolved::Col(i) => {
+                if !out.refs.contains(&i) {
+                    out.refs.push(i);
+                }
+            }
+            Resolved::Outer => out.simple = false,
+            Resolved::Unknown => opaque(out),
+        },
+        Expr::Unary { operand, .. } | Expr::IsNull { operand, .. } | Expr::Cast { operand, .. } => {
+            walk_facts(exec, scope, operand, upto, out);
+        }
+        Expr::Collate {
+            operand, collation, ..
+        } => {
+            if BuiltinCollation::from_name(&collation.name).is_none() {
+                out.pure = false;
+                out.simple = false;
+            }
+            walk_facts(exec, scope, operand, upto, out);
+        }
+        Expr::Binary {
+            op, left, right, ..
+        } => {
+            // `->` / `->>` raise on malformed JSON.
+            if matches!(op, BinaryOp::Ptr | BinaryOp::Ptr2) {
+                out.pure = false;
+                out.simple = false;
+            }
+            walk_facts(exec, scope, left, upto, out);
+            walk_facts(exec, scope, right, upto, out);
+        }
+        Expr::Like {
+            op,
+            left,
+            right,
+            escape,
+            ..
+        } => {
+            out.simple = false;
+            let name = match op {
+                LikeOperator::Like => "like",
+                LikeOperator::Glob => "glob",
+                LikeOperator::Regexp | LikeOperator::Match => "",
+            };
+            if name.is_empty()
+                || escape.is_some()
+                || exec.options.functions.has_custom_scalar(name, 2)
+            {
+                out.pure = false;
+            }
+            walk_facts(exec, scope, left, upto, out);
+            walk_facts(exec, scope, right, upto, out);
+            if let Some(esc) = escape {
+                walk_facts(exec, scope, esc, upto, out);
+            }
+        }
+        Expr::Between {
+            operand, low, high, ..
+        } => {
+            for x in [operand, low, high] {
+                walk_facts(exec, scope, x, upto, out);
+            }
+        }
+        Expr::InList { operand, items, .. } => {
+            walk_facts(exec, scope, operand, upto, out);
+            for x in items {
+                walk_facts(exec, scope, x, upto, out);
+            }
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_expr,
+            ..
+        } => {
+            for x in operand.iter().chain(else_expr) {
+                walk_facts(exec, scope, x, upto, out);
+            }
+            for w in whens {
+                walk_facts(exec, scope, &w.when, upto, out);
+                walk_facts(exec, scope, &w.then, upto, out);
+            }
+        }
+        Expr::Function(f) => {
+            out.simple = false;
+            let lower = f.name.name.to_ascii_lowercase();
+            if f.over.is_some()
+                || f.filter.is_some()
+                || f.order_by.is_some()
+                || f.quantifier.is_some()
+                || f.star
+            {
+                opaque(out);
+            } else if !is_total_function(&lower, f.args.len())
+                || exec.options.functions.has_custom_scalar(&lower, f.args.len())
+            {
+                out.pure = false;
+            }
+            for x in &f.args {
+                walk_facts(exec, scope, x, upto, out);
+            }
+        }
+        _ => opaque(out),
+    }
+}
+
+/// Is `e` `NULL` whenever every column of `leaf` is? (`false` when unsure.)
+fn null_with_leaf(scope: &JoinScope, e: &Expr, upto: usize, leaf: usize) -> bool {
+    match e {
+        Expr::Column(c) => {
+            matches!(scope.resolve(c, upto), Resolved::Col(i) if scope.leaf_of[i] == leaf)
+        }
+        Expr::Unary { operand, .. } | Expr::Cast { operand, .. } | Expr::Collate { operand, .. } => {
+            null_with_leaf(scope, operand, upto, leaf)
+        }
+        Expr::Binary {
+            op, left, right, ..
+        } => {
+            !matches!(
+                op,
+                BinaryOp::And | BinaryOp::Or | BinaryOp::Is | BinaryOp::IsNot
+            ) && (null_with_leaf(scope, left, upto, leaf)
+                || null_with_leaf(scope, right, upto, leaf))
+        }
+        Expr::Between {
+            operand, not: false, ..
+        } => null_with_leaf(scope, operand, upto, leaf),
+        Expr::InList { operand, items, .. } => {
+            !items.is_empty() && null_with_leaf(scope, operand, upto, leaf)
+        }
+        Expr::Like {
+            left,
+            right,
+            escape: None,
+            op: LikeOperator::Like | LikeOperator::Glob,
+            ..
+        } => {
+            null_with_leaf(scope, left, upto, leaf) || null_with_leaf(scope, right, upto, leaf)
+        }
+        _ => false,
+    }
+}
+
+/// Is `e` false or `NULL` whenever every column of `leaf` is `NULL`?
+fn rejects_null_row(scope: &JoinScope, e: &Expr, upto: usize, leaf: usize) -> bool {
+    match e {
+        Expr::IsNull {
+            operand, not: true, ..
+        } => null_with_leaf(scope, operand, upto, leaf),
+        _ => null_with_leaf(scope, e, upto, leaf),
+    }
+}
+
+/// Turn a `LEFT JOIN` whose unmatched rows are certain to be rejected later into an inner join,
+/// which can be narrowed from both sides.
+fn simplify_left_joins(scope: &JoinScope, parts: &mut [JoinPart<'_>], conjs: &[Conj<'_, '_>]) {
+    loop {
+        let found = (1..parts.len()).find(|&leaf| {
+            parts[leaf].left_join
+                && conjs.iter().any(|c| {
+                    c.pure
+                        && c.on_of.is_none_or(|j| j != leaf && !parts[j].left_join)
+                        && c.mask & bit(leaf) != 0
+                        && match (&c.edge, c.expr) {
+                            (Some(_), _) => true,
+                            (None, Some(e)) => rejects_null_row(scope, e, c.upto, leaf),
+                            (None, None) => false,
+                        }
+                })
+        });
+        match found {
+            Some(leaf) => parts[leaf].left_join = false,
+            None => return,
+        }
+    }
+}
+
+// ───────────────────────────── hashing ─────────────────────────────
+
+fn mix(h: u64, w: u64) -> u64 {
+    (h.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95)
+}
+
+fn finish(mut h: u64) -> u64 {
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^ (h >> 33)
+}
+
+fn hash_bytes(mut h: u64, bytes: impl ExactSizeIterator<Item = u8>) -> u64 {
+    h = mix(h, bytes.len() as u64);
+    let mut word = 0u64;
+    let mut n = 0u32;
+    for b in bytes {
+        word = (word << 8) | u64::from(b);
+        n += 1;
+        if n == 8 {
+            h = mix(h, word);
+            word = 0;
+            n = 0;
+        }
+    }
+    mix(h, word)
+}
+
+fn hash_text(h: u64, b: &[u8], kind: BuiltinCollation) -> u64 {
+    match kind {
+        BuiltinCollation::Binary => hash_bytes(h, b.iter().copied()),
+        BuiltinCollation::Nocase => {
+            // Text comparison under NOCASE stops at a NUL byte, so nothing after one may count.
+            let end = b.iter().position(|&x| x == 0).unwrap_or(b.len());
+            hash_bytes(h, b[..end].iter().map(u8::to_ascii_lowercase))
+        }
+        BuiltinCollation::Rtrim => {
+            let end = b.iter().rposition(|&x| x != b' ').map_or(0, |p| p + 1);
+            hash_bytes(h, b[..end].iter().copied())
+        }
+    }
+}
+
+impl Edge<'_> {
+    /// Hash such that any two values equal under this comparison collide. `None` for `NULL`,
+    /// which equals nothing.
+    fn hash(&self, h: u64, v: &SqlValue) -> Option<u64> {
+        let kind = self.hash_kind.unwrap_or(BuiltinCollation::Binary);
+        let hash_num = |v: &SqlValue| match v {
+            SqlValue::Int(i) => mix(h, *i as u64),
+            SqlValue::Real(r) => match real_to_exact_i64(*r) {
+                Some(i) => mix(h, i as u64),
+                None => mix(h ^ 1, r.to_bits()),
+            },
+            _ => h,
+        };
+        Some(match v {
+            SqlValue::Null => return None,
+            SqlValue::Int(_) | SqlValue::Real(_) if self.aff == Affinity::Text => {
+                hash_text(h ^ 2, number_to_text(v)?.as_bytes(), kind)
+            }
+            SqlValue::Int(_) | SqlValue::Real(_) => hash_num(v),
+            SqlValue::Text(b) => {
+                if self.aff >= Affinity::Numeric {
+                    if let Some(num) = apply_numeric_affinity(b, false) {
+                        return Some(hash_num(&num));
+                    }
+                }
+                hash_text(h ^ 2, b, kind)
+            }
+            SqlValue::Blob(b) => hash_bytes(h ^ 3, b.iter().copied()),
+        })
+    }
+
+    fn matches(&self, l: &SqlValue, r: &SqlValue) -> bool {
+        match (l, r) {
+            (SqlValue::Null, _) | (_, SqlValue::Null) => false,
+            (SqlValue::Int(a), SqlValue::Int(b)) => a == b,
+            (SqlValue::Text(a), SqlValue::Text(b))
+                if self.aff < Affinity::Numeric
+                    && self.hash_kind == Some(BuiltinCollation::Binary) =>
+            {
+                a == b
+            }
+            _ => {
+                compare_op(CompareOp::Eq, l.clone(), r.clone(), Some(self.aff), self.coll)
+                    == Some(true)
+            }
+        }
+    }
+}
+
+/// Chained hash table over the rows of one leaf; chains list rows in ascending order.
+struct RowHash {
+    heads: Vec<u32>,
+    next: Vec<u32>,
+    hashes: Vec<u64>,
+}
+
+impl RowHash {
+    fn build(n: usize, hash_of: impl Fn(usize) -> Option<u64>) -> Self {
+        let size = (n * 2).next_power_of_two().max(16);
+        let mut heads = vec![NIL; size];
+        let mut next = vec![NIL; n];
+        let mut hashes = vec![0u64; n];
+        for i in (0..n).rev() {
+            if let Some(h) = hash_of(i) {
+                let slot = (h as usize) & (size - 1);
+                hashes[i] = h;
+                next[i] = heads[slot];
+                heads[slot] = i as u32;
+            }
+        }
+        Self {
+            heads,
+            next,
+            hashes,
+        }
+    }
+
+    fn candidates(&self, h: u64) -> impl Iterator<Item = usize> + '_ {
+        let mut cur = self.heads[(h as usize) & (self.heads.len() - 1)];
+        std::iter::from_fn(move || {
+            while cur != NIL {
+                let i = cur as usize;
+                cur = self.next[i];
+                if self.hashes[i] == h {
+                    return Some(i);
+                }
+            }
+            None
+        })
+    }
+}
+
+// ───────────────────────────── planner state ─────────────────────────────
+
+/// Equality joining a table to earlier ones: `(conjunct, column of the table, other column)`.
+type KeyCols = (usize, usize, usize);
+
+/// Joining one more table to the tuples built so far.
+struct Step {
+    leaf: usize,
+    left_join: bool,
+    keys: Vec<KeyCols>,
+    /// The subset of `keys` the hash table is built on.
+    hashable: Vec<KeyCols>,
+    /// Other join conditions.
+    residual: Vec<usize>,
+    /// Built the first time it pays off, then reused by later batches.
+    table: Option<RowHash>,
+    /// `WHERE` conjuncts to apply to the joined tuples.
+    filters: Vec<usize>,
+}
+
+struct JoinRun<'r, 'q, 'x, 'e> {
+    exec: &'r QueryExec<'x>,
+    env: &'r EvalEnv<'e>,
+    outer_scopes: &'r [EvalScope<'r>],
+    scope: &'r JoinScope,
+    parts: &'r [JoinPart<'q>],
+    tables: &'r [Option<TableLeaf<'q>>],
+    conjs: Vec<Conj<'q, 'e>>,
+    /// Rows of each leaf read so far.
+    rows: Vec<Vec<Vec<SqlValue>>>,
+    scanned: u64,
+    scratch: Vec<SqlValue>,
+}
+
+impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
+    fn leaf_count(&self) -> usize {
+        self.parts.len()
+    }
+
+    /// Rejecting this conjunct rejects the row, whatever it was joined with.
+    fn is_filter(&self, c: &Conj<'_, '_>) -> bool {
+        c.on_of.is_none_or(|j| !self.parts[j].left_join)
+    }
+
+    /// May rows of `leaf` that fail `c` be dropped before joining, for a `c` that rejects `NULL`?
+    fn may_narrow(&self, c: &Conj<'_, '_>, leaf: usize) -> bool {
+        self.is_filter(c) || c.on_of == Some(leaf)
+    }
+
+    fn eval_conj(&mut self, ci: usize, tuple: &[u32]) -> SqlResult<bool> {
+        let c = &self.conjs[ci];
+        let Some(expr) = c.expr else {
+            return Ok(true);
+        };
+        let end = self.scope.end_of(c.upto);
+        let mut load = |i: usize| {
+            let leaf = self.scope.leaf_of[i];
+            let r = tuple[leaf];
+            self.scratch[i] = if r == NULL_ROW {
+                SqlValue::Null
+            } else {
+                self.rows[leaf][r as usize][i - self.scope.base[leaf]].clone()
+            };
+        };
+        if c.resolved {
+            c.refs.iter().copied().for_each(&mut load);
+        } else {
+            (0..end).for_each(&mut load);
+        }
+        let mut sc = EvalScope::simple(&self.scope.columns[..end], &self.scratch[..end]);
+        sc.hidden_unqualified = Some(&self.scope.using_hidden[..end]);
+        sc.source_ids = Some(&self.scope.source_ids[..end]);
+        let v = if self.outer_scopes.is_empty() {
+            eval_expr(expr, &[sc], self.env)?
+        } else {
+            let mut scopes = self.outer_scopes.to_vec();
+            scopes.push(sc);
+            eval_expr(expr, &scopes, self.env)?
+        };
+        Ok(xdb_core::value::boolean_value_enc(
+            &v,
+            false,
+            self.exec.options.collations.encoding(),
+        ))
+    }
+
+    fn value(&self, tuple: &[u32], col: usize) -> &SqlValue {
+        let leaf = self.scope.leaf_of[col];
+        match tuple[leaf] {
+            NULL_ROW => &SqlValue::Null,
+            r => &self.rows[leaf][r as usize][col - self.scope.base[leaf]],
+        }
+    }
+
+    // ── reading the tables ──
+
+    /// Best hint for `leaf` from predicates comparing its columns with constants.
+    fn constant_hint(&self, leaf: usize) -> TableScanHint {
+        let Some(t) = &self.tables[leaf] else {
+            return TableScanHint::FullScan;
+        };
+        if t.ft.not_indexed {
+            return TableScanHint::FullScan;
+        }
+        let tagged: Vec<TaggedConj<'_>> = self
+            .conjs
+            .iter()
+            .filter(|c| self.may_narrow(c, leaf))
+            .filter_map(|c| c.expr.map(|e| (e, c.upto)))
+            .collect();
+        if tagged.is_empty() {
+            return TableScanHint::FullScan;
+        }
+        let base = self.scope.base[leaf];
+        let col = |c: &ColumnRef, upto: usize| match self.scope.resolve(c, upto) {
+            Resolved::Col(i) if self.scope.leaf_of[i] == leaf => {
+                Some(if i - base < t.tmeta.columns.len() {
+                    SeekCol::Column(i - base)
+                } else {
+                    SeekCol::Rowid
+                })
+            }
+            _ => None,
+        };
+        let outer =
+            |c: &ColumnRef, upto: usize| self.scope.resolve(c, upto) == Resolved::Outer;
+        let mut all_scopes = self.outer_scopes.to_vec();
+        let mut local = EvalScope::simple(&self.scope.columns, &[]);
+        local.hidden_unqualified = Some(&self.scope.using_hidden);
+        local.source_ids = Some(&self.scope.source_ids);
+        all_scopes.push(local);
+        let target = SeekTarget {
+            tmeta: &t.tmeta,
+            pk: t.pk.as_ref(),
+            col: &col,
+            outer: &outer,
+            all_scopes: &all_scopes,
+            estimated_rows: t.estimated_rows,
+        };
+        self.exec
+            .best_scan_hint(&target, &tagged, self.outer_scopes, self.env)
+    }
+
+    /// `leaf.column IN (values the joined column takes in a table already read)`, when that is a
+    /// short enough list to seek. Returns the hint and its number of seeks.
+    fn narrowing_hint(&self, leaf: usize) -> Option<(TableScanHint, usize)> {
+        let t = self.tables[leaf].as_ref()?;
+        if t.ft.not_indexed {
+            return None;
+        }
+        let limit = t.estimated_rows.map_or(1024, |e| e.min(1 << 20) as usize);
+        let mut best: Option<(TableScanHint, usize)> = None;
+        for c in &self.conjs {
+            let Some(edge) = &c.edge else { continue };
+            if !self.may_narrow(c, leaf) {
+                continue;
+            }
+            let (here, there) = if self.scope.leaf_of[edge.left] == leaf {
+                (edge.left, edge.right)
+            } else if self.scope.leaf_of[edge.right] == leaf {
+                (edge.right, edge.left)
+            } else {
+                continue;
+            };
+            let from = self.scope.leaf_of[there];
+            let source = &self.rows[from];
+            if self.scanned & bit(from) == 0 || source.len() > limit.saturating_mul(4) {
+                continue;
+            }
+            let col = here - self.scope.base[leaf];
+            let values = source.iter().map(|r| &r[there - self.scope.base[from]]);
+            let is_rowid = t.tmeta.has_rowid
+                && (col >= t.tmeta.columns.len() || t.tmeta.ipk_column == Some(col));
+            let (hint, n) = if is_rowid {
+                let mut ids: Vec<i64> = values.filter_map(rowid_equal_to).collect();
+                ids.sort_unstable();
+                ids.dedup();
+                let n = ids.len();
+                (TableScanHint::RowidIn { values: ids }, n)
+            } else {
+                if col >= t.tmeta.columns.len()
+                    || !index_affinity_ok(edge.aff, t.tmeta.columns[col].affinity)
+                {
+                    continue;
+                }
+                let Some(idx) = t
+                    .pk
+                    .iter()
+                    .chain(&t.tmeta.indexes)
+                    .filter(|ix| {
+                        !ix.partial
+                            && ix.key_columns.first() == Some(&Some(col))
+                            && ix.key_collations[0].eq_ignore_ascii_case(&edge.coll_name)
+                    })
+                    .min_by_key(|ix| ix.key_columns.len())
+                else {
+                    continue;
+                };
+                let mut vals: Vec<SqlValue> = values
+                    .filter(|v| !v.is_null())
+                    .map(|v| coerce_seek_value(v.clone(), edge.aff))
+                    .collect();
+                sort_dedup_values(&mut vals, edge.coll);
+                let n = vals.len();
+                (
+                    TableScanHint::IndexIn {
+                        index_name: idx.name.clone(),
+                        values: vals,
+                    },
+                    n,
+                )
+            };
+            if seek_list_is_cheaper(n, t.estimated_rows)
+                && best.as_ref().is_none_or(|(_, prev)| n < *prev)
+            {
+                best = Some((hint, n));
+            }
+        }
+        best
+    }
+
+    fn read_leaf(&mut self, leaf: usize, hint: &TableScanHint) -> SqlResult<()> {
+        if let Some(t) = &self.tables[leaf] {
+            self.rows[leaf] = self.exec.scan_table_rows(
+                t.ft,
+                hint,
+                t.needed.as_deref(),
+                t.synth_rowid_slots,
+                true,
+            )?;
+        }
+        self.scanned |= bit(leaf);
+        self.prefilter(leaf)
+    }
+
+    /// Apply the predicates that involve `leaf` alone.
+    fn prefilter(&mut self, leaf: usize) -> SqlResult<()> {
+        if self.rows[leaf].len() >= NULL_ROW as usize {
+            return Err(SqlError::runtime("too many rows in join"));
+        }
+        let null_extended = self.parts[leaf].left_join;
+        let mut tuple = vec![NULL_ROW; self.leaf_count()];
+        for ci in 0..self.conjs.len() {
+            let c = &self.conjs[ci];
+            let own_on = c.on_of == Some(leaf) && self.parts[leaf].left_join;
+            if c.done || !c.pure || c.edge.is_some() || c.mask != bit(leaf) {
+                continue;
+            }
+            if !(own_on || (self.is_filter(c) && !null_extended)) {
+                continue;
+            }
+            let mut keep = Vec::with_capacity(self.rows[leaf].len());
+            for r in 0..self.rows[leaf].len() {
+                self.exec.charge_steps(1)?;
+                tuple[leaf] = r as u32;
+                keep.push(self.eval_conj(ci, &tuple)?);
+            }
+            let mut flags = keep.into_iter();
+            self.rows[leaf].retain(|_| flags.next().unwrap_or(true));
+            self.conjs[ci].done = true;
+        }
+        Ok(())
+    }
+
+    fn has_prefilter(&self, leaf: usize) -> bool {
+        self.conjs.iter().any(|c| {
+            c.pure && c.mask == bit(leaf) && self.may_narrow(c, leaf) && c.edge.is_none()
+        })
+    }
+
+    /// Read every table, most selective first, so that each can narrow the ones after it.
+    fn read_all(&mut self) -> SqlResult<()> {
+        let n = self.leaf_count();
+        let mut hints: Vec<TableScanHint> = (0..n).map(|l| self.constant_hint(l)).collect();
+        for l in 0..n {
+            if self.tables[l].is_none() {
+                self.read_leaf(l, &TableScanHint::FullScan)?;
+            }
+        }
+        loop {
+            let pending: Vec<usize> = (0..n).filter(|&l| self.scanned & bit(l) == 0).collect();
+            if pending.is_empty() {
+                return Ok(());
+            }
+            let of_rank = |r: u8| pending.iter().copied().find(|&l| hint_rank(&hints[l]) == r);
+            let (leaf, hint) = if let Some(l) = of_rank(0) {
+                (l, std::mem::take(&mut hints[l]))
+            } else if let Some((l, h, _)) = pending
+                .iter()
+                .filter_map(|&l| self.narrowing_hint(l).map(|(h, seeks)| (l, h, seeks)))
+                .min_by_key(|&(l, _, seeks)| (seeks, l))
+            {
+                (l, h)
+            } else if let Some(l) = of_rank(1) {
+                (l, std::mem::take(&mut hints[l]))
+            } else {
+                let est = |l: usize| {
+                    self.tables[l]
+                        .as_ref()
+                        .and_then(|t| t.estimated_rows)
+                        .unwrap_or(u64::MAX)
+                };
+                let l = pending
+                    .iter()
+                    .copied()
+                    .min_by_key(|&l| (!self.has_prefilter(l), est(l), l))
+                    .expect("pending is not empty");
+                (l, TableScanHint::FullScan)
+            };
+            self.read_leaf(leaf, &hint)?;
+        }
+    }
+
+    // ── joining ──
+
+    /// Join order: `FROM` order, except that a chain of inner joins skips ahead to a table it has
+    /// an equality with rather than forming a cross product.
+    fn join_order(&self) -> Vec<usize> {
+        let n = self.leaf_count();
+        if self.parts.iter().any(|p| p.left_join) {
+            return (0..n).collect();
+        }
+        let mut order = vec![0];
+        let mut joined = bit(0);
+        while order.len() < n {
+            let connected = |l: usize| {
+                self.conjs.iter().any(|c| {
+                    c.edge.is_some() && c.mask & bit(l) != 0 && (c.mask & !bit(l)) & !joined == 0
+                })
+            };
+            let free = || (0..n).filter(|&l| joined & bit(l) == 0);
+            let next = free()
+                .find(|&l| connected(l))
+                .or_else(|| free().min_by_key(|&l| (self.rows[l].len() > 1, l)))
+                .expect("a leaf remains");
+            order.push(next);
+            joined |= bit(next);
+        }
+        order
+    }
+
+    /// Conjuncts to check while joining `leaf` to the leaves in `joined`.
+    fn conjs_for_step(&self, leaf: usize, joined: u64) -> Vec<usize> {
+        let avail = joined | bit(leaf);
+        let left_join = self.parts[leaf].left_join;
+        (0..self.conjs.len())
+            .filter(|&ci| {
+                let c = &self.conjs[ci];
+                if c.done || c.mask & !avail != 0 {
+                    return false;
+                }
+                if left_join {
+                    c.on_of == Some(leaf)
+                } else {
+                    self.is_filter(c) && (c.on_of.is_some() || c.pure)
+                }
+            })
+            .collect()
+    }
+
+    /// Claim the `WHERE` conjuncts that become checkable once `joined` is complete.
+    fn claim_filters(&mut self, joined: u64) -> Vec<usize> {
+        let ready: Vec<usize> = (0..self.conjs.len())
+            .filter(|&ci| {
+                let c = &self.conjs[ci];
+                !c.done && c.pure && c.on_of.is_none() && c.mask & !joined == 0
+            })
+            .collect();
+        for &ci in &ready {
+            self.conjs[ci].done = true;
+        }
+        ready
+    }
+
+    /// Assign every conjunct to the earliest step that can check it.
+    fn plan_steps(&mut self, order: &[usize]) -> (Vec<usize>, Vec<Step>) {
+        let mut joined = bit(order[0]);
+        let first_filters = self.claim_filters(joined);
+        let mut steps = Vec::with_capacity(order.len() - 1);
+        for &leaf in &order[1..] {
+            let mut keys = Vec::new();
+            let mut residual = Vec::new();
+            for ci in self.conjs_for_step(leaf, joined) {
+                match &self.conjs[ci].edge {
+                    Some(e) if self.scope.leaf_of[e.left] == leaf => {
+                        keys.push((ci, e.left, e.right));
+                    }
+                    Some(e) if self.scope.leaf_of[e.right] == leaf => {
+                        keys.push((ci, e.right, e.left));
+                    }
+                    _ => residual.push(ci),
+                }
+                self.conjs[ci].done = true;
+            }
+            let hashable = keys
+                .iter()
+                .copied()
+                .filter(|&(ci, here, there)| self.edge_is_hashable(ci, here, there))
+                .collect();
+            joined |= bit(leaf);
+            steps.push(Step {
+                leaf,
+                left_join: self.parts[leaf].left_join,
+                keys,
+                hashable,
+                residual,
+                table: None,
+                filters: self.claim_filters(joined),
+            });
+        }
+        (first_filters, steps)
+    }
+
+    fn where_enforced(&self) -> bool {
+        self.conjs.iter().all(|c| c.done || c.on_of.is_some())
+    }
+
+    /// Tuples of the join in `FROM` order. At most `row_cap` of them, provided no `WHERE`
+    /// conjunct is left for the caller to apply.
+    fn join_all(&mut self, row_cap: Option<usize>) -> SqlResult<Vec<u32>> {
+        let n = self.leaf_count();
+        let order = self.join_order();
+        let in_order = order.iter().enumerate().all(|(i, &l)| i == l);
+        let (first_filters, mut steps) = self.plan_steps(&order);
+        let cap = row_cap
+            .filter(|_| in_order && self.where_enforced())
+            .unwrap_or(usize::MAX);
+        let mut mem = self.exec.make_mem_guard();
+        let first = order[0];
+        let total = self.rows[first].len();
+        let mut out: Vec<u32> = Vec::new();
+        let mut start = 0;
+        let mut batch = if cap == usize::MAX { total } else { 1 };
+        while start < total && out.len() / n < cap {
+            let end = total.min(start.saturating_add(batch));
+            let mut tuples = vec![NULL_ROW; (end - start) * n];
+            for (i, t) in tuples.chunks_exact_mut(n).enumerate() {
+                t[first] = (start + i) as u32;
+            }
+            self.filter_tuples(&mut tuples, &first_filters)?;
+            let last = steps.len() - 1;
+            for (i, step) in steps.iter_mut().enumerate() {
+                // Only the final step may stop early, and only if nothing filters its output.
+                let want = if i == last && step.filters.is_empty() {
+                    cap - out.len() / n
+                } else {
+                    usize::MAX
+                };
+                tuples = self.join_step(step, &tuples, want)?;
+                mem.reserve((tuples.len() as u64).saturating_mul(4))?;
+                self.filter_tuples(&mut tuples, &step.filters)?;
+            }
+            if out.is_empty() {
+                out = tuples;
+            } else {
+                out.extend_from_slice(&tuples);
+            }
+            start = end;
+            batch = batch.saturating_mul(8);
+        }
+        out.truncate(cap.saturating_mul(n));
+        if !in_order {
+            let mut chunks: Vec<&[u32]> = out.chunks_exact(n).collect();
+            chunks.sort_unstable();
+            out = chunks.concat();
+        }
+        Ok(out)
+    }
+
+    fn filter_tuples(&mut self, tuples: &mut Vec<u32>, filters: &[usize]) -> SqlResult<()> {
+        let n = self.leaf_count();
+        for &ci in filters {
+            let mut out = Vec::with_capacity(tuples.len());
+            for t in tuples.chunks_exact(n) {
+                self.exec.charge_steps(1)?;
+                let keep = match &self.conjs[ci].edge {
+                    Some(e) => e.matches(self.value(t, e.left), self.value(t, e.right)),
+                    None => self.eval_conj(ci, t)?,
+                };
+                if keep {
+                    out.extend_from_slice(t);
+                }
+            }
+            *tuples = out;
+        }
+        Ok(())
+    }
+
+    /// Join one more table to `tuples`, stopping once `want` tuples have been produced.
+    fn join_step(&mut self, step: &mut Step, tuples: &[u32], want: usize) -> SqlResult<Vec<u32>> {
+        let n = self.leaf_count();
+        let leaf = step.leaf;
+        let base = self.scope.base[leaf];
+        let n_rows = self.rows[leaf].len();
+        if step.table.is_none()
+            && !step.hashable.is_empty()
+            && (tuples.len() / n).saturating_mul(n_rows) >= MIN_PAIRS_FOR_HASH
+        {
+            self.exec.charge_steps(n_rows as u64)?;
+            step.table = Some(RowHash::build(n_rows, |r| {
+                self.hash_key(&step.hashable, |here, _| &self.rows[leaf][r][here - base])
+            }));
+        }
+
+        let mut out: Vec<u32> = Vec::with_capacity(tuples.len());
+        let mut candidates: Vec<u32> = Vec::new();
+        let mut cur = vec![NULL_ROW; n];
+        for t in tuples.chunks_exact(n) {
+            if out.len() / n >= want {
+                break;
+            }
+            self.exec.charge_steps(1)?;
+            candidates.clear();
+            match &step.table {
+                Some(table) => {
+                    if let Some(h) = self.hash_key(&step.hashable, |_, there| self.value(t, there))
+                    {
+                        candidates.extend(table.candidates(h).map(|r| r as u32));
+                    }
+                }
+                None => candidates.extend(0..n_rows as u32),
+            }
+            cur.copy_from_slice(t);
+            let mut matched = false;
+            for &r in &candidates {
+                self.exec.charge_steps(1)?;
+                let equal = step.keys.iter().all(|&(ci, here, there)| {
+                    let row = &self.rows[leaf][r as usize];
+                    self.conjs[ci].edge.as_ref().is_some_and(|e| {
+                        if here == e.left {
+                            e.matches(&row[here - base], self.value(t, there))
+                        } else {
+                            e.matches(self.value(t, there), &row[here - base])
+                        }
+                    })
+                });
+                if !equal {
+                    continue;
+                }
+                cur[leaf] = r;
+                let mut ok = true;
+                for &ci in &step.residual {
+                    if !self.eval_conj(ci, &cur)? {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    matched = true;
+                    out.extend_from_slice(&cur);
+                    if out.len() / n >= want {
+                        break;
+                    }
+                }
+            }
+            if step.left_join && !matched {
+                cur[leaf] = NULL_ROW;
+                out.extend_from_slice(&cur);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Combined hash of all key columns; `None` if one is `NULL` and so equals nothing.
+    fn hash_key<'v>(
+        &self,
+        keys: &[KeyCols],
+        value: impl Fn(usize, usize) -> &'v SqlValue,
+    ) -> Option<u64> {
+        keys.iter()
+            .try_fold(0u64, |h, &(ci, here, there)| {
+                self.conjs[ci].edge.as_ref()?.hash(h, value(here, there))
+            })
+            .map(finish)
+    }
+
+    /// Equal values must hash equally. Under `TEXT` affinity that fails when both columns hold
+    /// numbers: `1` equals `1.0` as numbers, while each equals only its own spelling as text.
+    fn edge_is_hashable(&self, ci: usize, here: usize, there: usize) -> bool {
+        let Some(e) = &self.conjs[ci].edge else {
+            return false;
+        };
+        if e.hash_kind.is_none() {
+            return false;
+        }
+        let has_number = |col: usize| {
+            let leaf = self.scope.leaf_of[col];
+            self.rows[leaf].iter().any(|r| {
+                matches!(
+                    r[col - self.scope.base[leaf]],
+                    SqlValue::Int(_) | SqlValue::Real(_)
+                )
+            })
+        };
+        e.aff != Affinity::Text || !(has_number(here) && has_number(there))
+    }
+
+    /// Build the joined rows, moving each table row into its last use.
+    fn materialize(&mut self, tuples: &[u32]) -> SqlResult<Vec<Vec<SqlValue>>> {
+        let n = self.leaf_count();
+        let mut uses: Vec<Vec<u32>> = self.rows.iter().map(|r| vec![0; r.len()]).collect();
+        for t in tuples.chunks_exact(n) {
+            for (leaf, &r) in t.iter().enumerate() {
+                if r != NULL_ROW {
+                    uses[leaf][r as usize] += 1;
+                }
+            }
+        }
+        let mut mem = self.exec.make_mem_guard();
+        let has_meter = self.exec.options.meter.is_some();
+        let mut out = Vec::with_capacity(tuples.len() / n);
+        for t in tuples.chunks_exact(n) {
+            self.exec.charge_steps(1)?;
+            let mut row: Vec<SqlValue> = Vec::with_capacity(self.scope.width());
+            for (leaf, &r) in t.iter().enumerate() {
+                if r == NULL_ROW {
+                    row.resize(self.scope.end_of(leaf), SqlValue::Null);
+                    continue;
+                }
+                let r = r as usize;
+                uses[leaf][r] -= 1;
+                if uses[leaf][r] == 0 {
+                    row.append(&mut self.rows[leaf][r]);
+                } else {
+                    row.extend_from_slice(&self.rows[leaf][r]);
+                }
+            }
+            if has_meter {
+                mem.reserve(estimate_row_bytes(&row))?;
+            }
+            out.push(row);
+        }
+        Ok(out)
+    }
+}
+
+impl QueryExec<'_> {
+    /// Plan and run a join, or return `None` to leave it to the general join code.
+    ///
+    /// `names_complete` is false when `source` is only part of the `FROM` clause; names it does
+    /// not define are then left alone instead of being treated as outer-query columns.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_planned_join(
+        &self,
+        source: &FromSource,
+        where_expr: Option<&Expr>,
+        names_complete: bool,
+        needed_col_names: Option<&[&str]>,
+        outer_scopes: &[EvalScope<'_>],
+        env: &EvalEnv<'_>,
+        row_cap: Option<usize>,
+        depth: usize,
+    ) -> SqlResult<Option<PlannedJoin>> {
+        if self.validate_only || !matches!(source, FromSource::Join { .. }) {
+            return Ok(None);
+        }
+        let mut parts = Vec::new();
+        if !flatten_left_deep(source, &mut parts) || !(2..=63).contains(&parts.len()) {
+            return Ok(None);
+        }
+        let n = parts.len();
+
+        // Leaves: base tables get column metadata only; anything else is evaluated right away.
+        let mut tables: Vec<Option<TableLeaf<'_>>> = Vec::with_capacity(n);
+        let mut rels: Vec<Relation> = Vec::with_capacity(n);
+        for p in &parts {
+            if let FromSource::Table(ft) = p.source {
+                if let Some((leaf, rel)) = self.table_leaf(ft, where_expr, needed_col_names)? {
+                    tables.push(Some(leaf));
+                    rels.push(rel);
+                    continue;
+                }
+            }
+            tables.push(None);
+            rels.push(self.eval_from_depth(
+                p.source,
+                None,
+                true,
+                None,
+                needed_col_names,
+                outer_scopes,
+                depth + 1,
+            )?);
+        }
+
+        let mut scope = JoinScope {
+            columns: Vec::new(),
+            star_hidden: Vec::new(),
+            using_hidden: Vec::new(),
+            source_ids: Vec::new(),
+            leaf_of: Vec::new(),
+            base: vec![0],
+            names_complete,
+        };
+        let mut rows = Vec::with_capacity(n);
+        let mut using_edges: Vec<(usize, usize, usize)> = Vec::new();
+        for (leaf, rel) in rels.into_iter().enumerate() {
+            let sid_base = scope.source_ids.iter().copied().max().map_or(0, |m| m + 1);
+            let base = scope.columns.len();
+            let mut using_hidden = rel.using_hidden;
+            for name in parts[leaf].using.unwrap_or(&[]) {
+                let find = |cols: &[ScopeColumn], hidden: &[bool]| {
+                    cols.iter().zip(hidden).position(|(c, &h)| {
+                        !c.is_rowid_alias && !h && c.name.eq_ignore_ascii_case(&name.name)
+                    })
+                };
+                let (Some(l), Some(r)) = (
+                    find(&scope.columns, &scope.using_hidden),
+                    find(&rel.columns, &using_hidden),
+                ) else {
+                    return Err(SqlError::runtime(format!(
+                        "cannot join using column {} - column not present in both tables",
+                        name.name
+                    )));
+                };
+                using_edges.push((leaf, l, base + r));
+            }
+            for &(l, _, r) in &using_edges {
+                if l == leaf {
+                    using_hidden[r - base] = true;
+                }
+            }
+            scope.leaf_of.resize(base + rel.columns.len(), leaf);
+            scope.columns.extend(rel.columns);
+            scope.star_hidden.extend(rel.star_hidden);
+            scope.using_hidden.extend(using_hidden);
+            scope
+                .source_ids
+                .extend(rel.source_ids.iter().map(|s| s.saturating_add(sid_base)));
+            scope.base.push(scope.columns.len());
+            rows.push(rel.rows);
+        }
+
+        let mut conjs = Vec::new();
+        for &(leaf, l, r) in &using_edges {
+            conjs.push(Conj {
+                expr: None,
+                on_of: Some(leaf),
+                upto: leaf,
+                mask: bit(scope.leaf_of[l]) | bit(leaf),
+                refs: vec![l, r],
+                resolved: true,
+                pure: true,
+                edge: Some(make_edge(&scope, l, r, env)?),
+                done: false,
+            });
+        }
+        let clauses = parts
+            .iter()
+            .enumerate()
+            .filter_map(|(j, p)| p.on.map(|e| (Some(j), j, e)))
+            .chain(where_expr.map(|e| (None, n - 1, e)));
+        for (on_of, upto, clause) in clauses {
+            let mut exprs = Vec::new();
+            collect_and_conjuncts(clause, &mut exprs);
+            let mut simple = true;
+            for e in exprs {
+                let mut facts = ExprFacts {
+                    refs: Vec::new(),
+                    resolved: true,
+                    pure: true,
+                    simple: true,
+                };
+                walk_facts(self, &scope, e, upto, &mut facts);
+                simple &= facts.simple;
+                let mut mask = facts
+                    .refs
+                    .iter()
+                    .fold(0u64, |m, &i| m | bit(scope.leaf_of[i]));
+                if !facts.resolved {
+                    mask = bit(upto + 1) - 1;
+                }
+                let edge = match e {
+                    Expr::Binary {
+                        op: BinaryOp::Eq,
+                        left,
+                        right,
+                        ..
+                    } => match (left.as_ref(), right.as_ref()) {
+                        (Expr::Column(a), Expr::Column(b)) => {
+                            match (scope.resolve(a, upto), scope.resolve(b, upto)) {
+                                (Resolved::Col(l), Resolved::Col(r))
+                                    if scope.leaf_of[l] != scope.leaf_of[r] =>
+                                {
+                                    Some(make_edge(&scope, l, r, env)?)
+                                }
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                conjs.push(Conj {
+                    expr: Some(e),
+                    on_of,
+                    upto,
+                    mask,
+                    refs: facts.refs,
+                    resolved: facts.resolved,
+                    pure: facts.pure,
+                    edge,
+                    done: false,
+                });
+            }
+            // Report bad names now: a join without candidate rows never evaluates its `ON`, and a
+            // `WHERE` that cannot be resolved must not cost a full join first.
+            if !simple && (on_of.is_some() || names_complete) {
+                let end = scope.end_of(upto);
+                let mut scopes = outer_scopes.to_vec();
+                let mut sc = EvalScope::simple(&scope.columns[..end], &[]);
+                sc.hidden_unqualified = Some(&scope.using_hidden[..end]);
+                sc.source_ids = Some(&scope.source_ids[..end]);
+                scopes.push(sc);
+                self.validate_expr_and_subqueries(clause, &scopes)?;
+            }
+        }
+
+        simplify_left_joins(&scope, &mut parts, &conjs);
+
+        let (out_rows, where_enforced) = {
+            let mut run = JoinRun {
+                exec: self,
+                env,
+                outer_scopes,
+                scope: &scope,
+                parts: &parts,
+                tables: &tables,
+                conjs,
+                rows,
+                scanned: 0,
+                scratch: vec![SqlValue::Null; scope.width()],
+            };
+            run.read_all()?;
+            let tuples = run.join_all(row_cap)?;
+            (run.materialize(&tuples)?, run.where_enforced())
+        };
+        Ok(Some(PlannedJoin {
+            rel: Relation {
+                columns: scope.columns,
+                star_hidden: scope.star_hidden,
+                using_hidden: scope.using_hidden,
+                source_ids: scope.source_ids,
+                rows: out_rows,
+            },
+            where_enforced,
+        }))
+    }
+
+    /// Metadata of a base table; `None` if the name is a CTE, view or table-valued function.
+    fn table_leaf<'q>(
+        &self,
+        ft: &'q FromTable,
+        where_expr: Option<&Expr>,
+        needed_col_names: Option<&[&str]>,
+    ) -> SqlResult<Option<(TableLeaf<'q>, Relation)>> {
+        let schema = ft.schema.as_ref().map(|n| n.name.as_str());
+        let name = ft.name.name.as_str();
+        if (schema.is_none() && self.ctes.contains_key(&name.to_ascii_lowercase()))
+            || !is_valid_schema_name(schema)
+        {
+            return Ok(None);
+        }
+        let Some(tmeta) = self.catalog.get_table_arc(schema, name)? else {
+            return Ok(None);
+        };
+        let alias = ft.alias.as_ref().unwrap_or(&ft.name).name.as_str();
+        Self::validate_table_indexed_by(&tmeta, ft.indexed_by.as_ref(), where_expr, alias)?;
+        let (rel, synth_rowid_slots) = Self::table_relation(&tmeta, alias, needed_col_names);
+        let pk = if tmeta.has_rowid {
+            None
+        } else {
+            self.catalog.get_without_rowid_pk(schema, name)?
+        };
+        let leaf = TableLeaf {
+            ft,
+            pk,
+            needed: Self::needed_column_indices(&tmeta, needed_col_names),
+            synth_rowid_slots,
+            estimated_rows: self.catalog.estimate_table_rows(schema, name),
+            tmeta,
+        };
+        Ok(Some((leaf, rel)))
+    }
+}
+
+fn make_edge<'e>(
+    scope: &JoinScope,
+    left: usize,
+    right: usize,
+    env: &EvalEnv<'e>,
+) -> SqlResult<Edge<'e>> {
+    let (l, r) = (&scope.columns[left], &scope.columns[right]);
+    fn operand(c: &ScopeColumn) -> Option<OperandCollation<'_>> {
+        (!c.collation.is_empty()).then_some(OperandCollation {
+            name: Some(&c.collation),
+            explicit: false,
+        })
+    }
+    let coll_name = comparison_collation_name(operand(l), operand(r))
+        .unwrap_or("BINARY")
+        .to_string();
+    let coll = env.lookup_collation(&coll_name)?;
+    let hash_kind = match coll {
+        Collation::Builtin {
+            kind,
+            encoding: TextEncoding::Utf8,
+        } => Some(*kind),
+        _ => None,
+    };
+    Ok(Edge {
+        left,
+        right,
+        aff: comparison_affinity(Some(l.affinity), Some(r.affinity)),
+        coll: Some(coll),
+        coll_name,
+        hash_kind,
+    })
+}

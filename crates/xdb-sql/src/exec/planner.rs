@@ -1,0 +1,813 @@
+//! Access-path selection: turns `WHERE` / `ON` conjuncts into [`TableScanHint`]s.
+//!
+//! A hint only ever *narrows* the rows a scan returns to a superset of the rows its predicate
+//! accepts. Callers still evaluate the predicate itself, so a missed hint costs time, never rows.
+
+use super::{
+    apply_affinity, apply_numeric_affinity, collect_and_conjuncts, comparison_affinity,
+    comparison_collation_name, eval_expr, expr_affinity, expr_collation, flip_cmp, mem_compare,
+    real_to_exact_i64, tighten_high_bound, tighten_low_bound, Affinity, BinaryOp, Bound,
+    CatalogSubqueryRunner, Collation, EvalEnv, EvalScope, Expr, ExprCollation, FromSource,
+    OperandCollation, Ordering, QueryExec, QueryOptions, ScopeColumn, SelectBody, SelectStmt,
+    SqlResult, SqlValue, TableScanHint,
+};
+use crate::catalog::{IndexMeta, ScannedRow, TableMeta};
+use xdb_parser::ColumnRef;
+
+/// Below this many (estimated) rows a full scan beats a list of index seeks.
+const MIN_ROWS_FOR_SEEK_LIST: u64 = 64;
+/// Rough cost of one B-tree seek, measured in rows of a full scan.
+const SEEK_COST_ROWS: u64 = 4;
+/// Longest seek list used when the catalog cannot estimate the table size.
+const MAX_SEEKS_WITHOUT_ESTIMATE: usize = 256;
+
+/// Column of the scanned table that a [`ColumnRef`] names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SeekCol {
+    /// `rowid` / `_rowid_` / `oid` when no real column shadows it.
+    Rowid,
+    Column(usize),
+}
+
+/// One `AND`-ed predicate plus a tag handed back to the resolvers of [`SeekTarget`]
+/// (joins use it to record which `ON` clause, and therefore which name scope, it came from).
+pub(super) type TaggedConj<'q> = (&'q Expr, usize);
+
+/// Table a hint is being chosen for, and how names relate to it.
+pub(super) struct SeekTarget<'x> {
+    pub tmeta: &'x TableMeta,
+    /// Primary-key B-tree of a `WITHOUT ROWID` table.
+    pub pk: Option<&'x IndexMeta>,
+    /// Resolves a reference to a column of this table; `None` unless that is certain.
+    pub col: &'x dyn Fn(&ColumnRef, usize) -> Option<SeekCol>,
+    /// True only if a reference cannot name any column of the current `FROM` clause, so its value
+    /// is fixed for the whole scan (it belongs to an enclosing query).
+    pub outer: &'x dyn Fn(&ColumnRef, usize) -> bool,
+    /// Enclosing scopes plus a value-less scope for the current `FROM` clause.
+    pub all_scopes: &'x [EvalScope<'x>],
+    pub estimated_rows: Option<u64>,
+}
+
+struct SeekVal {
+    value: SqlValue,
+    aff: Option<Affinity>,
+    coll: ExprCollation,
+    col_on_left: bool,
+}
+
+enum TermKind {
+    Eq(SeekVal),
+    /// Comparison normalized to `column op value`.
+    Range(BinaryOp, SeekVal),
+    In(Vec<SqlValue>),
+}
+
+struct Term {
+    col: SeekCol,
+    kind: TermKind,
+}
+
+/// Selectivity class of a hint: `0` point lookups, `1` ranges, `2` everything else.
+pub(super) fn hint_rank(hint: &TableScanHint) -> u8 {
+    match hint {
+        TableScanHint::Empty
+        | TableScanHint::RowidIn { .. }
+        | TableScanHint::IndexEq { .. }
+        | TableScanHint::IndexIn { .. }
+        | TableScanHint::Union { .. } => 0,
+        TableScanHint::RowidRange {
+            low: Bound::Included(a),
+            high: Bound::Included(b),
+        } if mem_compare(a, b, None) == Ordering::Equal => 0,
+        TableScanHint::RowidRange { .. } | TableScanHint::IndexRange { .. } => 1,
+        _ => 2,
+    }
+}
+
+/// True if `n` seeks are expected to beat scanning a table of `estimated_rows` rows.
+pub(super) fn seek_list_is_cheaper(n: usize, estimated_rows: Option<u64>) -> bool {
+    match estimated_rows {
+        Some(est) => {
+            n <= 1
+                || (est >= MIN_ROWS_FOR_SEEK_LIST
+                    && (n as u64).saturating_mul(SEEK_COST_ROWS) <= est)
+        }
+        None => n <= MAX_SEEKS_WITHOUT_ESTIMATE,
+    }
+}
+
+/// `sqlite3IndexAffinityOk`: can an index over a column of affinity `col_aff` serve a comparison
+/// made with affinity `cmp_aff`?
+pub(super) fn index_affinity_ok(cmp_aff: Affinity, col_aff: Affinity) -> bool {
+    if cmp_aff < Affinity::Text {
+        true
+    } else if cmp_aff == Affinity::Text {
+        col_aff == Affinity::Text
+    } else {
+        col_aff >= Affinity::Numeric
+    }
+}
+
+/// Apply comparison affinity `cmp_aff` to a seek value, without the lossy `i64 -> f64` conversion
+/// `REAL` affinity would make (B-tree keys compare integers and reals exactly).
+pub(super) fn coerce_seek_value(v: SqlValue, cmp_aff: Affinity) -> SqlValue {
+    if cmp_aff >= Affinity::Numeric {
+        match v {
+            SqlValue::Text(ref b) => apply_numeric_affinity(b, false).unwrap_or(v),
+            other => other,
+        }
+    } else if cmp_aff == Affinity::Text {
+        apply_affinity(v, Affinity::Text)
+    } else {
+        v
+    }
+}
+
+/// The rowid equal to `v`, if any integer is (`5`, `5.0` and `'5'` all name rowid 5).
+pub(super) fn rowid_equal_to(v: &SqlValue) -> Option<i64> {
+    match v {
+        SqlValue::Int(i) => Some(*i),
+        SqlValue::Real(r) => real_to_exact_i64(*r),
+        SqlValue::Text(b) => match apply_numeric_affinity(b, false) {
+            Some(SqlValue::Int(i)) => Some(i),
+            Some(SqlValue::Real(r)) => real_to_exact_i64(r),
+            _ => None,
+        },
+        SqlValue::Null | SqlValue::Blob(_) => None,
+    }
+}
+
+pub(super) fn sort_dedup_values(vals: &mut Vec<SqlValue>, coll: Option<&Collation>) {
+    vals.sort_by(|a, b| mem_compare(a, b, coll));
+    vals.dedup_by(|a, b| mem_compare(a, b, coll) == Ordering::Equal);
+}
+
+/// Deterministic expression whose value cannot change during one scan. Column references are
+/// accepted only when `outer` vouches for them.
+pub(super) fn expr_is_seek_const(
+    expr: &Expr,
+    options: &QueryOptions,
+    outer: &dyn Fn(&ColumnRef) -> bool,
+) -> bool {
+    let rec = |e: &Expr| expr_is_seek_const(e, options, outer);
+    match expr {
+        Expr::Number(_)
+        | Expr::String(_)
+        | Expr::Blob(_)
+        | Expr::Null { .. }
+        | Expr::Boolean { .. }
+        | Expr::Variable(_) => true,
+        Expr::Column(c) => outer(c),
+        Expr::Unary { operand, .. }
+        | Expr::IsNull { operand, .. }
+        | Expr::Cast { operand, .. }
+        | Expr::Collate { operand, .. } => rec(operand),
+        Expr::Binary { left, right, .. } => rec(left) && rec(right),
+        Expr::Function(f) => {
+            let lower = f.name.name.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "random"
+                    | "randomblob"
+                    | "changes"
+                    | "total_changes"
+                    | "last_insert_rowid"
+                    | "sqlite_offset"
+            ) || options.functions.has_custom_scalar(&lower, f.args.len())
+            {
+                return false;
+            }
+            f.over.is_none()
+                && !options
+                    .functions
+                    .is_aggregate(&f.name.name, f.args.len(), f.star)
+                && f.args.iter().all(rec)
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_expr,
+            ..
+        } => {
+            operand.as_deref().is_none_or(rec)
+                && whens.iter().all(|w| rec(&w.when) && rec(&w.then))
+                && else_expr.as_deref().is_none_or(rec)
+        }
+        _ => false,
+    }
+}
+
+fn is_rowid_name(name: &str) -> bool {
+    ["rowid", "_rowid_", "oid"]
+        .iter()
+        .any(|r| name.eq_ignore_ascii_case(r))
+}
+
+fn flatten_or<'q>(expr: &'q Expr, out: &mut Vec<&'q Expr>) {
+    if let Expr::Binary {
+        op: BinaryOp::Or,
+        left,
+        right,
+        ..
+    } = expr
+    {
+        flatten_or(left, out);
+        flatten_or(right, out);
+    } else {
+        out.push(expr);
+    }
+}
+
+/// Table read in full by `SELECT col FROM t` (no filter to make its result small).
+fn unfiltered_source_table(select: &SelectStmt) -> Option<(Option<&str>, &str)> {
+    if select.with.is_some() || select.limit.is_some() {
+        return None;
+    }
+    let SelectBody::Core(core) = &select.body else {
+        return None;
+    };
+    if core.where_clause.is_some() || core.group_by.is_some() || core.having.is_some() {
+        return None;
+    }
+    match &core.from {
+        Some(FromSource::Table(ft)) => Some((
+            ft.schema.as_ref().map(|n| n.name.as_str()),
+            ft.name.name.as_str(),
+        )),
+        _ => None,
+    }
+}
+
+impl SeekTarget<'_> {
+    fn is_rowid(&self, col: SeekCol) -> bool {
+        self.tmeta.has_rowid
+            && match col {
+                SeekCol::Rowid => true,
+                SeekCol::Column(i) => self.tmeta.ipk_column == Some(i),
+            }
+    }
+
+    fn indexes(&self) -> impl Iterator<Item = &IndexMeta> {
+        self.pk
+            .into_iter()
+            .chain(&self.tmeta.indexes)
+            .filter(|ix| !ix.partial && !ix.key_columns.is_empty())
+    }
+
+    /// Comparison affinity of `column cid = val` if key `kpos` of `idx` can serve it.
+    fn index_accepts(
+        &self,
+        idx: &IndexMeta,
+        kpos: usize,
+        cid: usize,
+        val: &SeekVal,
+    ) -> Option<Affinity> {
+        let col_meta = &self.tmeta.columns[cid];
+        let col_coll = Some(OperandCollation {
+            name: Some(&col_meta.collation),
+            explicit: false,
+        });
+        let eff_coll = if val.col_on_left {
+            comparison_collation_name(col_coll, val.coll.as_operand())
+        } else {
+            comparison_collation_name(val.coll.as_operand(), col_coll)
+        }
+        .unwrap_or("BINARY");
+        if !idx.key_collations[kpos].eq_ignore_ascii_case(eff_coll) {
+            return None;
+        }
+        let cmp_aff = comparison_affinity(Some(col_meta.affinity), val.aff);
+        index_affinity_ok(cmp_aff, col_meta.affinity).then_some(cmp_aff)
+    }
+
+    fn leading_index_for_in(&self, cid: usize) -> Option<&IndexMeta> {
+        self.indexes().find(|idx| {
+            idx.key_columns[0] == Some(cid)
+                && idx.key_collations[0].eq_ignore_ascii_case(&self.tmeta.columns[cid].collation)
+        })
+    }
+
+    /// Longest equality prefix over any index; a fully matched unique index wins.
+    fn index_eq_hint(&self, terms: &[Term]) -> Option<TableScanHint> {
+        let mut best: Option<(bool, &IndexMeta, Vec<SqlValue>)> = None;
+        for idx in self.indexes() {
+            let mut prefix = Vec::new();
+            for (kpos, key_col) in idx.key_columns.iter().enumerate() {
+                let Some(cid) = *key_col else { break };
+                let found = terms.iter().find_map(|t| match &t.kind {
+                    TermKind::Eq(v) if t.col == SeekCol::Column(cid) => self
+                        .index_accepts(idx, kpos, cid, v)
+                        .map(|aff| coerce_seek_value(v.value.clone(), aff)),
+                    _ => None,
+                });
+                match found {
+                    Some(v) => prefix.push(v),
+                    None => break,
+                }
+            }
+            if prefix.is_empty() {
+                continue;
+            }
+            let unique_hit = idx.unique && prefix.len() == idx.key_columns.len();
+            if best
+                .as_ref()
+                .is_none_or(|(u, _, p)| (unique_hit, prefix.len()) > (*u, p.len()))
+            {
+                best = Some((unique_hit, idx, prefix));
+            }
+        }
+        best.map(|(_, idx, values)| TableScanHint::IndexEq {
+            index_name: idx.name.clone(),
+            values,
+        })
+    }
+
+    fn rowid_range_hint(&self, terms: &[Term]) -> Option<TableScanHint> {
+        let mut low = Bound::Unbounded;
+        let mut high = Bound::Unbounded;
+        let mut found = false;
+        for t in terms {
+            let TermKind::Range(op, v) = &t.kind else {
+                continue;
+            };
+            if self.is_rowid(t.col) {
+                found = true;
+                let cv = coerce_seek_value(v.value.clone(), Affinity::Integer);
+                narrow_bounds(&mut low, &mut high, *op, cv, None);
+            }
+        }
+        found.then_some(TableScanHint::RowidRange { low, high })
+    }
+
+    /// Range over the leading key of an index, preferring one bounded on both sides.
+    fn index_range_hint(&self, terms: &[Term], env: &EvalEnv<'_>) -> Option<TableScanHint> {
+        let mut best: Option<TableScanHint> = None;
+        for idx in self.indexes() {
+            let Some(cid) = idx.key_columns[0] else {
+                continue;
+            };
+            let Ok(coll) = env.lookup_collation(&idx.key_collations[0]) else {
+                continue;
+            };
+            let mut low = Bound::Unbounded;
+            let mut high = Bound::Unbounded;
+            for t in terms {
+                let TermKind::Range(op, v) = &t.kind else {
+                    continue;
+                };
+                if t.col != SeekCol::Column(cid) {
+                    continue;
+                }
+                if let Some(aff) = self.index_accepts(idx, 0, cid, v) {
+                    let cv = coerce_seek_value(v.value.clone(), aff);
+                    narrow_bounds(&mut low, &mut high, *op, cv, Some(coll));
+                }
+            }
+            let bounded = |b: &Bound| !matches!(b, Bound::Unbounded);
+            let both = bounded(&low) && bounded(&high);
+            if both || (best.is_none() && (bounded(&low) || bounded(&high))) {
+                best = Some(TableScanHint::IndexRange {
+                    index_name: idx.name.clone(),
+                    low,
+                    high,
+                });
+                if both {
+                    break;
+                }
+            }
+        }
+        best
+    }
+
+    fn affinity(&self, col: SeekCol) -> Affinity {
+        match col {
+            SeekCol::Rowid => Affinity::Integer,
+            SeekCol::Column(i) => self.tmeta.columns[i].affinity,
+        }
+    }
+
+    /// Hint for `column IN (values)` compared with affinity `cmp_aff`, if the column can be seeked.
+    fn in_hint(
+        &self,
+        col: SeekCol,
+        values: &[SqlValue],
+        cmp_aff: Affinity,
+        env: &EvalEnv<'_>,
+    ) -> Option<TableScanHint> {
+        if self.is_rowid(col) {
+            let mut rowids: Vec<i64> = values.iter().filter_map(rowid_equal_to).collect();
+            rowids.sort_unstable();
+            rowids.dedup();
+            return Some(TableScanHint::RowidIn { values: rowids });
+        }
+        let SeekCol::Column(cid) = col else {
+            return None;
+        };
+        let idx = self.leading_index_for_in(cid)?;
+        let coll = env.lookup_collation(&idx.key_collations[0]).ok()?;
+        if !index_affinity_ok(cmp_aff, self.affinity(col)) {
+            return None;
+        }
+        let mut vals: Vec<SqlValue> = values
+            .iter()
+            .filter(|v| !v.is_null())
+            .map(|v| coerce_seek_value(v.clone(), cmp_aff))
+            .collect();
+        sort_dedup_values(&mut vals, Some(coll));
+        Some(TableScanHint::IndexIn {
+            index_name: idx.name.clone(),
+            values: vals,
+        })
+    }
+}
+
+fn narrow_bounds(
+    low: &mut Bound,
+    high: &mut Bound,
+    op: BinaryOp,
+    v: SqlValue,
+    coll: Option<&Collation>,
+) {
+    let take = |b: &mut Bound| std::mem::replace(b, Bound::Unbounded);
+    match op {
+        BinaryOp::Ge => *low = tighten_low_bound(take(low), Bound::Included(v), coll),
+        BinaryOp::Gt => *low = tighten_low_bound(take(low), Bound::Excluded(v), coll),
+        BinaryOp::Le => *high = tighten_high_bound(take(high), Bound::Included(v), coll),
+        BinaryOp::Lt => *high = tighten_high_bound(take(high), Bound::Excluded(v), coll),
+        _ => {}
+    }
+}
+
+impl CatalogSubqueryRunner<'_> {
+    /// Rows of `table` that can satisfy `where_expr`, read through its key or an index and
+    /// returned in table order. `None` if nothing but a full scan would find them.
+    pub fn candidate_rows(
+        &self,
+        table: &str,
+        alias: &str,
+        where_expr: &Expr,
+        outer_scopes: &[EvalScope<'_>],
+    ) -> SqlResult<Option<Vec<ScannedRow>>> {
+        let exec = &self.exec;
+        let Some(tmeta) = exec.catalog.get_table_arc(None, table)? else {
+            return Ok(None);
+        };
+        let env = exec.make_env();
+        let hint = exec.extract_scan_hint(
+            None,
+            &tmeta,
+            alias,
+            where_expr,
+            true,
+            outer_scopes,
+            &env,
+        );
+        let hint = match hint {
+            TableScanHint::FullScan => return Ok(None),
+            TableScanHint::Empty => return Ok(Some(Vec::new())),
+            h @ (TableScanHint::RowidRange { .. } | TableScanHint::Union { .. }) => h,
+            h => TableScanHint::Union { hints: vec![h] },
+        };
+        exec.catalog
+            .scan_table(None, table, &hint, None, exec.options.meter.as_deref())
+            .map(Some)
+    }
+}
+
+impl QueryExec<'_> {
+    /// Hint for a query whose `FROM` is a single table (or a prefix of a larger `FROM`, in which
+    /// case `names_complete` is false and unknown names are not assumed to be outer columns).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn extract_scan_hint(
+        &self,
+        schema: Option<&str>,
+        tmeta: &TableMeta,
+        alias: &str,
+        where_expr: &Expr,
+        names_complete: bool,
+        outer_scopes: &[EvalScope<'_>],
+        env: &EvalEnv<'_>,
+    ) -> TableScanHint {
+        let is_alias = |c: &ColumnRef| {
+            c.table
+                .as_ref()
+                .is_none_or(|t| t.name.eq_ignore_ascii_case(alias))
+        };
+        let col = |c: &ColumnRef, _: usize| -> Option<SeekCol> {
+            if !is_alias(c) {
+                return None;
+            }
+            let name = c.column.name.as_str();
+            if let Some(i) = tmeta
+                .columns
+                .iter()
+                .position(|m| m.name.eq_ignore_ascii_case(name))
+            {
+                return Some(SeekCol::Column(i));
+            }
+            (tmeta.has_rowid && is_rowid_name(name)).then_some(SeekCol::Rowid)
+        };
+        let outer = |c: &ColumnRef, _: usize| -> bool {
+            if !names_complete || outer_scopes.is_empty() || c.schema.is_some() {
+                return false;
+            }
+            if c.table.is_some() {
+                return !is_alias(c);
+            }
+            let name = c.column.name.as_str();
+            !is_rowid_name(name)
+                && !tmeta
+                    .columns
+                    .iter()
+                    .any(|m| m.name.eq_ignore_ascii_case(name))
+        };
+        let local_cols: Vec<ScopeColumn> = Self::build_table_rel_meta(tmeta, alias).columns;
+        let mut all_scopes = outer_scopes.to_vec();
+        all_scopes.push(EvalScope::simple(&local_cols, &[]));
+        let pk = if tmeta.has_rowid {
+            None
+        } else {
+            self.catalog
+                .get_without_rowid_pk(schema, &tmeta.name)
+                .ok()
+                .flatten()
+        };
+        let mut conjuncts = Vec::new();
+        collect_and_conjuncts(where_expr, &mut conjuncts);
+        let tagged: Vec<TaggedConj<'_>> = conjuncts.into_iter().map(|e| (e, 0)).collect();
+        let target = SeekTarget {
+            tmeta,
+            pk: pk.as_ref(),
+            col: &col,
+            outer: &outer,
+            all_scopes: &all_scopes,
+            estimated_rows: self.catalog.estimate_table_rows(schema, &tmeta.name),
+        };
+        self.best_scan_hint(&target, &tagged, outer_scopes, env)
+    }
+
+    /// Most selective hint implied by the conjunction of `conjs`.
+    pub(super) fn best_scan_hint(
+        &self,
+        target: &SeekTarget<'_>,
+        conjs: &[TaggedConj<'_>],
+        outer_scopes: &[EvalScope<'_>],
+        env: &EvalEnv<'_>,
+    ) -> TableScanHint {
+        let Some(terms) = self.collect_seek_terms(target, conjs, outer_scopes, env) else {
+            return TableScanHint::Empty;
+        };
+
+        for t in &terms {
+            if let (TermKind::Eq(v), true) = (&t.kind, target.is_rowid(t.col)) {
+                return match rowid_equal_to(&v.value) {
+                    Some(i) => TableScanHint::RowidRange {
+                        low: Bound::Included(SqlValue::Int(i)),
+                        high: Bound::Included(SqlValue::Int(i)),
+                    },
+                    None => TableScanHint::Empty,
+                };
+            }
+        }
+        for t in &terms {
+            if let (TermKind::In(vals), true) = (&t.kind, target.is_rowid(t.col)) {
+                if let Some(h) = target.in_hint(t.col, vals, target.affinity(t.col), env) {
+                    return h;
+                }
+            }
+        }
+        if let Some(h) = target.index_eq_hint(&terms) {
+            return h;
+        }
+        for t in &terms {
+            if let TermKind::In(vals) = &t.kind {
+                if let Some(h) = target.in_hint(t.col, vals, target.affinity(t.col), env) {
+                    return h;
+                }
+            }
+        }
+        if let Some(h) = self.in_select_hint(target, conjs, env) {
+            return h;
+        }
+        if let Some(h) = self.or_union_hint(target, conjs, outer_scopes, env) {
+            return h;
+        }
+        target
+            .rowid_range_hint(&terms)
+            .or_else(|| target.index_range_hint(&terms, env))
+            .unwrap_or(TableScanHint::FullScan)
+    }
+
+    /// Comparisons of a column with a scan-constant value. Returns `None` if one of them can
+    /// never be true (`x = NULL`).
+    fn collect_seek_terms(
+        &self,
+        target: &SeekTarget<'_>,
+        conjs: &[TaggedConj<'_>],
+        outer_scopes: &[EvalScope<'_>],
+        env: &EvalEnv<'_>,
+    ) -> Option<Vec<Term>> {
+        let column = |e: &Expr, tag: usize| match e {
+            Expr::Column(c) => (target.col)(c, tag),
+            _ => None,
+        };
+        let seek_val = |e: &Expr, tag: usize, col_on_left: bool| -> Option<SeekVal> {
+            if !expr_is_seek_const(e, self.options, &|c| (target.outer)(c, tag)) {
+                return None;
+            }
+            Some(SeekVal {
+                value: eval_expr(e, outer_scopes, env).ok()?,
+                aff: expr_affinity(e, outer_scopes),
+                coll: expr_collation(e, outer_scopes),
+                col_on_left,
+            })
+        };
+
+        let mut terms = Vec::new();
+        for &(conj, tag) in conjs {
+            match conj {
+                Expr::Binary {
+                    op, left, right, ..
+                } if matches!(
+                    op,
+                    BinaryOp::Eq
+                        | BinaryOp::Is
+                        | BinaryOp::Lt
+                        | BinaryOp::Le
+                        | BinaryOp::Gt
+                        | BinaryOp::Ge
+                ) =>
+                {
+                    let as_term = |col_e: &Expr, val_e: &Expr, op: BinaryOp, on_left: bool| {
+                        let col = column(col_e, tag)?;
+                        Some((col, op, seek_val(val_e, tag, on_left)?))
+                    };
+                    let Some((col, op, val)) = as_term(left, right, *op, true)
+                        .or_else(|| as_term(right, left, flip_cmp(*op), false))
+                    else {
+                        continue;
+                    };
+                    if val.value.is_null() {
+                        if op == BinaryOp::Is {
+                            continue;
+                        }
+                        return None;
+                    }
+                    let kind = if matches!(op, BinaryOp::Eq | BinaryOp::Is) {
+                        TermKind::Eq(val)
+                    } else {
+                        TermKind::Range(op, val)
+                    };
+                    terms.push(Term { col, kind });
+                }
+                Expr::Between {
+                    not: false,
+                    operand,
+                    low,
+                    high,
+                    ..
+                } => {
+                    let Some(col) = column(operand, tag) else {
+                        continue;
+                    };
+                    for (bound, op) in [(low, BinaryOp::Ge), (high, BinaryOp::Le)] {
+                        if let Some(val) = seek_val(bound, tag, true) {
+                            if val.value.is_null() {
+                                return None;
+                            }
+                            terms.push(Term {
+                                col,
+                                kind: TermKind::Range(op, val),
+                            });
+                        }
+                    }
+                }
+                Expr::InList {
+                    not: false,
+                    operand,
+                    items,
+                    ..
+                } if !items.is_empty() => {
+                    let Some(col) = column(operand, tag) else {
+                        continue;
+                    };
+                    // `IN (list)` compares with the left operand's affinity and collation alone.
+                    let vals: Option<Vec<SqlValue>> = items
+                        .iter()
+                        .map(|it| {
+                            seek_val(it, tag, true)
+                                .filter(|v| !v.coll.explicit)
+                                .map(|v| v.value)
+                        })
+                        .collect();
+                    if let Some(vals) = vals {
+                        if vals.iter().all(SqlValue::is_null) {
+                            return None;
+                        }
+                        terms.push(Term {
+                            col,
+                            kind: TermKind::In(vals),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some(terms)
+    }
+
+    /// `column IN (SELECT ...)` where the subquery references nothing outside itself. Its rows are
+    /// kept in `env`'s subquery cache, which the later `WHERE` evaluation reads.
+    fn in_select_hint(
+        &self,
+        target: &SeekTarget<'_>,
+        conjs: &[TaggedConj<'_>],
+        env: &EvalEnv<'_>,
+    ) -> Option<TableScanHint> {
+        let est = target.estimated_rows?;
+        if est < MIN_ROWS_FOR_SEEK_LIST {
+            return None;
+        }
+        for &(conj, tag) in conjs {
+            let Expr::InSelect {
+                not: false,
+                operand,
+                select,
+                ..
+            } = conj
+            else {
+                continue;
+            };
+            let Expr::Column(c) = operand.as_ref() else {
+                continue;
+            };
+            let Some(col) = (target.col)(c, tag) else {
+                continue;
+            };
+            let seekable = target.is_rowid(col)
+                || matches!(col, SeekCol::Column(i) if target.leading_index_for_in(i).is_some());
+            if !seekable {
+                continue;
+            }
+            if let Some((schema, name)) = unfiltered_source_table(select) {
+                let inner = self.catalog.estimate_table_rows(schema, name);
+                if inner.is_none_or(|n| n.saturating_mul(SEEK_COST_ROWS) > est) {
+                    continue;
+                }
+            }
+            let Ok(Some(rhs)) = env.cached_select_column(select, target.all_scopes) else {
+                continue;
+            };
+            if rhs.explicit_collation || !seek_list_is_cheaper(rhs.values.len(), Some(est)) {
+                continue;
+            }
+            let cmp_aff = comparison_affinity(rhs.affinity, Some(target.affinity(col)));
+            if let Some(h) = target.in_hint(col, &rhs.values, cmp_aff, env) {
+                return Some(h);
+            }
+        }
+        None
+    }
+
+    /// `a = 1 OR b = 2`: the union of point lookups, if every branch has one.
+    fn or_union_hint(
+        &self,
+        target: &SeekTarget<'_>,
+        conjs: &[TaggedConj<'_>],
+        outer_scopes: &[EvalScope<'_>],
+        env: &EvalEnv<'_>,
+    ) -> Option<TableScanHint> {
+        for &(conj, tag) in conjs {
+            if !matches!(
+                conj,
+                Expr::Binary {
+                    op: BinaryOp::Or,
+                    ..
+                }
+            ) {
+                continue;
+            }
+            let mut branches = Vec::new();
+            flatten_or(conj, &mut branches);
+            let hints: Option<Vec<TableScanHint>> = branches
+                .into_iter()
+                .map(|b| {
+                    let mut parts = Vec::new();
+                    collect_and_conjuncts(b, &mut parts);
+                    let tagged: Vec<TaggedConj<'_>> = parts.into_iter().map(|e| (e, tag)).collect();
+                    let h = self.best_scan_hint(target, &tagged, outer_scopes, env);
+                    (hint_rank(&h) == 0).then_some(h)
+                })
+                .collect();
+            if let Some(mut hints) = hints {
+                hints.retain(|h| !matches!(h, TableScanHint::Empty));
+                return Some(match hints.len() {
+                    0 => TableScanHint::Empty,
+                    1 => hints.remove(0),
+                    _ => TableScanHint::Union { hints },
+                });
+            }
+        }
+        None
+    }
+}

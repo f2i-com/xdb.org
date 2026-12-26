@@ -19,6 +19,13 @@ pub enum JsonVal {
     Bool(bool),
     Int(i64),
     Real(f64),
+    /// A number exactly as the document spells it, so that rewriting the document keeps every
+    /// digit (`1.50`, `12345678901234567890`). `integer` numbers do not fit in an `i64`.
+    Number {
+        text: Box<str>,
+        value: f64,
+        integer: bool,
+    },
     Str(String),
     Array(Vec<JsonVal>),
     Object(Vec<(String, JsonVal)>),
@@ -31,7 +38,8 @@ impl JsonVal {
             JsonVal::Bool(true) => "true",
             JsonVal::Bool(false) => "false",
             JsonVal::Int(_) => "integer",
-            JsonVal::Real(_) => "real",
+            JsonVal::Number { integer: true, .. } => "integer",
+            JsonVal::Real(_) | JsonVal::Number { .. } => "real",
             JsonVal::Str(_) => "text",
             JsonVal::Array(_) => "array",
             JsonVal::Object(_) => "object",
@@ -44,7 +52,9 @@ impl JsonVal {
             JsonVal::Null => SqlValue::Null,
             JsonVal::Bool(b) => SqlValue::Int(i64::from(*b)),
             JsonVal::Int(i) => SqlValue::Int(*i),
-            JsonVal::Real(r) => SqlValue::real(*r),
+            // Only `-0` is an integer kept as text and still fits an `i64`.
+            JsonVal::Number { value, integer: true, .. } if *value == 0.0 => SqlValue::Int(0),
+            JsonVal::Real(r) | JsonVal::Number { value: r, .. } => SqlValue::real(*r),
             JsonVal::Str(s) => SqlValue::text(s.as_str()),
             JsonVal::Array(_) | JsonVal::Object(_) => {
                 let mut out = String::new();
@@ -100,6 +110,8 @@ struct JsonParser<'a, 'm> {
     src: &'a [u8],
     pos: usize,
     allow_json5: bool,
+    /// Return [`JsonVal::Number`] for numbers that may not survive a round trip through `f64`.
+    keep_number_text: bool,
     depth: usize,
     meter: Option<&'m dyn xdb_core::Meter>,
     mem: crate::utf8::MemoryGuard<'m>,
@@ -107,6 +119,16 @@ struct JsonParser<'a, 'm> {
 }
 
 impl<'a, 'm> JsonParser<'a, 'm> {
+    /// JSON has no infinity; SQLite writes one as a number too large for a double.
+    fn infinity(&self, negative: bool) -> JsonVal {
+        let value = if negative { f64::NEG_INFINITY } else { f64::INFINITY };
+        if !self.keep_number_text {
+            return JsonVal::Real(value);
+        }
+        let text = if negative { "-9e999" } else { "9e999" };
+        JsonVal::Number { text: text.into(), value, integer: false }
+    }
+
     fn new(src: &'a str, allow_json5: bool) -> Self {
         Self::with_meter(src, allow_json5, None)
     }
@@ -128,6 +150,7 @@ impl<'a, 'm> JsonParser<'a, 'm> {
             src,
             pos: 0,
             allow_json5,
+            keep_number_text: false,
             depth: 0,
             meter,
             mem: crate::utf8::MemoryGuard::new(meter),
@@ -234,7 +257,7 @@ impl<'a, 'm> JsonParser<'a, 'm> {
             b'+' | b'.' if self.allow_json5 => self.parse_number(),
             b'i' | b'I' if self.allow_json5 => {
                 if self.match_kw_ci(b"infinity") || self.match_kw_ci(b"inf") {
-                    Ok(JsonVal::Real(f64::INFINITY))
+                    Ok(self.infinity(false))
                 } else {
                     Err(self.pos + 1)
                 }
@@ -545,11 +568,7 @@ impl<'a, 'm> JsonParser<'a, 'm> {
             self.pos += 1;
         }
         if self.allow_json5 && (self.match_kw_ci(b"infinity") || self.match_kw_ci(b"inf")) {
-            return Ok(JsonVal::Real(if neg {
-                f64::NEG_INFINITY
-            } else {
-                f64::INFINITY
-            }));
+            return Ok(self.infinity(neg));
         }
         // JSON5 hex integer: 0x...
         if self.allow_json5
@@ -633,6 +652,9 @@ impl<'a, 'm> JsonParser<'a, 'm> {
                 for &d in digits {
                     acc = acc * 10 + u64::from(d - b'0');
                 }
+                if neg && acc == 0 && self.keep_number_text {
+                    return Ok(JsonVal::Number { text: "-0".into(), value: 0.0, integer: true });
+                }
                 let iv = if neg { -(acc as i64) } else { acc as i64 };
                 return Ok(JsonVal::Int(iv));
             }
@@ -641,8 +663,21 @@ impl<'a, 'm> JsonParser<'a, 'm> {
                 return Ok(JsonVal::Int(iv));
             }
         }
-        let r = atof(slice);
-        Ok(JsonVal::Real(r.value))
+        let value = atof(slice).value;
+        // JSON5 spellings (`+1.0`, `.5`, `5.`, `5.e3`) are not valid in plain JSON output.
+        let plain = self.keep_number_text
+            && slice[0] != b'+'
+            && self.src[int_start] != b'.'
+            && !slice.ends_with(b".")
+            && !slice.windows(2).any(|w| matches!(w, b".e" | b".E"));
+        match std::str::from_utf8(slice) {
+            Ok(text) if plain => Ok(JsonVal::Number {
+                text: text.into(),
+                value,
+                integer: !is_float,
+            }),
+            _ => Ok(JsonVal::Real(value)),
+        }
     }
 }
 
@@ -750,9 +785,19 @@ pub fn render_json_compact(val: &JsonVal, out: &mut String) {
 }
 
 /// Parse JSON text while charging per-node steps and cumulative AST memory against `meter`.
+/// Numbers come back as [`JsonVal::Int`] or [`JsonVal::Real`], never [`JsonVal::Number`].
 pub fn parse_json_metered_with(
     src: &str,
     allow_json5: bool,
+    meter: Option<&dyn xdb_core::Meter>,
+) -> SqlResult<JsonVal> {
+    parse_json_text(src, allow_json5, false, meter)
+}
+
+fn parse_json_text(
+    src: &str,
+    allow_json5: bool,
+    keep_number_text: bool,
     meter: Option<&dyn xdb_core::Meter>,
 ) -> SqlResult<JsonVal> {
     if let Some(m) = meter {
@@ -761,6 +806,7 @@ pub fn parse_json_metered_with(
         }
     }
     let mut p = JsonParser::with_meter(src, allow_json5, meter);
+    p.keep_number_text = keep_number_text;
     let val = match p.parse_value() {
         Ok(v) => v,
         Err(_) => {
@@ -865,7 +911,8 @@ fn render_json_extracted_metered(val: &JsonVal, ctx: &FunctionContext<'_>) -> Sq
         JsonVal::Null => Ok(SqlValue::Null),
         JsonVal::Bool(b) => Ok(SqlValue::Int(i64::from(*b))),
         JsonVal::Int(i) => Ok(SqlValue::Int(*i)),
-        JsonVal::Real(r) => Ok(SqlValue::real(*r)),
+        JsonVal::Number { value, integer: true, .. } if *value == 0.0 => Ok(SqlValue::Int(0)),
+        JsonVal::Real(r) | JsonVal::Number { value: r, .. } => Ok(SqlValue::real(*r)),
         JsonVal::Str(s) => {
             if s.len() > ctx.limits.max_length {
                 return Err(SqlError::too_big());
@@ -929,6 +976,7 @@ fn parse_json_bytes_with_pos_metered(
         ctx.charge_steps((src.len() / 64) as u64)?;
     }
     let mut p = JsonParser::from_bytes(src, json5, ctx.meter);
+    p.keep_number_text = true;
     let res = match p.parse_value() {
         Ok(val) => match p.skip_ws() {
             Ok(()) if p.pos >= p.src.len() => Ok(val),
@@ -1240,10 +1288,9 @@ fn canonicalize_json_bytes_metered(
             }
         }
     }
-    let mut c = Canon {
-        p: JsonParser::from_bytes(src, true, ctx.meter),
-        out: &mut out,
-    };
+    let mut p = JsonParser::from_bytes(src, true, ctx.meter);
+    p.keep_number_text = true;
+    let mut c = Canon { p, out: &mut out };
     c.emit_value()?;
     let skip_ok = c.p.skip_ws().is_ok() && c.p.pos >= c.p.src.len();
     if let Some(e) = c.p.limit_err {
@@ -1256,7 +1303,7 @@ fn canonicalize_json_bytes_metered(
 }
 
 fn parse_json_metered(src: &str, json5: bool, ctx: &FunctionContext<'_>) -> SqlResult<JsonVal> {
-    parse_json_metered_with(src, json5, ctx.meter)
+    parse_json_text(src, json5, true, ctx.meter)
 }
 
 fn render_json_compact_limited(
@@ -1279,6 +1326,7 @@ fn render_json_compact_limited(
         JsonVal::Bool(true) => out.push_str("true"),
         JsonVal::Bool(false) => out.push_str("false"),
         JsonVal::Int(i) => out.push_str(&i.to_string()),
+        JsonVal::Number { text, .. } => out.push_str(text),
         JsonVal::Real(r) => {
             if !r.is_finite() {
                 if r.is_nan() {
@@ -2298,9 +2346,6 @@ pub fn call_json_scalar(
                 ));
             }
             let flags = if args.len() == 2 {
-                if args[1].is_null() {
-                    return Ok(Some((SqlValue::Null, false)));
-                }
                 let f = int_value(&args[1]);
                 if !(1..=15).contains(&f) {
                     return Err(SqlError::runtime(

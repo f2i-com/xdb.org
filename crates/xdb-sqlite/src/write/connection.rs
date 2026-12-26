@@ -24,15 +24,14 @@ use xdb_parser::{
     SelectStmt, SetClause, Statement, TableConstraint, TriggerEventKind, TriggerStep, TriggerTime,
     UpdateStmt, UpsertAction,
 };
-use xdb_sql::eval::{expr_affinity, expr_collation};
+use xdb_sql::eval::expr_structural_eq_ci;
 use xdb_sql::{
     eval_expr, execute_select_stmt_detailed, execute_select_stmt_with_scopes,
     CatalogSubqueryRunner, EvalEnv, EvalScope, FunctionLimits, FunctionRegistry, NoSubqueries,
     QueryOptions, QueryParams, QueryResult, ScopeColumn, SqlError,
 };
 
-use crate::access::{key_info_for_index, make_key_info, KeyFieldSpec, KeyInfo, SearchKey};
-use crate::btree::{SeekOp, SeekResult};
+use crate::access::{key_info_for_index, make_key_info, KeyFieldSpec, KeyInfo};
 use crate::database::{open_from_page_source_cached, ColumnSpec, ScanOptions, SqliteDatabase};
 use crate::errors::{SqliteError, SqliteResult};
 use crate::format::BtreePageType;
@@ -62,7 +61,11 @@ use crate::write::fast_scans::{
 use crate::write::fk::{
     count_child_refs_matching_parent_key, fk_keys_match, incoming_fks_for, parent_has_key,
     parent_key_unchanged, resolve_parent_key_cids, rewrite_fk_parent_column_in_ddl,
-    rewrite_fk_table_name_in_ddl, MAX_FK_CASCADE_DEPTH,
+    rewrite_fk_table_name_in_ddl,
+};
+use crate::write::messages::{
+    name_missing_table, raised_by_prepare, unique_violation, value_count_error, ConflictKey,
+    DeferredTypeError,
 };
 use crate::write::pager::WritePager;
 use crate::write::record::{
@@ -71,7 +74,7 @@ use crate::write::record::{
 };
 use crate::write::trigger::{
     compile_triggers_for_target, rewrite_trigger_column_name, rewrite_trigger_table_name,
-    CompiledTrigger, TriggerOutcome, TriggerRowCtx, MAX_TRIGGER_DEPTH,
+    CompiledTrigger, TriggerOutcome, TriggerRowCtx,
 };
 
 /// Options for opening a read-write [`SqliteConnection`].
@@ -380,13 +383,17 @@ pub struct SqliteConnection {
     defer_foreign_keys: bool,
     /// Immediate FK violation counter for the current outermost statement (SQLite `nFkConstraint`).
     stmt_imm_fk: i64,
+    /// The current statement is an `INSERT` that may write several rows, so immediate foreign keys
+    /// are checked at its end instead of before its only row is stored (SQLite `isMultiWrite`).
+    multi_row_insert: bool,
     /// Deferred FK violation counter for `DEFERRABLE INITIALLY DEFERRED` FKs (SQLite `nDeferredCons`).
     txn_def_fk: i64,
     /// Deferred immediate-FK violation counter for `PRAGMA defer_foreign_keys = ON` (SQLite `nDeferredImmCons`).
     txn_def_imm_fk: i64,
     /// Savepoint checkpoint stack for `(txn_def_fk, txn_def_imm_fk)`.
     txn_def_fk_sp_stack: Vec<(Option<String>, i64, i64)>,
-    fk_cascade_depth: usize,
+    /// Triggers and foreign-key actions currently running inside one another.
+    pub(super) nesting: usize,
     recursive_triggers: bool,
     case_sensitive_like: bool,
     ignore_check_constraints: bool,
@@ -502,10 +509,11 @@ impl SqliteConnection {
             foreign_keys: false,
             defer_foreign_keys: false,
             stmt_imm_fk: 0,
+            multi_row_insert: false,
             txn_def_fk: 0,
             txn_def_imm_fk: 0,
             txn_def_fk_sp_stack: Vec::new(),
-            fk_cascade_depth: 0,
+            nesting: 0,
             recursive_triggers: false,
             case_sensitive_like: false,
             ignore_check_constraints: false,
@@ -4978,7 +4986,7 @@ impl SqliteConnection {
                 self.stmt_imm_fk = 0;
                 self.invalidate_max_rowid_cache();
                 let conflict = self.pending_error_conflict.take();
-                if conflict != Some(ConflictAction::Fail) {
+                if conflict != Some(ConflictAction::Fail) && !raised_by_prepare(&e) {
                     self.changes = 0;
                 }
                 if conflict == Some(ConflictAction::Rollback) && self.pager.in_transaction() {
@@ -5053,6 +5061,7 @@ impl SqliteConnection {
         self.invalidate_warm_view();
         self.pending_error_conflict = None;
         self.stmt_imm_fk = 0;
+        self.multi_row_insert = false;
         let prev_changes = self.changes;
         let prev_total_changes = self.total_changes;
         let prev_last_insert_rowid = self.last_insert_rowid;
@@ -5073,7 +5082,9 @@ impl SqliteConnection {
                     self.txn_def_imm_fk = prev_txn_def_imm_fk;
                     self.changes = 0;
                     self.total_changes = prev_total_changes;
-                    self.last_insert_rowid = prev_last_insert_rowid;
+                    if !self.multi_row_insert {
+                        self.last_insert_rowid = prev_last_insert_rowid;
+                    }
                     if !self.pager.in_transaction() {
                         self.defer_foreign_keys = false;
                     }
@@ -5101,7 +5112,14 @@ impl SqliteConnection {
                 }
                 Ok(res)
             }
+            // Rows inserted before the failure still count for `last_insert_rowid()`, as in SQLite.
             Err(e) => {
+                let failed_changes = if raised_by_prepare(&e) {
+                    self.last_insert_rowid = prev_last_insert_rowid;
+                    prev_changes
+                } else {
+                    0
+                };
                 let had_imm_fk = self.foreign_keys && self.stmt_imm_fk > 0;
                 self.stmt_imm_fk = 0;
                 self.invalidate_warm_view();
@@ -5113,15 +5131,13 @@ impl SqliteConnection {
                     Some(ConflictAction::Rollback) if self.pager.in_transaction() => {
                         let _ = self.pager.rollback();
                         self.fk_clear_txn();
-                        self.changes = 0;
+                        self.changes = failed_changes;
                         self.total_changes = prev_total_changes;
-                        self.last_insert_rowid = prev_last_insert_rowid;
                     }
                     Some(ConflictAction::Fail) if !had_imm_fk => {
                         if self.pager.commit_statement_and_autocommit().is_err() {
                             self.changes = prev_changes;
                             self.total_changes = prev_total_changes;
-                            self.last_insert_rowid = prev_last_insert_rowid;
                             self.txn_def_fk = prev_txn_def_fk;
                             self.txn_def_imm_fk = prev_txn_def_imm_fk;
                         }
@@ -5134,9 +5150,8 @@ impl SqliteConnection {
                         self.pager.rollback_statement_savepoint();
                         self.txn_def_fk = prev_txn_def_fk;
                         self.txn_def_imm_fk = prev_txn_def_imm_fk;
-                        self.changes = 0;
+                        self.changes = failed_changes;
                         self.total_changes = prev_total_changes;
-                        self.last_insert_rowid = prev_last_insert_rowid;
                         if !self.pager.in_transaction() {
                             self.defer_foreign_keys = false;
                         }
@@ -5148,9 +5163,8 @@ impl SqliteConnection {
                         self.pager.rollback_statement_savepoint();
                         self.txn_def_fk = prev_txn_def_fk;
                         self.txn_def_imm_fk = prev_txn_def_imm_fk;
-                        self.changes = 0;
+                        self.changes = failed_changes;
                         self.total_changes = prev_total_changes;
-                        self.last_insert_rowid = prev_last_insert_rowid;
                         if !self.pager.in_transaction() {
                             self.defer_foreign_keys = false;
                         }
@@ -6079,10 +6093,7 @@ impl SqliteConnection {
                             &pair[1][..pk_idx.key_count],
                             &ki,
                         ) {
-                            return Err(SqliteError::Sql(format!(
-                                "UNIQUE constraint failed: {}",
-                                table.name
-                            )));
+                            return Err(SqliteError::Sql(unique_violation(&table, Some(pk_idx))));
                         }
                     }
                     let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(entries.len());
@@ -6149,10 +6160,7 @@ impl SqliteConnection {
                             && !prefix_has_null(b_prefix)
                             && key_tuples_equal(a_prefix, b_prefix, &ki)
                         {
-                            return Err(SqliteError::Sql(format!(
-                                "UNIQUE constraint failed: index {}",
-                                ix.name
-                            )));
+                            return Err(SqliteError::Sql(unique_violation(&table, Some(ix))));
                         }
                     }
                 }
@@ -6736,9 +6744,7 @@ impl SqliteConnection {
                     if idx_info.unique {
                         for pair in int_entries.windows(2) {
                             if pair[0].0 == pair[1].0 {
-                                return Err(SqliteError::Sql(format!(
-                                    "UNIQUE constraint failed: index {iname}"
-                                )));
+                                return Err(SqliteError::Sql(unique_violation(&table, Some(&idx_info))));
                             }
                         }
                     }
@@ -6772,9 +6778,7 @@ impl SqliteConnection {
                                 && mem_compare(&pair[0].0, &pair[1].0, lead_coll)
                                     == std::cmp::Ordering::Equal
                             {
-                                return Err(SqliteError::Sql(format!(
-                                    "UNIQUE constraint failed: index {iname}"
-                                )));
+                                return Err(SqliteError::Sql(unique_violation(&table, Some(&idx_info))));
                             }
                         }
                     }
@@ -6901,9 +6905,7 @@ impl SqliteConnection {
                     && !prefix_has_null(b_prefix)
                     && key_tuples_equal(a_prefix, b_prefix, &key_info)
                 {
-                    return Err(SqliteError::Sql(format!(
-                        "UNIQUE constraint failed: index {iname}"
-                    )));
+                    return Err(SqliteError::Sql(unique_violation(&table, Some(&idx_info))));
                 }
             }
         }
@@ -8059,7 +8061,7 @@ impl SqliteConnection {
                 };
                 if tbl.columns.len() <= 1 {
                     return Err(SqliteError::Sql(
-                        "cannot drop the only column of a table".to_string(),
+                        format!("cannot drop column \"{}\": no other columns exist", column.name),
                     ));
                 }
                 if tbl.columns[cid].pk > 0 {
@@ -8482,7 +8484,7 @@ impl SqliteConnection {
                         return self.exec_insert_view_instead_of(stmt, &vinfo, params, dialect);
                     }
                 }
-                return Err(orig_err);
+                return Err(name_missing_table(orig_err, &stmt.table));
             }
         };
         let table = &dml.table;
@@ -8503,6 +8505,12 @@ impl SqliteConnection {
             stmt.or_conflict
         };
         let stmt_conflict = self.active_conflict_override.or(own_conflict);
+        self.multi_row_insert |= dml.has_insert_triggers
+            || (stmt_conflict == Some(ConflictAction::Replace)
+                && (table.ipk_column.is_some() || table.indexes.iter().any(|ix| ix.unique)))
+            || stmt.select.as_ref().is_some_and(
+                |s| !matches!(&s.body, SelectBody::Values(v) if v.rows.len() == 1),
+            );
         let target_alias = stmt
             .table
             .alias
@@ -8602,12 +8610,7 @@ impl SqliteConnection {
                     if vals.rows.len() == 1 {
                         let vrow = &vals.rows[0];
                         if vrow.items.len() != target_cols.len() {
-                            return Err(SqliteError::Sql(format!(
-                                "table {} has {} columns but {} values were supplied",
-                                table.name,
-                                target_cols.len(),
-                                vrow.items.len()
-                            )));
+                            return Err(value_count_error(stmt, &table.name, target_cols.len(), vrow.items.len()));
                         }
                         if !self.pager.is_noop_meter() {
                             self.pager.meter().charge_steps(vrow.items.len() as u64)?;
@@ -8983,12 +8986,7 @@ impl SqliteConnection {
                     if vals.rows.len() == 1 {
                         let vrow = &vals.rows[0];
                         if vrow.items.len() != target_cols.len() {
-                            return Err(SqliteError::Sql(format!(
-                                "table {} has {} columns but {} values were supplied",
-                                table.name,
-                                target_cols.len(),
-                                vrow.items.len()
-                            )));
+                            return Err(value_count_error(stmt, &table.name, target_cols.len(), vrow.items.len()));
                         }
                         if let Some(ref m) = qopts.meter {
                             m.charge_steps(vrow.items.len() as u64)?;
@@ -9309,12 +9307,7 @@ impl SqliteConnection {
         if let Some(vals) = trigger_lazy_values {
             for vrow in &vals.rows {
                 if vrow.items.len() != target_cols.len() {
-                    return Err(SqliteError::Sql(format!(
-                        "table {} has {} columns but {} values were supplied",
-                        table.name,
-                        target_cols.len(),
-                        vrow.items.len()
-                    )));
+                    return Err(value_count_error(stmt, &table.name, target_cols.len(), vrow.items.len()));
                 }
             }
         }
@@ -9328,12 +9321,7 @@ impl SqliteConnection {
                 let mut rows = Vec::with_capacity(vals.rows.len());
                 for vrow in &vals.rows {
                     if vrow.items.len() != target_cols.len() {
-                        return Err(SqliteError::Sql(format!(
-                            "table {} has {} columns but {} values were supplied",
-                            table.name,
-                            target_cols.len(),
-                            vrow.items.len()
-                        )));
+                        return Err(value_count_error(stmt, &table.name, target_cols.len(), vrow.items.len()));
                     }
                     let mut r = Vec::with_capacity(vrow.items.len());
                     if let Some(ref m) = qopts.meter {
@@ -9368,12 +9356,7 @@ impl SqliteConnection {
                     None => return Ok(self.empty_exec_result()),
                 };
                 if qres.columns.len() != target_cols.len() {
-                    return Err(SqliteError::Sql(format!(
-                        "table {} has {} columns but {} values were supplied",
-                        table.name,
-                        target_cols.len(),
-                        qres.columns.len()
-                    )));
+                    return Err(value_count_error(stmt, &table.name, target_cols.len(), qres.columns.len()));
                 }
                 if _source_mem.meter.is_some() {
                     for r in &qres.rows {
@@ -9918,6 +9901,10 @@ impl SqliteConnection {
         }
         if let Some(max_rid) = pending_autoinc_max {
             self.update_sqlite_sequence(&table.name, max_rid)?;
+        } else if table.definition.autoincrement && self.get_sqlite_sequence(&table.name)?.is_none()
+        {
+            // SQLite registers the table even when no row was inserted.
+            self.update_sqlite_sequence(&table.name, 0)?;
         }
 
         self.changes = inserted_count;
@@ -10597,7 +10584,7 @@ impl SqliteConnection {
                         return self.exec_update_view_instead_of(stmt, &vinfo, params, dialect);
                     }
                 }
-                return Err(orig_err);
+                return Err(name_missing_table(orig_err, &stmt.table));
             }
         };
         let table = &dml.table;
@@ -10852,12 +10839,13 @@ impl SqliteConnection {
             let view = self.live_view()?;
             // Read candidate rows matching WHERE (using fast point/range/index seek when no FROM!).
             let mut _existing_mem = ConnMemGuard::new(&self.pager);
-            let existing_rows = if stmt.from.is_none() && self.trigger_ctx.is_none() {
+            let existing_rows = if stmt.from.is_none() {
                 self.read_candidate_table_rows(
                     &view,
                     table,
                     target_alias,
                     stmt.where_clause.as_ref(),
+                    stmt.with.as_ref(),
                     params,
                     &qopts,
                     &mut _existing_mem,
@@ -11920,7 +11908,7 @@ impl SqliteConnection {
                         return self.exec_delete_view_instead_of(stmt, &vinfo, params, dialect);
                     }
                 }
-                return Err(orig_err);
+                return Err(name_missing_table(orig_err, &stmt.table));
             }
         };
         let table = &dml.table;
@@ -12223,19 +12211,16 @@ impl SqliteConnection {
             }
         } else {
             let view = self.live_view()?;
-            let existing_rows = if self.trigger_ctx.is_none() {
-                self.read_candidate_table_rows(
-                    &view,
-                    table,
-                    alias,
-                    stmt.where_clause.as_ref(),
-                    params,
-                    &qopts,
-                    &mut _existing_mem,
-                )?
-            } else {
-                self.read_all_table_rows(&view, table, &mut _existing_mem)?
-            };
+            let existing_rows = self.read_candidate_table_rows(
+                &view,
+                table,
+                alias,
+                stmt.where_clause.as_ref(),
+                stmt.with.as_ref(),
+                params,
+                &qopts,
+                &mut _existing_mem,
+            )?;
             let scope_cols = build_table_scope_columns(table, alias);
             let catalog = crate::sql::live_catalog_for(&view, &qopts);
             let sub_runner =
@@ -12512,14 +12497,19 @@ impl SqliteConnection {
         }
         // 1. Apply column affinity & STRICT type validation on non-generated columns.
         // Note: SQLite ALWAYS rejects STRICT datatype mismatches even under `OR IGNORE`.
+        let mut type_error = DeferredTypeError::default();
         for (cid, col) in table.columns.iter().enumerate() {
             if col.generated.is_some() {
                 continue;
             }
             if table.strict {
                 let raw = std::mem::replace(&mut row[cid], SqlValue::Null);
-                row[cid] =
-                    validate_strict_value(raw, &col.decl_type, &table.name, &col.name)?;
+                row[cid] = type_error.check(validate_strict_value(
+                    raw,
+                    &col.decl_type,
+                    &table.name,
+                    &col.name,
+                ));
             } else {
                 // Fast-path no-op affinities without moving/cloning `Text`/`Blob` values.
                 let needs_conv = !matches!(
@@ -12540,6 +12530,8 @@ impl SqliteConnection {
         // 2. Evaluate STORED & VIRTUAL generated columns in topological dependency order
         //    (detecting cycles and enforcing STRICT type validation on generated columns too).
         if !dml.gen_order.is_empty() {
+            // Generated columns read the other columns, so SQLite checks those types first.
+            std::mem::take(&mut type_error).into_result()?;
             for &cid in &dml.gen_order {
                 if let Some(ref expr) = table.definition.columns[cid].generated {
                     row[cid] = eval_generated_column_value(
@@ -12639,6 +12631,8 @@ impl SqliteConnection {
                 }
             }
         }
+
+        type_error.into_result()?;
 
         // 4. CHECK constraints (`NULL` passes CHECK in SQLite, only explicit false `0` fails!).
         //    Include synthetic `rowid`/`_rowid_`/`oid` aliases in CHECK scope for rowid tables.
@@ -12828,18 +12822,14 @@ impl SqliteConnection {
             if let Some(nrid) = new_rowid {
                 if Some(nrid) != old_rowid && table_contains_rowid(&self.pager, table.root_page, nrid)?
                 {
-                    let col_label = table
-                        .ipk_column
-                        .map(|c| format!("{}.{}", table.name, table.columns[c].name))
-                        .unwrap_or_else(|| format!("{}.rowid", table.name));
-                    let live_row = self.fetch_rowid_row(table, nrid, qopts)?;
+                                        let live_row = self.fetch_rowid_row(table, nrid, qopts)?;
                     self.delete_conflict_row_for_replace(
                         table,
                         dml,
                         wr_pk_idx,
                         Some(nrid),
                         live_row,
-                        &col_label,
+                        None,
                         stmt_conflict,
                         qopts,
                         true,
@@ -12859,14 +12849,13 @@ impl SqliteConnection {
                     index_contains_prefix(&self.pager, table.root_page, &new_pk, ki)?
                 {
                     let live_row = decode_without_rowid_full_row(table, &hit_entry, qopts)?;
-                    let label = format!("{}.PRIMARY KEY", table.name);
                     self.delete_conflict_row_for_replace(
                         table,
                         dml,
                         wr_pk_idx,
                         None,
                         live_row,
-                        &label,
+                        Some(pk_idx.as_ref()),
                         stmt_conflict,
                         qopts,
                         true,
@@ -12906,7 +12895,6 @@ impl SqliteConnection {
             else {
                 continue;
             };
-            let label = format!("{}.{}", table.name, ix.name);
             if !table.without_rowid {
                 if let Some(hrid) = hit_entry.last().and_then(SqlValue::as_i64) {
                     if Some(hrid) == old_rowid {
@@ -12919,7 +12907,7 @@ impl SqliteConnection {
                         wr_pk_idx,
                         Some(hrid),
                         live_row,
-                        &label,
+                        Some(ix.as_ref()),
                         stmt_conflict,
                         qopts,
                         true,
@@ -12956,7 +12944,7 @@ impl SqliteConnection {
                             wr_pk_idx,
                             None,
                             live_row,
-                            &label,
+                            Some(ix.as_ref()),
                             stmt_conflict,
                             qopts,
                             true,
@@ -12982,7 +12970,7 @@ impl SqliteConnection {
         wr_pk_idx: Option<&Arc<IndexInfo>>,
         crid: Option<i64>,
         mut crow: Vec<SqlValue>,
-        label: &str,
+        key: ConflictKey<'_>,
         stmt_conflict: Option<ConflictAction>,
         qopts: &QueryOptions,
         fire_replace_del_triggers: bool,
@@ -13017,7 +13005,7 @@ impl SqliteConnection {
                 {
                     return Err(self.constraint_err(
                         ConflictAction::Abort,
-                        format!("UNIQUE constraint failed: {label}"),
+                        unique_violation(table, key),
                     ));
                 }
                 match self.reload_live_row(table, dml, Some(rid), &crow, qopts)? {
@@ -13082,7 +13070,7 @@ impl SqliteConnection {
                 {
                     return Err(self.constraint_err(
                         ConflictAction::Abort,
-                        format!("UNIQUE constraint failed: {label}"),
+                        unique_violation(table, key),
                     ));
                 }
                 match self.reload_live_row(table, dml, None, &crow, qopts)? {
@@ -13155,19 +13143,15 @@ impl SqliteConnection {
 
         // Phase A: Probe initial conflicts (rowid PK, WITHOUT ROWID PK, and UNIQUE secondary indexes)
         // without mutating any state yet so UPSERT and non-REPLACE conflict actions run cleanly.
-        let mut conflicting_rows: Vec<(Option<i64>, Vec<SqlValue>, String, OnError)> = Vec::new();
+        let mut conflicting_rows: Vec<RowConflict<'_>> = Vec::new();
         if !table.without_rowid {
             let rid = rowid.expect("rowid table has rowid");
             if !rowid_guaranteed_new && table_contains_rowid(&self.pager, table.root_page, rid)? {
-                let col_label = table
-                    .ipk_column
-                    .map(|c| format!("{}.{}", table.name, table.columns[c].name))
-                    .unwrap_or_else(|| format!("{}.rowid", table.name));
-                let old_row = self.fetch_rowid_row(table, rid, qopts)?;
+                                let old_row = self.fetch_rowid_row(table, rid, qopts)?;
                 conflicting_rows.push((
                     Some(rid),
                     old_row,
-                    col_label,
+                    None,
                     table.definition.ipk_on_error,
                 ));
             }
@@ -13183,7 +13167,7 @@ impl SqliteConnection {
                 conflicting_rows.push((
                     None,
                     old_row,
-                    format!("{}.PRIMARY KEY", table.name),
+                    Some(pk_idx.as_ref()),
                     pk_idx.definition.on_error,
                 ));
             }
@@ -13222,14 +13206,14 @@ impl SqliteConnection {
                         conflicting_rows.push((
                             Some(hrid),
                             old_row,
-                            format!("{}.{}", table.name, ix.name),
+                            Some(ix.as_ref()),
                             ix.definition.on_error,
                         ));
                     } else {
                         conflicting_rows.push((
                             None,
                             Vec::new(),
-                            format!("{}.{}", table.name, ix.name),
+                            Some(ix.as_ref()),
                             ix.definition.on_error,
                         ));
                     }
@@ -13263,14 +13247,14 @@ impl SqliteConnection {
                     conflicting_rows.push((
                         None,
                         old_row,
-                        format!("{}.{}", table.name, ix.name),
+                        Some(ix.as_ref()),
                         ix.definition.on_error,
                     ));
                 } else {
                     conflicting_rows.push((
                         None,
                         Vec::new(),
-                        format!("{}.{}", table.name, ix.name),
+                        Some(ix.as_ref()),
                         ix.definition.on_error,
                     ));
                 }
@@ -13581,7 +13565,7 @@ impl SqliteConnection {
             }
 
             // Resolve non-UPSERT conflicts in order using statement-level or schema-level ON CONFLICT.
-            for (_, _, label, on_err) in &conflicting_rows {
+            for (_, _, key, on_err) in &conflicting_rows {
                 let eff = resolve_conflict(stmt_conflict, *on_err);
                 match eff {
                     ConflictAction::Ignore => return Ok(RowWriteOutcome::Ignored),
@@ -13589,7 +13573,7 @@ impl SqliteConnection {
                     ConflictAction::Abort | ConflictAction::Fail | ConflictAction::Rollback => {
                         return Err(self.constraint_err(
                             eff,
-                            format!("UNIQUE constraint failed: {label}"),
+                            unique_violation(table, *key),
                         ));
                     }
                 }
@@ -13615,18 +13599,14 @@ impl SqliteConnection {
                 let rid = rowid.expect("rowid table has rowid");
                 if !rowid_guaranteed_new && table_contains_rowid(&self.pager, table.root_page, rid)?
                 {
-                    let col_label = table
-                        .ipk_column
-                        .map(|c| format!("{}.{}", table.name, table.columns[c].name))
-                        .unwrap_or_else(|| format!("{}.rowid", table.name));
-                    let live_row = self.fetch_rowid_row(table, rid, qopts)?;
+                                        let live_row = self.fetch_rowid_row(table, rid, qopts)?;
                     self.delete_conflict_row_for_replace(
                         table,
                         dml,
                         wr_pk_idx,
                         Some(rid),
                         live_row,
-                        &col_label,
+                        None,
                         stmt_conflict,
                         qopts,
                         fire_replace_del_triggers,
@@ -13644,14 +13624,13 @@ impl SqliteConnection {
                     index_contains_prefix(&self.pager, table.root_page, &pk_vals, ki)?
                 {
                     let live_row = decode_without_rowid_full_row(table, &hit_entry, qopts)?;
-                    let label = format!("{}.PRIMARY KEY", table.name);
                     self.delete_conflict_row_for_replace(
                         table,
                         dml,
                         wr_pk_idx,
                         None,
                         live_row,
-                        &label,
+                        Some(pk_idx.as_ref()),
                         stmt_conflict,
                         qopts,
                         fire_replace_del_triggers,
@@ -13691,15 +13670,14 @@ impl SqliteConnection {
                 else {
                     continue;
                 };
-                let label = format!("{}.{}", table.name, ix.name);
-                let eff = resolve_conflict(stmt_conflict, ix.definition.on_error);
+                    let eff = resolve_conflict(stmt_conflict, ix.definition.on_error);
                 match eff {
                     ConflictAction::Ignore => return Ok(RowWriteOutcome::Ignored),
                     ConflictAction::Replace => {}
                     ConflictAction::Abort | ConflictAction::Fail | ConflictAction::Rollback => {
                         return Err(self.constraint_err(
                             eff,
-                            format!("UNIQUE constraint failed: {label}"),
+                            unique_violation(table, Some(ix)),
                         ));
                     }
                 }
@@ -13712,7 +13690,7 @@ impl SqliteConnection {
                             wr_pk_idx,
                             Some(hrid),
                             live_row,
-                            &label,
+                            Some(ix.as_ref()),
                             stmt_conflict,
                             qopts,
                             fire_replace_del_triggers,
@@ -13749,7 +13727,7 @@ impl SqliteConnection {
                                 wr_pk_idx,
                                 None,
                                 live_row,
-                                &label,
+                                Some(ix.as_ref()),
                                 stmt_conflict,
                                 qopts,
                                 fire_replace_del_triggers,
@@ -13769,13 +13747,9 @@ impl SqliteConnection {
                 if !table.without_rowid {
                     let rid = rowid.expect("rowid table has rowid");
                     if table_contains_rowid(&self.pager, table.root_page, rid)? {
-                        let col_label = table
-                            .ipk_column
-                            .map(|c| format!("{}.{}", table.name, table.columns[c].name))
-                            .unwrap_or_else(|| format!("{}.rowid", table.name));
-                        return Err(self.constraint_err(
+                                                return Err(self.constraint_err(
                             ConflictAction::Abort,
-                            format!("UNIQUE constraint failed: {col_label}"),
+                            unique_violation(table, None),
                         ));
                     }
                 } else if let (Some(pk_idx), Some(ref ki)) = (wr_pk_idx, &dml.wr_pk_ki) {
@@ -13787,7 +13761,7 @@ impl SqliteConnection {
                     {
                         return Err(self.constraint_err(
                             ConflictAction::Abort,
-                            format!("UNIQUE constraint failed: {}.PRIMARY KEY", table.name),
+                            unique_violation(table, Some(pk_idx)),
                         ));
                     }
                 }
@@ -13817,7 +13791,7 @@ impl SqliteConnection {
                     if index_contains_prefix(&self.pager, ix.root_page, key_prefix, ki)?.is_some() {
                         return Err(self.constraint_err(
                             ConflictAction::Abort,
-                            format!("UNIQUE constraint failed: {}.{}", table.name, ix.name),
+                            unique_violation(table, Some(ix)),
                         ));
                     }
                 }
@@ -14152,9 +14126,8 @@ impl SqliteConnection {
         Ok(out)
     }
 
-    /// Fast candidate-row lookup for `UPDATE` / `DELETE` when `WHERE` constrains rowid/IPK
-    /// (`=`, `IN`, `BETWEEN`, `<`/`<=`/`>`/`>=`) or an indexed column (`=`).
-    /// Always falls back to `read_all_table_rows` whenever a pushdown is not strictly sound.
+    /// Rows that an `UPDATE`/`DELETE` has to test against its `WHERE` clause, in table order.
+    /// Uses the query planner to avoid reading the whole table where possible.
     #[allow(clippy::too_many_arguments)]
     fn read_candidate_table_rows(
         &self,
@@ -14162,384 +14135,29 @@ impl SqliteConnection {
         table: &TableInfo,
         alias: &str,
         where_clause: Option<&Expr>,
+        with: Option<&xdb_parser::WithClause>,
         params: &QueryParams,
         qopts: &QueryOptions,
         mem: &mut ConnMemGuard,
     ) -> SqliteResult<Vec<(Option<i64>, Vec<SqlValue>)>> {
-        let Some(we) = where_clause else {
-            return self.read_all_table_rows(view, table, mem);
-        };
-        if table.without_rowid {
-            return self.read_all_table_rows(view, table, mem);
-        }
-
-        let mut conjuncts = Vec::new();
-        collect_dml_and_conjuncts(we, &mut conjuncts);
-
-        let reader = view.table(&table.name)?;
-        let stored_cids: Vec<usize> = table
-            .columns
-            .iter()
-            .filter(|c| c.hidden != ColumnHiddenKind::Virtual)
-            .map(|c| c.cid)
-            .collect();
-        let full_stored_identity = !table.has_virtual_columns && stored_cids.len() == table.columns.len();
-        let scan_opts = ScanOptions {
-            columns: Some(stored_cids.iter().map(|&c| ColumnSpec::Cid(c)).collect()),
-            rowid: false,
-        };
-        let virt_plan = if table.has_virtual_columns {
-            Some((
-                generated_eval_order_from_defs(&table.name, &table.definition.columns)?,
-                build_plain_scope_columns(table),
-            ))
-        } else {
-            None
-        };
-        let assemble = |raw: Vec<SqlValue>| -> SqliteResult<Vec<SqlValue>> {
-            let mut full = if full_stored_identity {
-                raw
-            } else {
-                let mut v = vec![SqlValue::Null; table.columns.len()];
-                for (&cid, val) in stored_cids.iter().zip(raw) {
-                    v[cid] = val;
-                }
-                v
-            };
-            if let Some((ref gen_order, ref scope_cols)) = virt_plan {
-                eval_virtual_columns_with_plan(table, gen_order, scope_cols, &mut full, qopts)?;
-            }
-            Ok(full)
-        };
-
-        let no_sub = NoSubqueries;
-        let const_env = EvalEnv::new(qopts, params, &no_sub);
-
-        // 1. Check rowid / IPK point equality, IN-list, or range bounds.
-        let mut rid_lo: Option<i64> = None;
-        let mut rid_hi: Option<i64> = None;
-        let mut rid_empty = false;
-        let mut rid_in: Option<Vec<i64>> = None;
-
-        for conj in &conjuncts {
-            match conj {
-                Expr::Binary {
-                    op, left, right, ..
-                } if matches!(
-                    op,
-                    BinaryOp::Eq | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
-                ) =>
-                {
-                    let side = if is_dml_rowid_ref(left, table, alias) && is_dml_const_expr(right) {
-                        Some((right.as_ref(), *op))
-                    } else if is_dml_rowid_ref(right, table, alias) && is_dml_const_expr(left) {
-                        Some((left.as_ref(), flip_dml_cmp(*op)))
-                    } else {
-                        None
-                    };
-                    if let Some((val_expr, eff_op)) = side {
-                        if let Ok(val) = eval_expr(val_expr, &[], &const_env) {
-                            match eff_op {
-                                BinaryOp::Eq => match coerce_rowid_eq_lookup(&val) {
-                                    RowidEqLookup::Exact(rid) => {
-                                        // Single O(log N) point seek!
-                                        return match reader.get(rid, Some(&scan_opts))? {
-                                            Some(raw) => Ok(vec![(Some(rid), assemble(raw)?)]),
-                                            None => Ok(Vec::new()),
-                                        };
-                                    }
-                                    RowidEqLookup::Impossible => return Ok(Vec::new()),
-                                },
-                                BinaryOp::Ge => {
-                                    if let Some(b) = coerce_rowid_lower_bound(&val, true) {
-                                        match b {
-                                            Some(lo) => rid_lo = Some(rid_lo.map_or(lo, |p| p.max(lo))),
-                                            None => rid_empty = true,
-                                        }
-                                    }
-                                }
-                                BinaryOp::Gt => {
-                                    if let Some(b) = coerce_rowid_lower_bound(&val, false) {
-                                        match b {
-                                            Some(lo) => rid_lo = Some(rid_lo.map_or(lo, |p| p.max(lo))),
-                                            None => rid_empty = true,
-                                        }
-                                    }
-                                }
-                                BinaryOp::Le => {
-                                    if let Some(b) = coerce_rowid_upper_bound(&val, true) {
-                                        match b {
-                                            Some(hi) => rid_hi = Some(rid_hi.map_or(hi, |p| p.min(hi))),
-                                            None => rid_empty = true,
-                                        }
-                                    }
-                                }
-                                BinaryOp::Lt => {
-                                    if let Some(b) = coerce_rowid_upper_bound(&val, false) {
-                                        match b {
-                                            Some(hi) => rid_hi = Some(rid_hi.map_or(hi, |p| p.min(hi))),
-                                            None => rid_empty = true,
-                                        }
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-                Expr::Between {
-                    not: false,
-                    operand,
-                    low,
-                    high,
-                    ..
-                } if is_dml_rowid_ref(operand, table, alias)
-                    && is_dml_const_expr(low)
-                    && is_dml_const_expr(high) =>
-                {
-                    if let (Ok(lv), Ok(hv)) = (
-                        eval_expr(low, &[], &const_env),
-                        eval_expr(high, &[], &const_env),
-                    ) {
-                        if let Some(b) = coerce_rowid_lower_bound(&lv, true) {
-                            match b {
-                                Some(lo) => rid_lo = Some(rid_lo.map_or(lo, |p| p.max(lo))),
-                                None => rid_empty = true,
-                            }
-                        }
-                        if let Some(b) = coerce_rowid_upper_bound(&hv, true) {
-                            match b {
-                                Some(hi) => rid_hi = Some(rid_hi.map_or(hi, |p| p.min(hi))),
-                                None => rid_empty = true,
-                            }
-                        }
-                    }
-                }
-                Expr::InList {
-                    not: false,
-                    operand,
-                    items,
-                    ..
-                } if rid_in.is_none()
-                    && is_dml_rowid_ref(operand, table, alias)
-                    && !items.is_empty()
-                    && items.iter().all(is_dml_const_expr) =>
-                {
-                    let mut vals = Vec::with_capacity(items.len());
-                    let mut ok = true;
-                    for it in items {
-                        match eval_expr(it, &[], &const_env) {
-                            Ok(v) => {
-                                if let RowidEqLookup::Exact(rid) = coerce_rowid_eq_lookup(&v) {
-                                    vals.push(rid);
-                                }
-                            }
-                            Err(_) => {
-                                ok = false;
-                                break;
-                            }
-                        }
-                    }
-                    if ok {
-                        vals.sort_unstable();
-                        vals.dedup();
-                        rid_in = Some(vals);
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        if rid_empty {
-            return Ok(Vec::new());
-        }
-        if let Some(rids) = rid_in {
-            let mut rcur = reader.cursor(Some(&scan_opts))?;
-            let mut out = Vec::with_capacity(rids.len().min(256));
-            for rid in rids {
-                if let Some(lo) = rid_lo {
-                    if rid < lo {
-                        continue;
-                    }
-                }
-                if let Some(hi) = rid_hi {
-                    if rid > hi {
-                        continue;
-                    }
-                }
-                if rcur.seek(rid)? == SeekResult::Exact {
-                    let row = assemble(rcur.row()?)?;
+        if let Some(where_expr) = where_clause {
+            let catalog = crate::sql::live_catalog_for(view, qopts);
+            let planner = CatalogSubqueryRunner::with_ctes(&catalog, qopts, params, with)?;
+            let outer: Vec<EvalScope<'_>> =
+                self.trigger_ctx.iter().map(|c| c.as_eval_scope()).collect();
+            if let Some(found) =
+                planner.candidate_rows(&table.name, alias, where_expr, &outer)?
+            {
+                let mut rows = Vec::with_capacity(found.len());
+                for r in found {
                     if mem.meter.is_some() {
-                        mem.reserve(estimate_sql_row_bytes(&row))?;
+                        mem.reserve(estimate_sql_row_bytes(&r.values))?;
                     }
-                    out.push((Some(rid), row));
+                    rows.push((r.rowid, r.values));
                 }
-            }
-            return Ok(out);
-        }
-        if rid_lo.is_some() || rid_hi.is_some() {
-            if let (Some(lo), Some(hi)) = (rid_lo, rid_hi) {
-                if lo > hi {
-                    return Ok(Vec::new());
-                }
-                if lo == hi {
-                    return match reader.get(lo, Some(&scan_opts))? {
-                        Some(raw) => {
-                            let row = assemble(raw)?;
-                            if mem.meter.is_some() {
-                                mem.reserve(estimate_sql_row_bytes(&row))?;
-                            }
-                            Ok(vec![(Some(lo), row)])
-                        }
-                        None => Ok(Vec::new()),
-                    };
-                }
-            }
-            let mut rcur = reader.cursor(Some(&scan_opts))?;
-            let positioned = if let Some(lo) = rid_lo {
-                rcur.seek(lo)? != SeekResult::Eof
-            } else {
-                rcur.next()?
-            };
-            let mut out = Vec::new();
-            if positioned {
-                loop {
-                    let rid = rcur.rowid()?;
-                    if let Some(hi) = rid_hi {
-                        if rid > hi {
-                            break;
-                        }
-                    }
-                    let row = assemble(rcur.row()?)?;
-                    if mem.meter.is_some() {
-                        mem.reserve(estimate_sql_row_bytes(&row))?;
-                    }
-                    out.push((Some(rid), row));
-                    if !rcur.next()? {
-                        break;
-                    }
-                }
-            }
-            return Ok(out);
-        }
-
-        // 2. Check non-partial secondary index equality on first key column (`col = <const>`).
-        for ix in &table.indexes {
-            if ix.without_rowid_primary_key || ix.partial || ix.key_count == 0 {
-                continue;
-            }
-            let first_ic = &ix.columns[0];
-            if first_ic.cid < 0 {
-                continue;
-            }
-            let cid = first_ic.cid as usize;
-            let col_meta = &table.columns[cid];
-            for conj in &conjuncts {
-                let Expr::Binary {
-                    op: BinaryOp::Eq,
-                    left,
-                    right,
-                    ..
-                } = conj
-                else {
-                    continue;
-                };
-                let matched = if is_dml_table_col_ref(left, table, alias, cid)
-                    && is_dml_const_expr(right)
-                {
-                    Some((right.as_ref(), true))
-                } else if is_dml_table_col_ref(right, table, alias, cid) && is_dml_const_expr(left)
-                {
-                    Some((left.as_ref(), false))
-                } else {
-                    None
-                };
-                let Some((val_expr, col_on_left)) = matched else {
-                    continue;
-                };
-                // Verify effective collation and affinity match the index column!
-                let val_aff = expr_affinity(val_expr, &[]);
-                if comparison_affinity(Some(col_meta.affinity), val_aff) != col_meta.affinity {
-                    continue;
-                }
-                let val_coll = expr_collation(val_expr, &[]);
-                let col_op_coll = Some(OperandCollation {
-                    name: Some(&col_meta.collation),
-                    explicit: false,
-                });
-                let eff_coll = if col_on_left {
-                    comparison_collation_name(col_op_coll, val_coll.as_operand())
-                } else {
-                    comparison_collation_name(val_coll.as_operand(), col_op_coll)
-                }
-                .unwrap_or("BINARY");
-                if !first_ic.collation.eq_ignore_ascii_case(eff_coll) {
-                    continue;
-                }
-                let Ok(raw_val) = eval_expr(val_expr, &[], &const_env) else {
-                    continue;
-                };
-                if raw_val.is_null() {
-                    return Ok(Vec::new());
-                }
-                let target_val = apply_affinity(raw_val, col_meta.affinity);
-                let Ok(idx_reader) = view.index(&ix.name) else {
-                    continue;
-                };
-                let Ok(ki) = idx_reader.key_info(Some(&qopts.collations)) else {
-                    continue;
-                };
-                let prefix = [target_val];
-                let Ok(mut sk) = SearchKey::new(ki.clone(), &prefix, 1) else {
-                    continue;
-                };
-                let mut icur = idx_reader.cursor()?;
-                if !icur.seek_key(&mut sk, SeekOp::Ge)? {
-                    return Ok(Vec::new());
-                }
-                let mut rids_mem = ConnMemGuard::new(&self.pager);
-                let mut rids = Vec::new();
-                loop {
-                    let entry = icur.row()?;
-                    if entry.len() < 2 {
-                        break;
-                    }
-                    let coll = ki.collations[0].as_ref();
-                    if mem_compare(&entry[0], &prefix[0], coll) != std::cmp::Ordering::Equal {
-                        break;
-                    }
-                    if let Some(rid) = entry.last().and_then(SqlValue::as_i64) {
-                        if rids_mem.meter.is_some() {
-                            rids_mem.reserve(8)?;
-                        }
-                        rids.push(rid);
-                    } else {
-                        // Unexpected non-integer rowid tail -> fall back safely.
-                        drop(rids);
-                        drop(rids_mem);
-                        return self.read_all_table_rows(view, table, mem);
-                    }
-                    if !icur.next()? {
-                        break;
-                    }
-                }
-                rids.sort_unstable();
-                rids.dedup();
-                let mut rcur = reader.cursor(Some(&scan_opts))?;
-                let mut out = Vec::with_capacity(rids.len().min(256));
-                for rid in rids {
-                    if rcur.seek(rid)? == SeekResult::Exact {
-                        let row = assemble(rcur.row()?)?;
-                        if mem.meter.is_some() {
-                            mem.reserve(estimate_sql_row_bytes(&row))?;
-                        }
-                        out.push((Some(rid), row));
-                    }
-                }
-                return Ok(out);
+                return Ok(rows);
             }
         }
-
         self.read_all_table_rows(view, table, mem)
     }
 
@@ -14919,12 +14537,7 @@ impl SqliteConnection {
                 None => return Ok(self.empty_exec_result()),
             };
             if qres.columns.len() != target_cids.len() {
-                return Err(SqliteError::Sql(format!(
-                    "table {} has {} columns but {} values were supplied",
-                    vinfo.name,
-                    target_cids.len(),
-                    qres.columns.len()
-                )));
+                return Err(value_count_error(stmt, &vinfo.name, target_cids.len(), qres.columns.len()));
             }
             for r in &qres.rows {
                 rows_mem.reserve(estimate_sql_row_bytes(r))?;
@@ -15631,11 +15244,6 @@ impl SqliteConnection {
             {
                 continue;
             }
-            if self.active_triggers.len() >= MAX_TRIGGER_DEPTH {
-                return Err(SqliteError::Sql(
-                    "too many levels of trigger recursion".to_string(),
-                ));
-            }
             if !self.pager.is_noop_meter() {
                 self.pager.meter().charge_steps(1)?;
             }
@@ -15649,11 +15257,11 @@ impl SqliteConnection {
             self.trigger_ignore_signaled = false;
             self.active_conflict_override = prev_conflict.or(outer_conflict);
 
-            let step_outcome: SqliteResult<TriggerOutcome> = (|| {
+            let step_outcome = self.nested(|conn| {
                 // Evaluate optional `WHEN` expression against `OLD.*`/`NEW.*`.
                 if let Some(ref when_expr) = tr.when {
-                    let qopts = self.query_options(dialect);
-                    let view = self.live_view()?;
+                    let qopts = conn.query_options(dialect);
+                    let view = conn.live_view()?;
                     let catalog = crate::sql::live_catalog_for(&view, &qopts);
                     let sub_runner = CatalogSubqueryRunner::new(&catalog, &qopts, &empty_params);
                     let env = EvalEnv::new(&qopts, &empty_params, &sub_runner);
@@ -15669,18 +15277,18 @@ impl SqliteConnection {
                             }
                         }
                         Err(e) => {
-                            return self.handle_trigger_sql_err(e);
+                            return conn.handle_trigger_sql_err(e);
                         }
                     }
                 }
 
                 // Execute trigger body steps in order.
                 for step in &tr.body {
-                    self.trigger_ignore_signaled = false;
+                    conn.trigger_ignore_signaled = false;
                     match step {
                         TriggerStep::Select(sel) => {
-                            let qopts = self.query_options(dialect);
-                            let view = self.live_view()?;
+                            let qopts = conn.query_options(dialect);
+                            let view = conn.live_view()?;
                             let catalog = crate::sql::live_catalog_for(&view, &qopts);
                             let scope = [row_ctx.as_eval_scope()];
                             let res = execute_select_stmt_with_scopes(
@@ -15692,33 +15300,33 @@ impl SqliteConnection {
                             );
                             drop(view);
                             if let Err(e) = res {
-                                if self.handle_trigger_sql_err(e)? == TriggerOutcome::Ignore {
+                                if conn.handle_trigger_sql_err(e)? == TriggerOutcome::Ignore {
                                     return Ok(TriggerOutcome::Ignore);
                                 }
                             }
                         }
                         TriggerStep::Insert(ins) => {
-                            self.exec_insert(ins, &empty_params, dialect)?;
-                            if self.trigger_ignore_signaled {
+                            conn.exec_insert(ins, &empty_params, dialect)?;
+                            if conn.trigger_ignore_signaled {
                                 return Ok(TriggerOutcome::Ignore);
                             }
                         }
                         TriggerStep::Update(upd) => {
-                            self.exec_update(upd, &empty_params, dialect)?;
-                            if self.trigger_ignore_signaled {
+                            conn.exec_update(upd, &empty_params, dialect)?;
+                            if conn.trigger_ignore_signaled {
                                 return Ok(TriggerOutcome::Ignore);
                             }
                         }
                         TriggerStep::Delete(del) => {
-                            self.exec_delete(del, &empty_params, dialect)?;
-                            if self.trigger_ignore_signaled {
+                            conn.exec_delete(del, &empty_params, dialect)?;
+                            if conn.trigger_ignore_signaled {
                                 return Ok(TriggerOutcome::Ignore);
                             }
                         }
                     }
                 }
                 Ok(TriggerOutcome::Continue)
-            })();
+            });
 
             self.active_triggers.pop();
             self.trigger_ctx = prev_ctx;
@@ -16005,11 +15613,6 @@ impl SqliteConnection {
         if !self.foreign_keys {
             return Ok(());
         }
-        if self.fk_cascade_depth >= MAX_FK_CASCADE_DEPTH {
-            return Err(SqliteError::Sql(
-                "too many levels of foreign key recursion".to_string(),
-            ));
-        }
         let incoming: Vec<(String, xdb_parser::ForeignKeyDefinition)> = {
             let schema = self.schema_arc()?;
             incoming_fks_for(&schema, &parent.name)
@@ -16109,11 +15712,6 @@ impl SqliteConnection {
     ) -> SqliteResult<()> {
         if !self.foreign_keys {
             return Ok(());
-        }
-        if self.fk_cascade_depth >= MAX_FK_CASCADE_DEPTH {
-            return Err(SqliteError::Sql(
-                "too many levels of foreign key recursion".to_string(),
-            ));
         }
         let incoming: Vec<(String, xdb_parser::ForeignKeyDefinition)> = {
             let schema = self.schema_arc()?;
@@ -16504,12 +16102,11 @@ impl SqliteConnection {
         dialect: Dialect,
     ) -> SqliteResult<()> {
         let tname = child.name.replace('"', "\"\"");
-        self.fk_cascade_depth += 1;
         let prev_changes = self.changes;
         let prev_last_rid = self.last_insert_rowid;
         let prev_tctx = self.trigger_ctx.take();
         let prev_conflict = self.active_conflict_override.take();
-        let res: SqliteResult<()> = (|| {
+        let res = self.nested(|conn| {
             for (rid, row) in matches {
                 let mut pvals = Vec::new();
                 let where_sql =
@@ -16519,12 +16116,11 @@ impl SqliteConnection {
                     .map_err(|e| SqliteError::Sql(e.to_string()))?;
                 if let Statement::Delete(del) = parsed {
                     let qp = QueryParams::positional(pvals);
-                    let _ = self.exec_delete(&del, &qp, dialect)?;
+                    let _ = conn.exec_delete(&del, &qp, dialect)?;
                 }
             }
             Ok(())
-        })();
-        self.fk_cascade_depth -= 1;
+        });
         self.changes = prev_changes;
         self.last_insert_rowid = prev_last_rid;
         self.trigger_ctx = prev_tctx;
@@ -16548,12 +16144,11 @@ impl SqliteConnection {
         }
         let set_sql = set_parts.join(", ");
         let where_param_start = fk_from_cids.len() + 1;
-        self.fk_cascade_depth += 1;
         let prev_changes = self.changes;
         let prev_last_rid = self.last_insert_rowid;
         let prev_tctx = self.trigger_ctx.take();
         let prev_conflict = self.active_conflict_override.take();
-        let res: SqliteResult<()> = (|| {
+        let res = self.nested(|conn| {
             for (rid, row) in matches {
                 let mut pvals = new_vals.to_vec();
                 let where_sql = Self::build_fk_row_where_clause(
@@ -16568,12 +16163,11 @@ impl SqliteConnection {
                     .map_err(|e| SqliteError::Sql(e.to_string()))?;
                 if let Statement::Update(upd) = parsed {
                     let qp = QueryParams::positional(pvals);
-                    let _ = self.exec_update(&upd, &qp, dialect)?;
+                    let _ = conn.exec_update(&upd, &qp, dialect)?;
                 }
             }
             Ok(())
-        })();
-        self.fk_cascade_depth -= 1;
+        });
         self.changes = prev_changes;
         self.last_insert_rowid = prev_last_rid;
         self.trigger_ctx = prev_tctx;
@@ -17481,10 +17075,7 @@ impl SqliteConnection {
                                 if let SelectBody::Values(ref vals) = sel.body {
                                     for vrow in &vals.rows {
                                         if vrow.items.len() != expected_cols {
-                                            return Err(wrap_err(SqliteError::Sql(format!(
-                                                "table {tname} has {expected_cols} columns but {} values were supplied",
-                                                vrow.items.len()
-                                            ))));
+                                            return Err(wrap_err(value_count_error(ins, tname, expected_cols, vrow.items.len())));
                                         }
                                         for item in &vrow.items {
                                             validate_dml_expr_with_catalog(
@@ -17504,10 +17095,7 @@ impl SqliteConnection {
                                 )
                                 .map_err(wrap_err)?;
                                 if cols.len() != expected_cols {
-                                    return Err(wrap_err(SqliteError::Sql(format!(
-                                        "table {tname} has {expected_cols} columns but {} values were supplied",
-                                        cols.len()
-                                    ))));
+                                    return Err(wrap_err(value_count_error(ins, tname, expected_cols, cols.len())));
                                 }
                             }
                         }
@@ -18898,21 +18486,6 @@ fn is_dml_rowid_ref(expr: &Expr, table: &TableInfo, alias: &str) -> bool {
             .any(|col| col.name.eq_ignore_ascii_case(cname))
 }
 
-fn is_dml_table_col_ref(expr: &Expr, table: &TableInfo, alias: &str, cid: usize) -> bool {
-    let Expr::Column(c) = expr else {
-        return false;
-    };
-    if c.schema.is_some() {
-        return false;
-    }
-    if let Some(ref tbl) = c.table {
-        if !tbl.name.eq_ignore_ascii_case(alias) {
-            return false;
-        }
-    }
-    c.column.name.eq_ignore_ascii_case(&table.columns[cid].name)
-}
-
 fn expr_has_subquery_or_intable(expr: &Expr) -> bool {
     match expr {
         Expr::Subquery { .. }
@@ -19885,7 +19458,7 @@ fn validate_single_table_expr_columns(
                         "rowid" | "_rowid_" | "oid"
                     ));
             if !exists {
-                return Err(SqliteError::Sql(format!("no such column: {name}")));
+                return Err(SqliteError::Sql(xdb_sql::no_such_column(&c.column)));
             }
         }
         _ => {}
@@ -20246,168 +19819,6 @@ fn outermost_collate(e: &Expr) -> Option<&str> {
     }
 }
 
-fn expr_structural_eq_ci(a: &Expr, b: &Expr) -> bool {
-    match (a, b) {
-        (
-            Expr::Collate {
-                operand: oa,
-                collation: ca,
-                ..
-            },
-            Expr::Collate {
-                operand: ob,
-                collation: cb,
-                ..
-            },
-        ) => ca.name.eq_ignore_ascii_case(&cb.name) && expr_structural_eq_ci(oa, ob),
-        (Expr::Column(ca), Expr::Column(cb)) => {
-            ca.column.name.eq_ignore_ascii_case(&cb.column.name)
-        }
-        (Expr::Number(na), Expr::Number(nb)) => na.text == nb.text,
-        (Expr::String(sa), Expr::String(sb)) => sa.value == sb.value,
-        (Expr::Blob(ba), Expr::Blob(bb)) => ba.value == bb.value,
-        (Expr::Null { .. }, Expr::Null { .. }) => true,
-        (Expr::Boolean { value: va, .. }, Expr::Boolean { value: vb, .. }) => va == vb,
-        (
-            Expr::Unary {
-                op: oa,
-                operand: xa,
-                ..
-            },
-            Expr::Unary {
-                op: ob,
-                operand: xb,
-                ..
-            },
-        ) => oa == ob && expr_structural_eq_ci(xa, xb),
-        (
-            Expr::IsNull {
-                not: na,
-                operand: xa,
-                ..
-            },
-            Expr::IsNull {
-                not: nb,
-                operand: xb,
-                ..
-            },
-        ) => na == nb && expr_structural_eq_ci(xa, xb),
-        (
-            Expr::Binary {
-                op: oa,
-                left: la,
-                right: ra,
-                ..
-            },
-            Expr::Binary {
-                op: ob,
-                left: lb,
-                right: rb,
-                ..
-            },
-        ) => oa == ob && expr_structural_eq_ci(la, lb) && expr_structural_eq_ci(ra, rb),
-        (
-            Expr::Between {
-                not: na,
-                operand: oa,
-                low: la,
-                high: ha,
-                ..
-            },
-            Expr::Between {
-                not: nb,
-                operand: ob,
-                low: lb,
-                high: hb,
-                ..
-            },
-        ) => {
-            na == nb
-                && expr_structural_eq_ci(oa, ob)
-                && expr_structural_eq_ci(la, lb)
-                && expr_structural_eq_ci(ha, hb)
-        }
-        (
-            Expr::InList {
-                not: na,
-                operand: oa,
-                items: ia,
-                ..
-            },
-            Expr::InList {
-                not: nb,
-                operand: ob,
-                items: ib,
-                ..
-            },
-        ) => {
-            na == nb
-                && ia.len() == ib.len()
-                && expr_structural_eq_ci(oa, ob)
-                && ia
-                    .iter()
-                    .zip(ib)
-                    .all(|(x, y)| expr_structural_eq_ci(x, y))
-        }
-        (
-            Expr::Like {
-                op: oa,
-                not: na,
-                left: la,
-                right: ra,
-                escape: ea,
-                ..
-            },
-            Expr::Like {
-                op: ob,
-                not: nb,
-                left: lb,
-                right: rb,
-                escape: eb,
-                ..
-            },
-        ) => {
-            oa == ob
-                && na == nb
-                && expr_structural_eq_ci(la, lb)
-                && expr_structural_eq_ci(ra, rb)
-                && match (ea, eb) {
-                    (None, None) => true,
-                    (Some(x), Some(y)) => expr_structural_eq_ci(x, y),
-                    _ => false,
-                }
-        }
-        (Expr::Function(fa), Expr::Function(fb)) => {
-            fa.name.name.eq_ignore_ascii_case(&fb.name.name)
-                && fa.star == fb.star
-                && fa.quantifier == fb.quantifier
-                && fa.args.len() == fb.args.len()
-                && fa
-                    .args
-                    .iter()
-                    .zip(&fb.args)
-                    .all(|(x, y)| expr_structural_eq_ci(x, y))
-        }
-        (
-            Expr::Cast {
-                operand: oa,
-                type_name: ta,
-                ..
-            },
-            Expr::Cast {
-                operand: ob,
-                type_name: tb,
-                ..
-            },
-        ) => {
-            expr_structural_eq_ci(oa, ob)
-                && ta.as_ref().map(|t| t.text.to_ascii_uppercase())
-                    == tb.as_ref().map(|t| t.text.to_ascii_uppercase())
-        }
-        _ => false,
-    }
-}
-
 fn validate_expr_columns_exist(expr: &Expr, table: &TableInfo) -> SqliteResult<()> {
     if let Expr::Column(c) = expr {
         let name = &c.column.name;
@@ -20420,7 +19831,7 @@ fn validate_expr_columns_exist(expr: &Expr, table: &TableInfo) -> SqliteResult<(
                     || name.eq_ignore_ascii_case("_rowid_")
                     || name.eq_ignore_ascii_case("oid")));
         if !exists {
-            return Err(SqliteError::Sql(format!("no such column: {name}")));
+            return Err(SqliteError::Sql(xdb_sql::no_such_column(&c.column)));
         }
     }
     for ch in xdb_parser::expr_children(expr) {
@@ -20585,10 +19996,14 @@ fn validate_upsert_targets(
     Ok(())
 }
 
+/// An existing row that a new row collides with: its rowid, its values, the key, and that key's
+/// own `ON CONFLICT` action.
+type RowConflict<'a> = (Option<i64>, Vec<SqlValue>, ConflictKey<'a>, OnError);
+
 fn upsert_target_matches(
     table: &TableInfo,
     up: &xdb_parser::UpsertClause,
-    conflicts: &[(Option<i64>, Vec<SqlValue>, String, OnError)],
+    conflicts: &[RowConflict<'_>],
 ) -> Option<usize> {
     if conflicts.is_empty() {
         return None;
@@ -20599,28 +20014,10 @@ fn upsert_target_matches(
     if target.is_empty() {
         return None;
     }
-    for (idx, (_, _, label, _)) in conflicts.iter().enumerate() {
-        if upsert_target_matches_ipk(table, target) {
-            let pk_label = table
-                .ipk_column
-                .map(|ipk| format!("{}.{}", table.name, table.columns[ipk].name))
-                .unwrap_or_else(|| format!("{}.rowid", table.name));
-            if label.eq_ignore_ascii_case(&pk_label) {
-                return Some(idx);
-            }
-        }
-        for ix in &table.indexes {
-            if !upsert_target_matches_index(target, up.target_where.as_ref(), ix) {
-                continue;
-            }
-            let label_matches = label.eq_ignore_ascii_case(&format!("{}.{}", table.name, ix.name))
-                || (ix.without_rowid_primary_key && label.ends_with("PRIMARY KEY"));
-            if label_matches {
-                return Some(idx);
-            }
-        }
-    }
-    None
+    conflicts.iter().position(|(_, _, key, _)| match key {
+        None => upsert_target_matches_ipk(table, target),
+        Some(ix) => upsert_target_matches_index(target, up.target_where.as_ref(), ix),
+    })
 }
 
 fn validate_returning_expr(expr: &Expr, table: &TableInfo) -> SqliteResult<()> {
@@ -20708,7 +20105,7 @@ fn validate_returning_expr(expr: &Expr, table: &TableInfo) -> SqliteResult<()> {
                         "rowid" | "_rowid_" | "oid"
                     ));
             if !exists {
-                return Err(SqliteError::Sql(format!("no such column: {name}")));
+                return Err(SqliteError::Sql(xdb_sql::no_such_column(&c.column)));
             }
         }
         _ => {}

@@ -13,6 +13,7 @@ use crate::errors::{SqliteError, SqliteResult};
 use crate::format::{
     empty_database_info, is_ptrmap_page, overflow_page_count, ptrmap_entry_offset, ptrmap_page_for,
     read_u32_be, validate_database_header, BtreePageType, DatabaseInfo, PtrmapType,
+    BTREE_MAX_DEPTH,
 };
 use crate::page_source::PageSource;
 
@@ -121,6 +122,21 @@ impl Btree {
         let pager = Pager::new(source, info, cache_pages, options.meter);
         pager.prime_shared(1, page1)?;
         Ok(Self { info, pager })
+    }
+
+    /// Rough number of entries under `root`, from the fan-out along the middle of the tree.
+    pub(crate) fn estimate_entries(&self, root: u32) -> Option<u64> {
+        let mut est = 1u64;
+        let mut pgno = root;
+        for _ in 0..BTREE_MAX_DEPTH {
+            let page = self.pager.get_btree_page(pgno, "b-tree page").ok()?;
+            if page.is_leaf {
+                return Some(est.saturating_mul(page.n_cell as u64));
+            }
+            est = est.saturating_mul(page.n_cell as u64 + 1);
+            pgno = page.child_at(page.n_cell / 2).ok()?;
+        }
+        None
     }
 
     #[inline]

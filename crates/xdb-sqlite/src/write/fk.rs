@@ -17,9 +17,6 @@ use crate::sql::VirtualColumnPlan;
 use crate::write::btree::table_get_record_fields;
 use crate::write::pager::WritePager;
 
-/// Maximum cascade recursion depth for `ON DELETE`/`ON UPDATE` foreign key actions.
-pub(crate) const MAX_FK_CASCADE_DEPTH: usize = 256;
-
 struct FkMemGuard<'a> {
     meter: Option<&'a dyn Meter>,
     reserved: u64,

@@ -1,0 +1,245 @@
+//! Scans that deliver rows already sorted, so `WHERE ... ORDER BY ... LIMIT n` can stop early.
+//!
+//! The table is walked by rowid, or an index by the column after its fixed leading ones:
+//! `(user_id, created)` yields one user's rows by `created`, and `(user_id)` by rowid.
+
+use xdb_core::value::{mem_compare, BuiltinCollation, Collation, TextEncoding};
+use xdb_core::{Meter, SqlValue};
+use xdb_sql::{Bound, RowOrder, SqlResult, TableScanHint};
+
+use crate::access::SearchKey;
+use crate::btree::{SeekOp, SeekResult};
+use crate::database::{RowCursor, TableReader};
+use crate::errors::SqliteError;
+use crate::sql::{bound_to_int, map_sqlite_err, SqliteSqlCatalog};
+
+/// Called with each row and its cursor; `false` ends the scan.
+type OnRow<'a> = dyn FnMut(i64, &mut RowCursor) -> SqlResult<bool> + 'a;
+
+/// Inclusive integer range equivalent to the bounds, or `None` if one is not an integer.
+fn rowid_span(low: &Bound, high: &Bound) -> Option<(i64, i64)> {
+    const EMPTY: (i64, i64) = (1, 0);
+    let lo = match low {
+        Bound::Unbounded => i64::MIN,
+        Bound::Included(v) => bound_to_int(v)?,
+        Bound::Excluded(v) => match bound_to_int(v)?.checked_add(1) {
+            Some(n) => n,
+            None => return Some(EMPTY),
+        },
+    };
+    let hi = match high {
+        Bound::Unbounded => i64::MAX,
+        Bound::Included(v) => bound_to_int(v)?,
+        Bound::Excluded(v) => match bound_to_int(v)?.checked_sub(1) {
+            Some(n) => n,
+            None => return Some(EMPTY),
+        },
+    };
+    Some((lo, hi))
+}
+
+impl SqliteSqlCatalog<'_> {
+    /// Visit the rows selected by `hint` in the given order. Returns `false`, having visited
+    /// nothing, if no single walk of the table or of the hint's index produces that order.
+    pub(crate) fn walk_in_order(
+        &self,
+        reader: &TableReader,
+        hint: &TableScanHint,
+        order: &RowOrder<'_>,
+        stored_cids: &[usize],
+        meter: Option<&dyn Meter>,
+        on_row: &mut OnRow<'_>,
+    ) -> SqlResult<bool> {
+        let info = reader.info();
+        if info.without_rowid {
+            return Ok(false);
+        }
+        let by_rowid = order.column.is_none() || order.column == info.ipk_column;
+        // An indexed range never includes NULL, which sorts below every other value.
+        let above_null = Bound::Excluded(SqlValue::Null);
+        let (index_name, prefix, low, high) = match hint {
+            TableScanHint::FullScan if by_rowid => {
+                self.walk_rowids(reader, (i64::MIN, i64::MAX), order.desc, stored_cids, meter, on_row)?;
+                return Ok(true);
+            }
+            TableScanHint::RowidRange { low, high } if by_rowid => {
+                let Some(span) = rowid_span(low, high) else {
+                    return Ok(false);
+                };
+                self.walk_rowids(reader, span, order.desc, stored_cids, meter, on_row)?;
+                return Ok(true);
+            }
+            TableScanHint::IndexEq { index_name, values } => {
+                (index_name, values.as_slice(), &Bound::Unbounded, &Bound::Unbounded)
+            }
+            TableScanHint::IndexRange {
+                index_name,
+                low,
+                high,
+            } => {
+                let low = match low {
+                    Bound::Unbounded => &above_null,
+                    b => b,
+                };
+                (index_name, &[] as &[SqlValue], low, high)
+            }
+            _ => return Ok(false),
+        };
+
+        let Ok(idx_reader) = self.db.index(index_name) else {
+            return Ok(false);
+        };
+        let idx = idx_reader.info();
+        let n = prefix.len();
+        if idx.without_rowid_primary_key || idx.partial || n > idx.key_count {
+            return Ok(false);
+        }
+        // Column `n` of the index has to be the one to sort by. After the last key column comes
+        // the rowid, always ascending.
+        let index_desc = if n < idx.key_count {
+            let col = &idx.columns[n];
+            let sorted_by = usize::try_from(col.cid).ok();
+            if sorted_by.is_none()
+                || sorted_by != order.column
+                || !col.collation.eq_ignore_ascii_case(order.collation)
+            {
+                return Ok(false);
+            }
+            col.desc
+        } else if by_rowid && n > 0 {
+            false
+        } else {
+            return Ok(false);
+        };
+        let Ok(key_info) = idx_reader.key_info(Some(&self.options.collations)) else {
+            return Ok(false);
+        };
+        let mut entries = idx_reader.cursor().map_err(map_sqlite_err)?;
+        let rowid_col = idx.key_count;
+        if entries.width() != rowid_col + 1 {
+            return Ok(false);
+        }
+        let utf16_binary = (key_info.encoding != TextEncoding::Utf8)
+            .then(|| Collation::builtin(BuiltinCollation::Binary, key_info.encoding));
+        let coll = |i: usize| {
+            key_info
+                .collations
+                .get(i)
+                .and_then(|c| c.as_ref())
+                .or(utf16_binary.as_ref())
+        };
+
+        // Bound where the walk starts, and the one that ends it.
+        let (first, last) = if order.desc { (high, low) } else { (low, high) };
+        let backward = order.desc != index_desc;
+        let mut key = prefix.to_vec();
+        let inclusive = match first {
+            Bound::Unbounded => true,
+            Bound::Included(v) => {
+                key.push(v.clone());
+                true
+            }
+            Bound::Excluded(v) => {
+                key.push(v.clone());
+                false
+            }
+        };
+        let mut more = if key.is_empty() {
+            if backward {
+                entries.last()
+            } else {
+                entries.next()
+            }
+        } else {
+            // The second value decides how an entry that starts with `key` compares to it.
+            let (op, rc) = match (backward, inclusive) {
+                (false, true) => (SeekOp::Ge, 1),
+                (false, false) => (SeekOp::Gt, -1),
+                (true, true) => (SeekOp::Le, -1),
+                (true, false) => (SeekOp::Lt, 1),
+            };
+            let Ok(mut search) = SearchKey::new(key_info.clone(), &key, rc) else {
+                return Ok(false);
+            };
+            entries.seek_key(&mut search, op)
+        }
+        .map_err(map_sqlite_err)?;
+
+        let mut rows = reader.cursor_cids(stored_cids).map_err(map_sqlite_err)?;
+        while more {
+            if let Some(m) = meter {
+                m.charge_steps(1)?;
+            }
+            for (i, want) in prefix.iter().enumerate() {
+                let v = entries.value(i).map_err(map_sqlite_err)?;
+                if mem_compare(&v, want, coll(i)).is_ne() {
+                    return Ok(true);
+                }
+            }
+            if let Bound::Included(end) | Bound::Excluded(end) = last {
+                let v = entries.value(n).map_err(map_sqlite_err)?;
+                let mut past = mem_compare(&v, end, coll(n));
+                if order.desc {
+                    past = past.reverse();
+                }
+                if past.is_gt() || (past.is_eq() && matches!(last, Bound::Excluded(_))) {
+                    break;
+                }
+            }
+            let rowid = entries.value(rowid_col).map_err(map_sqlite_err)?;
+            let Some(rowid) = rowid.as_i64() else {
+                return Err(map_sqlite_err(SqliteError::corrupt(
+                    "index entry without a rowid",
+                )));
+            };
+            if rows.seek(rowid).map_err(map_sqlite_err)? == SeekResult::Exact
+                && !on_row(rowid, &mut rows)?
+            {
+                break;
+            }
+            more = if backward {
+                entries.prev()
+            } else {
+                entries.next()
+            }
+            .map_err(map_sqlite_err)?;
+        }
+        Ok(true)
+    }
+
+    fn walk_rowids(
+        &self,
+        reader: &TableReader,
+        (low, high): (i64, i64),
+        desc: bool,
+        stored_cids: &[usize],
+        meter: Option<&dyn Meter>,
+        on_row: &mut OnRow<'_>,
+    ) -> SqlResult<()> {
+        if low > high {
+            return Ok(());
+        }
+        let mut rows = reader.cursor_cids(stored_cids).map_err(map_sqlite_err)?;
+        let mut more = if desc {
+            match rows.seek(high).map_err(map_sqlite_err)? {
+                SeekResult::Exact => Ok(true),
+                SeekResult::After => rows.prev(),
+                SeekResult::Eof => rows.last(),
+            }
+        } else {
+            rows.seek(low).map(|found| found != SeekResult::Eof)
+        }
+        .map_err(map_sqlite_err)?;
+        while more {
+            if let Some(m) = meter {
+                m.charge_steps(1)?;
+            }
+            let rowid = rows.rowid().map_err(map_sqlite_err)?;
+            if rowid < low || rowid > high || !on_row(rowid, &mut rows)? {
+                break;
+            }
+            more = if desc { rows.prev() } else { rows.next() }.map_err(map_sqlite_err)?;
+        }
+        Ok(())
+    }
+}
