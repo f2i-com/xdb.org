@@ -885,6 +885,21 @@ impl IndexCursor {
         self.core.record()
     }
 
+    /// Compare the current entry with `key`: negative if it sorts before it.
+    pub(crate) fn compare_current(&mut self, key: &mut dyn RecordKey) -> SqliteResult<i32> {
+        let size = self.core.current_cell()?.payload_size as usize;
+        let (buf, start) = self
+            .core
+            .record()?
+            .payload_for_compare(COMPARE_PAD, false, false)?;
+        key.clear_corrupt();
+        let c = key.compare_record(&buf, start, size);
+        if key.is_corrupt() {
+            return Err(SqliteError::corrupt("corrupt index record"));
+        }
+        Ok(c)
+    }
+
     /// `sqlite3BtreeIndexMoveto` (`btree.c:6068`).
     pub fn move_to_key(&mut self, key: &mut dyn RecordKey) -> SqliteResult<Option<i32>> {
         let res = self.move_to_key_inner(key);

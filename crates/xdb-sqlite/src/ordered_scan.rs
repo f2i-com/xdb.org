@@ -9,12 +9,13 @@ use xdb_sql::{Bound, RowOrder, SqlResult, TableScanHint};
 
 use crate::access::SearchKey;
 use crate::btree::{SeekOp, SeekResult};
-use crate::database::{RowCursor, TableReader};
+use crate::database::TableReader;
 use crate::errors::SqliteError;
+use crate::index_rows::{IndexedRows, StoredRow};
 use crate::sql::{bound_to_int, map_sqlite_err, SqliteSqlCatalog};
 
-/// Called with each row and its cursor; `false` ends the scan.
-type OnRow<'a> = dyn FnMut(i64, &mut RowCursor) -> SqlResult<bool> + 'a;
+/// Called with each row and its rowid; `false` ends the scan.
+type OnRow<'a> = dyn FnMut(i64, &mut dyn StoredRow) -> SqlResult<bool> + 'a;
 
 /// Inclusive integer range equivalent to the bounds, or `None` if one is not an integer.
 fn rowid_span(low: &Bound, high: &Bound) -> Option<(i64, i64)> {
@@ -165,7 +166,7 @@ impl SqliteSqlCatalog<'_> {
         }
         .map_err(map_sqlite_err)?;
 
-        let mut rows = reader.cursor_cids(stored_cids).map_err(map_sqlite_err)?;
+        let mut rows = IndexedRows::new(reader, idx, stored_cids)?;
         while more {
             if let Some(m) = meter {
                 m.charge_steps(1)?;
@@ -192,9 +193,7 @@ impl SqliteSqlCatalog<'_> {
                     "index entry without a rowid",
                 )));
             };
-            if rows.seek(rowid).map_err(map_sqlite_err)? == SeekResult::Exact
-                && !on_row(rowid, &mut rows)?
-            {
+            if rows.with_row(&mut entries, rowid, |row| on_row(rowid, row))? == Some(false) {
                 break;
             }
             more = if backward {

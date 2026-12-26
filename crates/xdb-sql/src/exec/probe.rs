@@ -16,7 +16,7 @@ use super::{
     FromSource, LimitClause, QueryExec, ResultColumn, ScopeColumn, SelectBody, SelectStmt,
     SqlResult, SqlValue, TableScanHint,
 };
-use crate::catalog::TableMeta;
+use crate::catalog::{PreparedLookup, TableMeta};
 use crate::eval::{eval_expr, find_column, is_row_local, OuterRef, Probe, Probed};
 
 /// What the subquery returns for the rows that pass its `WHERE`.
@@ -39,16 +39,23 @@ enum Term {
 }
 
 /// How to find the rows.
-enum Access {
+enum Access<'x> {
     /// The hint, and which of its values to take from the outer row.
     Seek(TableScanHint, Vec<(usize, OuterRef, Affinity)>),
+    /// The same with a key for storage that keeps its cursors open.
+    Lookup {
+        lookup: Box<dyn PreparedLookup + 'x>,
+        key: Vec<SqlValue>,
+        by_rowid: bool,
+        outer: Vec<(usize, OuterRef, Affinity)>,
+    },
     /// Ask the planner every time.
     Plan,
 }
 
 struct State<'x> {
     filter: CompiledRowPred<'static, 'x>,
-    access: Access,
+    access: Access<'x>,
 }
 
 /// Something the subquery takes from an enclosing query, with what is needed to recognise it.
@@ -87,6 +94,36 @@ fn keeps_first_row(limit: &LimitClause) -> bool {
 }
 
 impl<'a> QueryExec<'a> {
+    fn seek_access<'x>(
+        &'x self,
+        schema: Option<&str>,
+        tmeta: &TableMeta,
+        hint: TableScanHint,
+        outer: Vec<(usize, OuterRef, Affinity)>,
+        needed: &[usize],
+    ) -> Access<'x> {
+        let (key, by_rowid) = match &hint {
+            TableScanHint::IndexEq { values, .. } => (values.clone(), false),
+            TableScanHint::RowidRange {
+                low: Bound::Included(v),
+                ..
+            } => (vec![v.clone()], true),
+            _ => return Access::Seek(hint, outer),
+        };
+        match self
+            .catalog
+            .prepare_lookup(schema, &tmeta.name, &hint, needed)
+        {
+            Some(lookup) => Access::Lookup {
+                lookup,
+                key,
+                by_rowid,
+                outer,
+            },
+            None => Access::Seek(hint, outer),
+        }
+    }
+
     /// `None` if `stmt` is not of the simple kind.
     pub(super) fn table_probe<'x>(
         &'x self,
@@ -247,7 +284,7 @@ impl<'a> QueryExec<'a> {
                     .into_iter()
                     .map(|(i, c, aff)| Some((i, OuterRef::resolve(&c, outer_scopes)?, aff)))
                     .collect();
-                keys.map_or(Access::Plan, |keys| Access::Seek(hint, keys))
+                keys.map_or(Access::Plan, |keys| self.seek_access(schema, &tmeta, hint, keys, &needed))
             }
             None => Access::Plan,
         };
@@ -316,8 +353,39 @@ impl<'x> TableProbe<'x, '_> {
         f: &mut dyn FnMut(&[SqlValue]) -> SqlResult<bool>,
     ) -> SqlResult<()> {
         let State { filter, access } = state;
+        filter.bind(outer_scopes);
+        let mut visit = |_: Option<i64>, row: &[SqlValue]| {
+            self.exec.charge_steps(1)?;
+            if !filter.eval_correlated(row, outer_scopes, &self.env)? {
+                return Ok(true);
+            }
+            f(row)
+        };
+        let meter = self.exec.options.meter.as_deref();
         let planned;
         let hint = match access {
+            Access::Lookup {
+                lookup,
+                key,
+                by_rowid,
+                outer,
+            } => {
+                for (i, at, aff) in outer {
+                    let v = at.value(outer_scopes);
+                    if v.is_null() {
+                        return Ok(());
+                    }
+                    key[*i] = if *by_rowid {
+                        match rowid_equal_to(v) {
+                            Some(rowid) => SqlValue::Int(rowid),
+                            None => return Ok(()),
+                        }
+                    } else {
+                        coerce_seek_value(v.clone(), *aff)
+                    };
+                }
+                return lookup.visit(key, meter, &mut visit);
+            }
             Access::Seek(hint, keys) => {
                 for (i, at, aff) in keys {
                     let v = at.value(outer_scopes);
@@ -353,20 +421,13 @@ impl<'x> TableProbe<'x, '_> {
                 &planned
             }
         };
-        filter.bind(outer_scopes);
         self.exec.catalog.visit_table(
             self.schema.as_deref(),
             &self.table,
             hint,
             Some(&self.needed),
-            self.exec.options.meter.as_deref(),
-            &mut |_, row| {
-                self.exec.charge_steps(1)?;
-                if !filter.eval_correlated(row, outer_scopes, &self.env)? {
-                    return Ok(true);
-                }
-                f(row)
-            },
+            meter,
+            &mut visit,
         )
     }
 }

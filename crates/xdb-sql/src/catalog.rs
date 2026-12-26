@@ -143,6 +143,21 @@ pub enum TableScanHint {
     },
 }
 
+/// Called with the rowid and the values of each row; `false` ends the scan.
+pub type VisitRow<'v> = dyn FnMut(Option<i64>, &[SqlValue]) -> SqlResult<bool> + 'v;
+
+/// Lookups in one table by equality with the same columns every time.
+pub trait PreparedLookup {
+    /// Visit the rows [`SqlCatalog::visit_table`] would for these index key values (none of them
+    /// NULL) or this rowid.
+    fn visit(
+        &mut self,
+        key: &[SqlValue],
+        meter: Option<&dyn Meter>,
+        visit: &mut VisitRow<'_>,
+    ) -> SqlResult<()>;
+}
+
 /// Row order asked of [`SqlCatalog::visit_table_ordered`]. `NULL` sorts lowest.
 #[derive(Debug, Clone, Copy)]
 pub struct RowOrder<'a> {
@@ -219,6 +234,18 @@ pub trait SqlCatalog {
             }
         }
         Ok(())
+    }
+
+    /// Get ready for many lookups that differ only in their values. `hint` is one of them: an
+    /// `IndexEq`, or a `RowidRange` of one rowid. `None` if there is nothing to gain.
+    fn prepare_lookup(
+        &self,
+        _schema: Option<&str>,
+        _name: &str,
+        _hint: &TableScanHint,
+        _needed_columns: &[usize],
+    ) -> Option<Box<dyn PreparedLookup + '_>> {
+        None
     }
 
     /// Like [`Self::visit_table`], but with rows in `order`, so that the caller may stop at a

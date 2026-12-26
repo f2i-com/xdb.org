@@ -1442,7 +1442,7 @@ pub struct IndexReader {
     closed: Arc<AtomicBool>,
     info: Arc<IndexInfo>,
     table: Arc<TableInfo>,
-    plan: IndexPlan,
+    plan: Arc<IndexPlan>,
 }
 
 impl IndexReader {
@@ -1476,7 +1476,7 @@ impl IndexReader {
             closed,
             info,
             table,
-            plan: IndexPlan { read, aff, dflt },
+            plan: Arc::new(IndexPlan { read, aff, dflt }),
         }
     }
 
@@ -1529,7 +1529,7 @@ impl IndexReader {
 pub struct IndexEntryCursor {
     closed: Arc<AtomicBool>,
     cur: IndexCursor,
-    plan: IndexPlan,
+    plan: Arc<IndexPlan>,
     started: bool,
     valid: bool,
 }
@@ -1585,6 +1585,14 @@ impl IndexEntryCursor {
         self.started = true;
         self.valid = self.cur.seek_key(key, op)?;
         Ok(self.valid)
+    }
+
+    /// Do the first columns of the current entry equal the values of `key`?
+    pub(crate) fn starts_with(&mut self, key: &mut crate::access::SearchKey) -> SqliteResult<bool> {
+        self.check_open()?;
+        key.eq_seen = false;
+        self.cur.compare_current(key)?;
+        Ok(key.eq_seen)
     }
 
     /// Decode the `i`-th column of the current index entry (record order).

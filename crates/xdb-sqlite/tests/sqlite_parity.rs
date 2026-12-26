@@ -1984,6 +1984,94 @@ fn correlated_subqueries_match_sqlite() {
     check(&setup, &cases, None);
 }
 
+/// Queries that an index can answer without the table.
+#[test]
+fn rows_read_from_an_index_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, r REAL, x TEXT COLLATE NOCASE, u, big TEXT)"#,
+        r#"CREATE INDEX t_a ON t(a, r)"#,
+        r#"CREATE INDEX t_r ON t(r DESC)"#,
+        r#"CREATE INDEX t_x ON t(x, u)"#,
+        r#"CREATE INDEX t_bin ON t(x COLLATE BINARY, a)"#,
+        r#"CREATE INDEX t_u ON t(u, x)"#,
+        r#"CREATE INDEX t_big ON t(big, a)"#,
+        r#"INSERT INTO t(a, r, x, u, big) VALUES(1,1,'a',2,'s'),(1,2.5,'A',2.0,'s'),(2,3,'b','2',NULL),(2,-0.0,'B',x'32','s'),(NULL,NULL,NULL,NULL,'t'),(3,123456789.5,'a','x',NULL),(1,7,'c',2,'t'),(5,5,'a',NULL,'s')"#,
+        r#"INSERT INTO t(a, r, x, u, big) SELECT 9, a, 'long', u, replace(hex(zeroblob(3000)), '00', 'pad') || a FROM t WHERE a < 3"#,
+        r#"ALTER TABLE t ADD COLUMN e REAL DEFAULT 4"#,
+        r#"CREATE INDEX t_e ON t(e, a)"#,
+        r#"UPDATE t SET e = 6 WHERE a = 1"#,
+        r#"DELETE FROM t WHERE id = 3"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT id, a, r, typeof(r) FROM t WHERE a = 1 ORDER BY 1"#,
+            r#"1,1,1.0,'real'; 2,1,2.5,'real'; 7,1,7.0,'real'"#,
+        ),
+        (r#"SELECT count(*), sum(r) FROM t WHERE a = 2"#, r#"1,0.0"#),
+        (
+            r#"SELECT r, typeof(r), id FROM t WHERE r BETWEEN 1 AND 7 ORDER BY 1, 3"#,
+            r#"1.0,'real',1; 1.0,'real',9; 1.0,'real',10; 1.0,'real',11; 2.0,'real',12; 2.0,'real',13; 2.5,'real',2; 5.0,'real',8; 7.0,'real',7"#,
+        ),
+        (
+            r#"SELECT x, quote(u), typeof(u) FROM t WHERE x = 'A' ORDER BY id"#,
+            r#"'a','2','integer'; 'A','2.0','real'; 'a',''x'','text'; 'a','NULL','null'"#,
+        ),
+        (
+            r#"SELECT x, a FROM t WHERE x = 'a' COLLATE BINARY ORDER BY id"#,
+            r#"'a',1; 'a',3; 'a',5"#,
+        ),
+        (
+            r#"SELECT quote(u), typeof(u), x FROM t WHERE u = 2 ORDER BY id"#,
+            r#"'2','integer','a'; '2.0','real','A'; '2','integer','c'; '2','integer','long'; '2.0','real','long'; '2','integer','long'"#,
+        ),
+        (
+            r#"SELECT quote(u), typeof(u) FROM t WHERE u IN (2, '2', x'32') ORDER BY id"#,
+            r#"'2','integer'; '2.0','real'; 'X'32'','blob'; '2','integer'; '2','integer'; '2.0','real'; '2','integer'; 'X'32'','blob'; ''2'','text'"#,
+        ),
+        (
+            r#"SELECT e, typeof(e), a FROM t WHERE e = 4 ORDER BY id"#,
+            r#"4.0,'real',2; 4.0,'real',NULL; 4.0,'real',3; 4.0,'real',5; 4.0,'real',9; 4.0,'real',9; 4.0,'real',9; 4.0,'real',9; 4.0,'real',9"#,
+        ),
+        (
+            r#"SELECT e, count(*) FROM t WHERE e IN (4, 6) GROUP BY e"#,
+            r#"4.0,9; 6.0,3"#,
+        ),
+        (
+            r#"SELECT a, length(big) FROM t WHERE big > 'pad' AND big < 'pae' ORDER BY id"#,
+            r#"9,9001; 9,9001; 9,9001; 9,9001; 9,9001"#,
+        ),
+        (
+            r#"SELECT count(*), max(length(big)) FROM t WHERE big = (SELECT max(big) FROM t WHERE big < 'q')"#,
+            r#"2,9001"#,
+        ),
+        (
+            r#"SELECT x FROM t WHERE x = 'a' ORDER BY x, u"#,
+            r#"'a'; 'a'; 'A'; 'a'"#,
+        ),
+        (
+            r#"SELECT quote(u), x FROM t WHERE u IS NOT NULL ORDER BY u, x, id"#,
+            r#"'2','a'; '2.0','A'; '2','c'; '2','long'; '2.0','long'; '2','long'; ''2'','long'; ''x'','a'; 'X'32'','B'; 'X'32'','long'"#,
+        ),
+        (
+            r#"SELECT rowid, r FROM t WHERE r > 2 ORDER BY r DESC"#,
+            r#"6,123456789.5; 7,7.0; 8,5.0; 2,2.5"#,
+        ),
+        (
+            r#"SELECT p.id, count(q.r) FROM t p LEFT JOIN t q ON q.a = p.a GROUP BY p.id ORDER BY 1"#,
+            r#"1,3; 2,3; 4,1; 5,0; 6,1; 7,3; 8,1; 9,5; 10,5; 11,5; 12,5; 13,5"#,
+        ),
+        (
+            r#"SELECT id, (SELECT sum(r) FROM t q WHERE q.a = t.a), (SELECT count(*) FROM t q WHERE q.x = t.x) FROM t ORDER BY id"#,
+            r#"1,10.5,4; 2,10.5,4; 4,0.0,1; 5,NULL,0; 6,123456789.5,4; 7,10.5,1; 8,5.0,4; 9,7.0,5; 10,7.0,5; 11,7.0,5; 12,7.0,5; 13,7.0,5"#,
+        ),
+        (
+            r#"SELECT id, (SELECT typeof(q.u) || q.id FROM t q WHERE q.id = t.a) FROM t ORDER BY id"#,
+            r#"1,'integer1'; 2,'integer1'; 4,'real2'; 5,NULL; 6,NULL; 7,'integer1'; 8,'null5'; 9,'integer9'; 10,'integer9'; 11,'integer9'; 12,'integer9'; 13,'integer9'"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
 /// Error text, and `changes()`, `total_changes()` and `last_insert_rowid()` after each statement.
 #[test]
 fn constraint_errors_and_counters_match_sqlite() {

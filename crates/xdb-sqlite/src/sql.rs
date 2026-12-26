@@ -22,14 +22,16 @@ use xdb_core::{Affinity, Meter, SqlValue};
 use xdb_parser::{expr_children, Expr, IndexOrigin, SelectStmt};
 use xdb_sql::{
     eval_generated_expr, execute_query, execute_select_stmt, Bound, ColumnMeta, IndexMeta,
-    QueryOptions, QueryParams, QueryResult, RowOrder, ScannedRow, ScopeColumn, SqlCatalog, SqlError,
-    SqlResult, TableMeta, TableScanHint, TableValuedResult, ViewMeta,
+    PreparedLookup, QueryOptions, QueryParams, QueryResult, RowOrder, ScannedRow, ScopeColumn,
+    SqlCatalog, SqlError, SqlResult, TableMeta, TableScanHint, TableValuedResult, ViewMeta,
 };
 
 use crate::access::SearchKey;
 use crate::btree::{SeekOp, SeekResult};
 use crate::database::{FastPeekVal, RowCursor, SqliteDatabase, TableReader};
 use crate::errors::{SqliteError, SqliteResult};
+use crate::index_rows::{IndexedRows, StoredRow};
+use crate::lookup::IndexLookup;
 use crate::schema::catalog::GeneratedKind;
 use crate::schema::{ColumnHiddenKind, SchemaObject, TableInfo};
 
@@ -381,10 +383,9 @@ impl<'a> SqliteSqlCatalog<'a> {
                     high,
                     &stored_cids,
                     meter,
-                    &mut |rid, rcur| {
+                    &mut |rid, row| {
                         visited = true;
-                        rcur.decode_into_sparse_buf(&mut buf, &stored_cids)
-                            .map_err(map_sqlite_err)?;
+                        row.read_into(&mut buf, &stored_cids)?;
                         visit(Some(rid), &buf)
                     },
                 )?;
@@ -398,83 +399,10 @@ impl<'a> SqliteSqlCatalog<'a> {
                 }
             }
             TableScanHint::IndexEq { index_name, values } if has_rowid => {
-                if let Ok(idx_reader) = self.db.index(index_name) {
-                    let idx_info = idx_reader.info();
-                    if !idx_info.without_rowid_primary_key && !idx_info.partial && !values.is_empty() {
-                        if let Ok(key_info) = idx_reader.key_info(Some(&self.options.collations)) {
-                            if let Ok(mut search_key) = SearchKey::new(key_info.clone(), values, 1) {
-                                let mut icur = idx_reader.cursor().map_err(map_sqlite_err)?;
-                                let width = icur.width();
-                                if width > values.len() {
-                                    let rid_col = width - 1;
-                                    let binary_fallback = (key_info.encoding != TextEncoding::Utf8)
-                                        .then(|| {
-                                            Collation::builtin(
-                                                BuiltinCollation::Binary,
-                                                key_info.encoding,
-                                            )
-                                        });
-                                    if !icur
-                                        .seek_key(&mut search_key, SeekOp::Ge)
-                                        .map_err(map_sqlite_err)?
-                                    {
-                                        return Ok(());
-                                    }
-                                    let mut rcur = reader
-                                        .cursor_cids(&stored_cids)
-                                        .map_err(map_sqlite_err)?;
-                                    let mut fell_back = false;
-                                    let mut visited_any = false;
-                                    loop {
-                                        if let Some(m) = meter {
-                                            m.charge_steps(1)?;
-                                        }
-                                        let mut matches = true;
-                                        for (k, target) in values.iter().enumerate() {
-                                            let kv = icur.value(k).map_err(map_sqlite_err)?;
-                                            let coll = key_info.collations[k]
-                                                .as_ref()
-                                                .or(binary_fallback.as_ref());
-                                            if mem_compare(&kv, target, coll) != Ordering::Equal {
-                                                matches = false;
-                                                break;
-                                            }
-                                        }
-                                        if !matches {
-                                            break;
-                                        }
-                                        let rid_val =
-                                            icur.value(rid_col).map_err(map_sqlite_err)?;
-                                        let Some(rid) = rid_val.as_i64() else {
-                                            if visited_any {
-                                                return Err(SqlError::storage(
-                                                    "non-integer rowid in secondary index",
-                                                ));
-                                            }
-                                            fell_back = true;
-                                            break;
-                                        };
-                                        if rcur.seek(rid).map_err(map_sqlite_err)?
-                                            == SeekResult::Exact
-                                        {
-                                            rcur.decode_into_sparse_buf(&mut buf, &stored_cids)
-                                                .map_err(map_sqlite_err)?;
-                                            visited_any = true;
-                                            if !visit(Some(rid), &buf)? {
-                                                break;
-                                            }
-                                        }
-                                        if !icur.next().map_err(map_sqlite_err)? {
-                                            break;
-                                        }
-                                    }
-                                    if !fell_back {
-                                        return Ok(());
-                                    }
-                                }
-                            }
-                        }
-                    }
+                if let Some(mut lookup) =
+                    IndexLookup::new(self, reader, index_name, values.len(), &stored_cids)?
+                {
+                    return lookup.visit(values, meter, visit);
                 }
             }
             _ => {}
@@ -725,96 +653,7 @@ impl<'a> SqliteSqlCatalog<'a> {
         }
         let mut rows = Vec::with_capacity(limit.min(1024));
         let mut mem = ScanMemGuard::new(meter);
-        // Covering-index check: if every requested column in `scan_opts` is present in
-        // `idx_info.columns` (or is the table's IPK = `rid_col`), emit rows directly from
-        // the index cursor with ZERO table-B-tree seeks!
-        let tbl_info = reader.info();
-        let mut cover_map: Vec<(usize, bool)> = Vec::with_capacity(scan_opts.len());
-        let mut is_covering = !tbl_info.without_rowid;
-        if is_covering {
-            for &cid in scan_opts {
-                if Some(cid) == tbl_info.ipk_column {
-                    cover_map.push((rid_col, false));
-                } else if let Some(pos) = idx_info
-                    .columns
-                    .iter()
-                    .take(idx_info.key_count)
-                    .position(|ic| ic.cid == cid as i32)
-                {
-                    let real_back = tbl_info
-                        .columns
-                        .get(cid)
-                        .is_some_and(|c| c.affinity == Affinity::Real);
-                    cover_map.push((pos, real_back));
-                } else {
-                    is_covering = false;
-                    break;
-                }
-            }
-        }
-        if is_covering {
-            loop {
-                if let Some(m) = meter {
-                    m.charge_steps(1)?;
-                }
-                let rid_val = icur.value(rid_col).map_err(map_sqlite_err)?;
-                let Some(rid) = rid_val.as_i64() else {
-                    return Ok(None);
-                };
-                let vals = if let Some((full_width, cids)) = sparse {
-                    let mut v = vec![SqlValue::Null; full_width];
-                    for (&cid, &(ipos, real_back)) in cids.iter().zip(&cover_map) {
-                        let raw = if ipos == rid_col {
-                            SqlValue::Int(rid)
-                        } else {
-                            icur.value(ipos).map_err(map_sqlite_err)?
-                        };
-                        v[cid] = if real_back {
-                            crate::schema::real_read_back(raw)
-                        } else {
-                            raw
-                        };
-                    }
-                    v
-                } else {
-                    let mut v = Vec::with_capacity(cover_map.len());
-                    for &(ipos, real_back) in &cover_map {
-                        let raw = if ipos == rid_col {
-                            SqlValue::Int(rid)
-                        } else {
-                            icur.value(ipos).map_err(map_sqlite_err)?
-                        };
-                        v.push(if real_back {
-                            crate::schema::real_read_back(raw)
-                        } else {
-                            raw
-                        });
-                    }
-                    v
-                };
-                if meter.is_some() {
-                    mem.reserve(estimate_vals_bytes(&vals))?;
-                }
-                rows.push(ScannedRow {
-                    rowid: Some(rid),
-                    values: vals,
-                });
-                if rows.len() >= limit {
-                    break;
-                }
-                let more = if desc {
-                    icur.prev().map_err(map_sqlite_err)?
-                } else {
-                    icur.next().map_err(map_sqlite_err)?
-                };
-                if !more {
-                    break;
-                }
-            }
-            return Ok(Some(rows));
-        }
-
-        let mut rcur = reader.cursor_cids(scan_opts).map_err(map_sqlite_err)?;
+        let mut found = IndexedRows::new(reader, idx_info, scan_opts)?;
         loop {
             if let Some(m) = meter {
                 m.charge_steps(1)?;
@@ -823,8 +662,7 @@ impl<'a> SqliteSqlCatalog<'a> {
             let Some(rid) = rid_val.as_i64() else {
                 return Ok(None);
             };
-            if rcur.seek(rid).map_err(map_sqlite_err)? == SeekResult::Exact {
-                let vals = Self::decode_cursor_row(&mut rcur, sparse)?;
+            if let Some(vals) = found.with_row(&mut icur, rid, |row| row.read(sparse))? {
                 if meter.is_some() {
                     mem.reserve(estimate_vals_bytes(&vals))?;
                 }
@@ -1218,7 +1056,7 @@ impl<'a> SqliteSqlCatalog<'a> {
             return Ok(Some(Vec::new()));
         }
 
-        let mut rcur = reader.cursor_cids(scan_opts).map_err(map_sqlite_err)?;
+        let mut found = IndexedRows::new(reader, idx_info, scan_opts)?;
         let mut rows = Vec::new();
         let mut mem = ScanMemGuard::new(meter);
 
@@ -1242,8 +1080,7 @@ impl<'a> SqliteSqlCatalog<'a> {
             let Some(rid) = rid_val.as_i64() else {
                 return Ok(None);
             };
-            if rcur.seek(rid).map_err(map_sqlite_err)? == SeekResult::Exact {
-                let vals = Self::decode_cursor_row(&mut rcur, sparse)?;
+            if let Some(vals) = found.with_row(&mut icur, rid, |row| row.read(sparse))? {
                 if meter.is_some() {
                     mem.reserve(estimate_vals_bytes(&vals))?;
                 }
@@ -1279,8 +1116,8 @@ impl<'a> SqliteSqlCatalog<'a> {
             high,
             scan_opts,
             meter,
-            &mut |rid, rcur| {
-                let values = Self::decode_cursor_row(rcur, sparse)?;
+            &mut |rid, row| {
+                let values = row.read(sparse)?;
                 if meter.is_some() {
                     mem.reserve(estimate_vals_bytes(&values))?;
                 }
@@ -1305,7 +1142,7 @@ impl<'a> SqliteSqlCatalog<'a> {
         high: &Bound,
         scan_opts: &[usize],
         meter: Option<&dyn Meter>,
-        on_row: &mut dyn FnMut(i64, &mut RowCursor) -> SqlResult<bool>,
+        on_row: &mut dyn FnMut(i64, &mut dyn StoredRow) -> SqlResult<bool>,
     ) -> SqlResult<bool> {
         let Ok(idx_reader) = self.db.index(index_name) else {
             return Ok(false);
@@ -1361,7 +1198,7 @@ impl<'a> SqliteSqlCatalog<'a> {
             return Ok(true);
         }
 
-        let mut rcur = reader.cursor_cids(scan_opts).map_err(map_sqlite_err)?;
+        let mut found = IndexedRows::new(reader, idx_info, scan_opts)?;
         loop {
             if let Some(m) = meter {
                 m.charge_steps(1)?;
@@ -1394,9 +1231,7 @@ impl<'a> SqliteSqlCatalog<'a> {
                 let Some(rid) = rid_val.as_i64() else {
                     return Ok(false);
                 };
-                if rcur.seek(rid).map_err(map_sqlite_err)? == SeekResult::Exact
-                    && !on_row(rid, &mut rcur)?
-                {
+                if found.with_row(&mut icur, rid, |row| on_row(rid, row))? == Some(false) {
                     break;
                 }
             } else if is_desc {
@@ -1445,7 +1280,7 @@ impl<'a> SqliteSqlCatalog<'a> {
             return Ok(None);
         }
         let rid_col = width - 1;
-        let mut rcur = reader.cursor_cids(scan_opts).map_err(map_sqlite_err)?;
+        let mut found = IndexedRows::new(reader, idx_info, scan_opts)?;
         let mut rows = Vec::new();
         let mut seen_rowids = HashSet::new();
         let mut mem = ScanMemGuard::new(meter);
@@ -1470,10 +1305,12 @@ impl<'a> SqliteSqlCatalog<'a> {
                 let Some(rid) = rid_val.as_i64() else {
                     return Ok(None);
                 };
-                if seen_rowids.insert(rid)
-                    && rcur.seek(rid).map_err(map_sqlite_err)? == SeekResult::Exact
-                {
-                    let vals = Self::decode_cursor_row(&mut rcur, sparse)?;
+                let vals = if seen_rowids.insert(rid) {
+                    found.with_row(&mut icur, rid, |row| row.read(sparse))?
+                } else {
+                    None
+                };
+                if let Some(vals) = vals {
                     if meter.is_some() {
                         mem.reserve(estimate_vals_bytes(&vals))?;
                     }
@@ -2747,6 +2584,21 @@ impl SqlCatalog for SqliteSqlCatalog<'_> {
         self.visit_with_virtuals(&reader, hint, needed_columns, meter, visit)
     }
 
+    fn prepare_lookup(
+        &self,
+        schema: Option<&str>,
+        name: &str,
+        hint: &TableScanHint,
+        needed_columns: &[usize],
+    ) -> Option<Box<dyn PreparedLookup + '_>> {
+        if !Self::check_schema(schema) {
+            return None;
+        }
+        let reader = self.db.table(name).ok()?;
+        let cids = stored_columns(reader.info(), Some(needed_columns))?;
+        self.lookup_for(&reader, hint, &cids).ok()?
+    }
+
     #[allow(clippy::type_complexity)]
     fn visit_table_ordered(
         &self,
@@ -2767,8 +2619,7 @@ impl SqlCatalog for SqliteSqlCatalog<'_> {
         };
         let mut buf = vec![SqlValue::Null; reader.info().columns.len()];
         self.walk_in_order(&reader, hint, order, &cids, meter, &mut |rowid, row| {
-            row.decode_into_sparse_buf(&mut buf, &cids)
-                .map_err(map_sqlite_err)?;
+            row.read_into(&mut buf, &cids)?;
             visit(Some(rowid), &buf)
         })
     }
