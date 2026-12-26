@@ -810,26 +810,27 @@ impl<'a> QueryExec<'a> {
             base_runner.query_depth,
             Some(&mut branches),
         )?;
-        let columns = apply_cte_column_names(cte, &base_cols)?;
+        let mut columns = apply_cte_column_names(cte, &base_cols)?;
         let width = columns.len();
         let meter = self.options.meter.as_deref();
+        let mut affinities = Vec::with_capacity(width);
+        let base_affinities = base_cols.iter().map(|c| c.affinity);
+        self.add_branch_affinities(&base_body, base_affinities, &mut affinities);
 
-        let mut frontier_columns = columns.clone();
-        frontier_columns.push(ScopeColumn {
-            table: None,
-            name: QUEUE_COLUMN.to_string(),
-            affinity: Affinity::Integer,
-            collation: "BINARY".to_string(),
-            is_rowid_alias: false,
-        });
-        let frontier = Rc::new(CteTable::new(
-            frontier_columns,
-            Vec::new(),
-            Rest::Done,
-            MemoryGuard::new(meter),
-        ));
+        let frontier = |columns: &[ScopeColumn]| {
+            let mut columns = columns.to_vec();
+            columns.push(ScopeColumn {
+                table: None,
+                name: QUEUE_COLUMN.to_string(),
+                affinity: Affinity::Integer,
+                collation: "BINARY".to_string(),
+                is_rowid_alias: false,
+            });
+            let mem = MemoryGuard::new(meter);
+            Rc::new(CteTable::new(columns, Vec::new(), Rest::Done, mem))
+        };
         let mut visible = base_existing;
-        visible.insert(key.clone(), Rc::clone(&frontier));
+        visible.insert(key.clone(), frontier(&columns));
 
         // Check every recursive term now: the base may be empty, `LIMIT` may stop before them, or
         // this may be a `validate_only` run.
@@ -847,10 +848,17 @@ impl<'a> QueryExec<'a> {
                     *have = new;
                 }
             }
+            let term_affinities = cols.iter().map(|c| c.affinity);
+            checker.add_branch_affinities(&t.stmt.body, term_affinities, &mut affinities);
             if let SelectBody::Core(core) = &t.stmt.body {
                 branches.push(compound_columns(&cols, Some(core)));
             }
         }
+        for (col, affinity) in columns.iter_mut().zip(affinities) {
+            col.affinity = affinity.result();
+        }
+        let frontier = frontier(&columns);
+        visible.insert(key.clone(), Rc::clone(&frontier));
         let collations = collations
             .iter()
             .map(|c| self.collation(c.name.as_deref().unwrap_or("BINARY")))

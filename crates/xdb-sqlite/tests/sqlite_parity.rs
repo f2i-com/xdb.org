@@ -1105,6 +1105,117 @@ fn order_by_can_name_a_star_column() {
     check(&setup, &cases, None);
 }
 
+/// A compound `SELECT` gives each column one affinity, which decides how it compares.
+#[test]
+fn compound_columns_compare_like_sqlite() {
+    let setup = [
+        r#"CREATE TABLE t(u, i INT, r REAL, x TEXT, n NUMERIC, nc TEXT COLLATE NOCASE)"#,
+        r#"CREATE INDEX t_i ON t(i)"#,
+        r#"CREATE INDEX t_x ON t(x)"#,
+        r#"INSERT INTO t VALUES(6,6,6.5,'6','6','A'),('6',7,7.5,'7','zz','b'),(NULL,1,1.5,'a',1.5,'a')"#,
+        r#"CREATE TABLE s(i INT, x TEXT)"#,
+        r#"INSERT INTO s VALUES(6,'b'),(8,'6'),(NULL,NULL)"#,
+        r#"CREATE VIEW ints AS SELECT i AS a, x AS b FROM t UNION ALL SELECT i, x FROM s"#,
+        r#"CREATE VIEW once AS SELECT i AS a, x AS b FROM t UNION SELECT i, x FROM s"#,
+        r#"CREATE VIEW mixed AS SELECT i AS a FROM t UNION ALL SELECT x FROM s"#,
+        r#"CREATE VIEW names AS SELECT nc AS a, i AS k FROM t UNION ALL SELECT nc, i FROM t WHERE i > 6"#,
+        r#"CREATE VIEW minus AS SELECT i AS a, x AS b FROM t EXCEPT SELECT i, x FROM s"#,
+    ];
+    let cases = [
+        (r#"SELECT * FROM ints WHERE a = '6'"#, r#"6,'6'; 6,'b'"#),
+        (r#"SELECT * FROM ints WHERE a > '6'"#, r#"7,'7'; 8,'6'"#),
+        (r#"SELECT * FROM ints WHERE b = 6"#, r#"6,'6'; 8,'6'"#),
+        (
+            r#"SELECT * FROM ints WHERE a IN ('6', 8)"#,
+            r#"6,'6'; 6,'b'; 8,'6'"#,
+        ),
+        (r#"SELECT * FROM ints WHERE a = 6 AND b = 'b'"#, r#"6,'b'"#),
+        (r#"SELECT * FROM ints WHERE a IS NULL"#, r#"NULL,NULL"#),
+        (r#"SELECT a + 1 FROM ints WHERE a + 1 = 7"#, r#"7; 7"#),
+        (r#"SELECT * FROM ints WHERE lower(b) = 'b'"#, r#"6,'b'"#),
+        (r#"SELECT * FROM once WHERE a = '6'"#, r#"6,'6'; 6,'b'"#),
+        (
+            r#"SELECT * FROM once WHERE b >= 6"#,
+            r#"1,'a'; 6,'6'; 6,'b'; 7,'7'; 8,'6'"#,
+        ),
+        (r#"SELECT * FROM once WHERE b LIKE '6%'"#, r#"6,'6'; 8,'6'"#),
+        (r#"SELECT * FROM minus WHERE a = '7'"#, r#"7,'7'"#),
+        (r#"SELECT * FROM minus WHERE a < 7"#, r#"1,'a'; 6,'6'"#),
+        (r#"SELECT * FROM names WHERE a = 'a'"#, r#"'A',6; 'a',1"#),
+        (
+            r#"SELECT k FROM names WHERE a = 'B' AND k = '7'"#,
+            r#"7; 7"#,
+        ),
+        (
+            r#"SELECT a, a = '6', a = 6 FROM mixed ORDER BY 1, 2, 3"#,
+            r#"NULL,NULL,NULL; 1,0,0; 6,0,1; 7,0,0; '6',1,0; 'b',0,0"#,
+        ),
+        (
+            r#"SELECT s.i, v.b FROM s JOIN ints v ON v.a = s.i WHERE s.i = 6"#,
+            r#"6,'6'; 6,'b'"#,
+        ),
+        (
+            r#"SELECT s.i, v.b FROM s LEFT JOIN ints v ON v.a = s.x"#,
+            r#"6,NULL; 8,'6'; 8,'b'; NULL,NULL"#,
+        ),
+        (
+            r#"SELECT i FROM s WHERE EXISTS (SELECT 1 FROM ints v WHERE v.b = s.i)"#,
+            r#"6"#,
+        ),
+        (
+            r#"SELECT i, (SELECT count(*) FROM ints v WHERE v.a = s.i) FROM s"#,
+            r#"6,2; 8,1; NULL,0"#,
+        ),
+        (
+            r#"SELECT a = '6' FROM (SELECT 6 AS a UNION ALL SELECT i FROM s) ORDER BY 1"#,
+            r#"NULL; 0; 1; 1"#,
+        ),
+        (
+            r#"SELECT a = '6' FROM (SELECT CAST('6' AS INT) AS a UNION ALL SELECT i FROM s) ORDER BY 1"#,
+            r#"NULL; 0; 1; 1"#,
+        ),
+        (
+            r#"SELECT a = '6' FROM (SELECT (SELECT i FROM t WHERE i = 6) AS a)"#,
+            r#"1"#,
+        ),
+        (
+            r#"SELECT a = 6 FROM (SELECT x AS a FROM t UNION ALL SELECT 'q' UNION ALL SELECT NULL) ORDER BY 1"#,
+            r#"NULL; 0; 0; 0; 1"#,
+        ),
+        (
+            r#"SELECT a = 6 FROM (SELECT x AS a FROM t UNION ALL SELECT 5) ORDER BY 1"#,
+            r#"0; 0; 0; 0"#,
+        ),
+        (
+            r#"SELECT '6' IN (SELECT i FROM t UNION SELECT i FROM s)"#,
+            r#"1"#,
+        ),
+        (r#"SELECT '6' IN (SELECT i FROM t UNION SELECT 5)"#, r#"0"#),
+        (r#"SELECT '6' IN (SELECT 5 UNION SELECT i FROM t)"#, r#"1"#),
+        (
+            r#"SELECT 6 = (SELECT x FROM t WHERE x = '6' UNION SELECT x FROM s WHERE x = '6')"#,
+            r#"1"#,
+        ),
+        (
+            r#"SELECT 6 = (SELECT 9 WHERE 0 UNION ALL SELECT x FROM t WHERE x = '6')"#,
+            r#"1"#,
+        ),
+        (
+            r#"WITH RECURSIVE c(a) AS (SELECT i FROM s UNION ALL SELECT a + 1 FROM c WHERE a < '8') SELECT a, a = '7' FROM c ORDER BY 1"#,
+            r#"NULL,NULL; 6,0; 7,1; 8,0; 8,0"#,
+        ),
+        (
+            r#"WITH RECURSIVE c(a, k) AS (SELECT i, 0 FROM s UNION ALL SELECT a || '', k + 1 FROM c WHERE k < 1) SELECT a, a = '6', a = 6 FROM c ORDER BY 1, 2"#,
+            r#"NULL,NULL,NULL; NULL,NULL,NULL; 6,0,1; 8,0,0; '6',1,0; '8',0,0"#,
+        ),
+        (
+            r#"WITH RECURSIVE c(a, k) AS (SELECT x, 0 FROM s UNION ALL SELECT a, k + 1 FROM c WHERE k < 1) SELECT a, a = 6 FROM c ORDER BY 1, 2"#,
+            r#"NULL,NULL; NULL,NULL; '6',1; '6',1; 'b',0; 'b',0"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
 /// Error text, and `changes()`, `total_changes()` and `last_insert_rowid()` after each statement.
 #[test]
 fn constraint_errors_and_counters_match_sqlite() {
@@ -1271,6 +1382,7 @@ fn indexed_lookups_do_not_read_whole_tables() {
         "SELECT * FROM p WHERE slug LIKE '%9%' ORDER BY id LIMIT 20",
         "SELECT * FROM (SELECT id AS k, uid FROM p) WHERE k = 7",
         "SELECT * FROM (SELECT uid, count(*) AS c FROM p GROUP BY uid) WHERE uid = 7",
+        "SELECT * FROM (SELECT id AS i, name AS s FROM u UNION ALL SELECT uid, slug FROM p) WHERE i = 7",
         "SELECT * FROM (SELECT * FROM p) ORDER BY id DESC LIMIT 20",
         "WITH c AS (SELECT * FROM p) SELECT * FROM c WHERE uid = 7 AND slug > 's'",
         "WITH c AS (SELECT uid, count(*) AS n FROM p GROUP BY uid)

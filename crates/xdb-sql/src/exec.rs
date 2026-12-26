@@ -36,6 +36,7 @@ use crate::functions::{
 use crate::utf8::{estimate_value_bytes, MemoryGuard};
 
 mod aliases;
+mod compound;
 mod cte;
 mod joins;
 mod planner;
@@ -581,6 +582,12 @@ impl<'a> QueryExec<'a> {
                 )?;
                 let env = self.make_env();
                 let mut mem = self.make_mem_guard();
+                let mut affinities = Vec::with_capacity(lcols.len());
+                self.add_branch_affinities(
+                    chain[0].1,
+                    lcols.iter().map(|c| c.affinity),
+                    &mut affinities,
+                );
 
                 for (op_opt, branch) in &chain[1..] {
                     let op = op_opt.expect("compound op");
@@ -596,11 +603,14 @@ impl<'a> QueryExec<'a> {
                             op.as_str()
                         )));
                     }
+                    self.add_branch_affinities(
+                        branch,
+                        rcols.iter().map(|c| c.affinity),
+                        &mut affinities,
+                    );
                     // Merge collations across compound branches (`select.c:2641-2656`
-                    // `multiSelectCollSeq`): leftmost non-`None` collation wins, and compound
-                    // SELECTs drop column affinity.
+                    // `multiSelectCollSeq`): leftmost non-`None` collation wins.
                     for i in 0..lcols.len() {
-                        lcols[i].affinity = Affinity::None;
                         let merged_name = lcolls[i]
                             .name
                             .clone()
@@ -684,6 +694,9 @@ impl<'a> QueryExec<'a> {
                             out
                         }
                     };
+                }
+                for (col, affinity) in lcols.iter_mut().zip(affinities) {
+                    col.affinity = affinity.result();
                 }
                 Ok((lcols, lcolls, acc_rows))
             }
@@ -1320,7 +1333,9 @@ impl<'a> QueryExec<'a> {
                     });
                     out_colls.push(ExprCollation::implicit(coll));
                 } else {
-                    let aff = expr_affinity(&p.expr, &scopes).unwrap_or(Affinity::None);
+                    let aff = expr_affinity(&p.expr, &scopes)
+                        .or_else(|| self.subquery_affinity(&p.expr, &scopes))
+                        .unwrap_or(Affinity::None);
                     let ec = expr_collation(&p.expr, &scopes);
                     let coll = ec
                         .name
@@ -8397,8 +8412,8 @@ impl SubqueryRunner for QueryExec<'_> {
         stmt: &SelectStmt,
         outer_scopes: &[EvalScope<'_>],
     ) -> SqlResult<SelectWithMeta> {
-        self.execute_select_stmt_capped(stmt, outer_scopes, Some(1))
-            .map(split_column_meta)
+        let result = self.execute_select_stmt_capped(stmt, outer_scopes, Some(1))?;
+        self.as_operand(stmt, outer_scopes, split_column_meta(result))
     }
 
     fn run_select(
@@ -8424,8 +8439,8 @@ impl SubqueryRunner for QueryExec<'_> {
         stmt: &SelectStmt,
         outer_scopes: &[EvalScope<'_>],
     ) -> SqlResult<SelectWithMeta> {
-        self.execute_select_stmt_meta(stmt, outer_scopes)
-            .map(split_column_meta)
+        let result = self.execute_select_stmt_meta(stmt, outer_scopes)?;
+        self.as_operand(stmt, outer_scopes, split_column_meta(result))
     }
 
     fn is_select_uncorrelated(&self, stmt: &SelectStmt, outer_scopes: &[EvalScope<'_>]) -> bool {

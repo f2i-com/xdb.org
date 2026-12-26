@@ -10,6 +10,9 @@
 //! `LIMIT`, window functions or `DISTINCT`. With `GROUP BY`, only comparisons of grouping columns
 //! qualify, since they keep or drop whole groups.
 //!
+//! A compound `SELECT` gets the condition in every branch, provided the columns it uses have the same
+//! affinity and collation in all of them.
+//!
 //! If nothing else happens to the rows, `ORDER BY ... LIMIT` is copied in the same way.
 
 use std::cell::RefCell;
@@ -20,7 +23,7 @@ use super::aliases::rewrite_columns;
 use super::{
     collect_and_conjuncts, derive_column_name, expr_contains_aggregate, expr_contains_window,
     expr_is_uncorrelated_depth, is_valid_schema_name, join_flag, parse_statement_metered,
-    Affinity, BinaryOp, EvalScope, Expr, FromSource, LimitClause, OrderingTerm, ParseOptions,
+    Affinity, BinaryOp, CompoundOperator, EvalScope, Expr, FromSource, LimitClause, OrderingTerm, ParseOptions,
     QueryExec, ResultColumn,
     ScopeColumn, SelectBody, SelectCore, SelectStmt, SqlValue, Statement,
 };
@@ -56,6 +59,60 @@ pub(super) struct Reader<'q> {
     pub cap: Option<usize>,
     /// How many are enough if they are the first by these terms.
     pub top: Option<(&'q SelectCore, &'q [OrderingTerm], usize)>,
+}
+
+/// A `SELECT` that conditions can be copied into: the inner query, or one branch of it.
+struct Target<'q> {
+    core: &'q SelectCore,
+    outputs: Vec<Output>,
+    aggregate: bool,
+}
+
+/// The branches of a compound `SELECT`, and whether they are all joined by `UNION ALL`. `None` if one
+/// is not a plain `SELECT`.
+fn branches(body: &SelectBody) -> Option<(Vec<&SelectCore>, bool)> {
+    let mut out = Vec::new();
+    let mut union_all = true;
+    let mut body = body;
+    while let SelectBody::Compound {
+        op, left, right, ..
+    } = body
+    {
+        let SelectBody::Core(core) = right.as_ref() else {
+            return None;
+        };
+        union_all &= *op == CompoundOperator::UnionAll;
+        out.push(core.as_ref());
+        body = left;
+    }
+    let SelectBody::Core(core) = body else {
+        return None;
+    };
+    out.push(core);
+    out.reverse();
+    Some((out, union_all))
+}
+
+fn branches_mut(body: &mut SelectBody) -> Vec<&mut SelectCore> {
+    let mut out = Vec::new();
+    let mut body = body;
+    loop {
+        match body {
+            SelectBody::Compound { left, right, .. } => {
+                if let SelectBody::Core(core) = right.as_mut() {
+                    out.push(core.as_mut());
+                }
+                body = left;
+            }
+            SelectBody::Core(core) => {
+                out.push(core.as_mut());
+                break;
+            }
+            SelectBody::Values(_) => break,
+        }
+    }
+    out.reverse();
+    out
 }
 
 /// An inner query changed for its reader.
@@ -360,41 +417,35 @@ impl<'a> QueryExec<'a> {
         if reader.filter.is_none() && reader.top.is_none() {
             return None;
         }
-        let SelectBody::Core(core) = &select.body else {
+        if select.limit.is_some() || select.with.is_some() {
             return None;
-        };
-        if select.limit.is_some()
-            || select.with.is_some()
-            || core.from.is_none()
-            || core.distinct.is_some()
-            || core.group_by_all
-            || core.windows.is_some()
+        }
+        let (cores, union_all) = branches(&select.body)?;
+        let mut targets: Vec<Target<'_>> = Vec::with_capacity(cores.len());
+        for core in cores {
+            let mut target = self.target(core)?;
+            let names = names.map_or_else(
+                || targets.first().map(|t| t.outputs.iter().map(|o| o.name.clone()).collect()),
+                |names| Some(names.to_vec()),
+            );
+            if let Some(names) = names {
+                if names.len() != target.outputs.len() {
+                    return None;
+                }
+                for (o, name) in target.outputs.iter_mut().zip(names) {
+                    o.name = name;
+                }
+            }
+            targets.push(target);
+        }
+        let core = targets[0].core;
+        let mut ordering = select.order_by.iter().flatten().map(|t| &t.expr);
+        if targets.len() == 1
+            && (ordering.clone().any(expr_contains_window)
+                || (core.group_by.is_none()
+                    && ordering.any(|e| expr_contains_aggregate(e, self.options))))
         {
             return None;
-        }
-        let ordering = select.order_by.iter().flatten().map(|t| &t.expr);
-        let results = core.columns.iter().filter_map(|rc| match rc {
-            ResultColumn::Expr(re) => Some(&re.expr),
-            ResultColumn::Star(_) => None,
-        });
-        let mut aggregate = core.having.is_some();
-        for e in results.chain(ordering) {
-            if expr_contains_window(e) {
-                return None;
-            }
-            aggregate |= expr_contains_aggregate(e, self.options);
-        }
-        if core.group_by.is_none() && aggregate {
-            return None;
-        }
-        let mut outputs = self.outputs(core)?;
-        if let Some(names) = names {
-            if names.len() != outputs.len() {
-                return None;
-            }
-            for (o, name) in outputs.iter_mut().zip(names) {
-                o.name.clone_from(name);
-            }
         }
 
         let mut conjuncts = Vec::new();
@@ -402,14 +453,15 @@ impl<'a> QueryExec<'a> {
             collect_and_conjuncts(filter, &mut conjuncts);
         }
         let mut complete = true;
-        let mut added: Vec<Expr> = Vec::new();
+        // For each branch.
+        let mut added: Vec<Vec<Expr>> = targets.iter().map(|_| Vec::new()).collect();
         for c in conjuncts {
             // A condition that may fail could rely on the ones before it.
             let moved = (complete || !may_fail(c))
-                .then(|| self.move_inside(c, core, &outputs, reader))
+                .then(|| self.move_into_all(c, &targets, union_all, reader))
                 .flatten();
             match moved {
-                Some(e) => added.push(e),
+                Some(es) => added.iter_mut().zip(es).for_each(|(list, e)| list.push(e)),
                 None => complete = false,
             }
         }
@@ -417,28 +469,29 @@ impl<'a> QueryExec<'a> {
             complete
                 && select.order_by.is_none()
                 && select.order_by_all.is_none()
+                && targets.len() == 1
                 && core.group_by.is_none()
-                && !aggregate
+                && !targets[0].aggregate
         });
         let top = top.and_then(|(outer, terms, cap)| {
             let terms: Option<Vec<OrderingTerm>> = terms
                 .iter()
                 .map(|t| {
                     Some(OrderingTerm {
-                        expr: order_inside(&t.expr, outer, core, &outputs, reader.alias)?,
+                        expr: order_inside(&t.expr, outer, core, &targets[0].outputs, reader.alias)?,
                         ..t.clone()
                     })
                 })
                 .collect();
             Some((terms?, i64::try_from(cap).ok()?))
         });
-        if added.is_empty() && top.is_none() {
+        if added[0].is_empty() && top.is_none() {
             return None;
         }
 
         let mut select = select.clone();
-        if let SelectBody::Core(core) = &mut select.body {
-            for e in added {
+        for (core, list) in branches_mut(&mut select.body).into_iter().zip(added) {
+            for e in list {
                 core.where_clause = Some(match core.where_clause.take() {
                     Some(first) => Expr::Binary {
                         span: e.span(),
@@ -472,14 +525,85 @@ impl<'a> QueryExec<'a> {
         })
     }
 
-    /// Rewrite a condition on the results of `core` to one on its tables.
+    /// `core` as something to copy conditions into; `None` if that could change what it means.
+    fn target<'q>(&self, core: &'q SelectCore) -> Option<Target<'q>> {
+        if core.from.is_none()
+            || core.distinct.is_some()
+            || core.group_by_all
+            || core.windows.is_some()
+        {
+            return None;
+        }
+        let mut aggregate = core.having.is_some();
+        for rc in &core.columns {
+            if let ResultColumn::Expr(re) = rc {
+                if expr_contains_window(&re.expr) {
+                    return None;
+                }
+                aggregate |= expr_contains_aggregate(&re.expr, self.options);
+            }
+        }
+        if core.group_by.is_none() && aggregate {
+            return None;
+        }
+        Some(Target {
+            core,
+            outputs: self.outputs(core)?,
+            aggregate,
+        })
+    }
+
+    /// `cond` rewritten for each of `targets`.
+    fn move_into_all(
+        &self,
+        cond: &Expr,
+        targets: &[Target<'_>],
+        union_all: bool,
+        reader: &Reader<'_>,
+    ) -> Option<Vec<Expr>> {
+        let moved: Vec<(Expr, Vec<ColumnRef>)> = targets
+            .iter()
+            .map(|t| self.move_inside(cond, t.core, &t.outputs, reader))
+            .collect::<Option<_>>()?;
+        if targets.len() > 1 {
+            let kinds = |t: &Target<'_>, used: &[ColumnRef]| -> Option<Vec<(Affinity, String)>> {
+                let from = t.core.from.as_ref()?;
+                used.iter()
+                    .map(|c| {
+                        let c = self.table_column(from, c)?;
+                        let mut coll = c.collation.to_ascii_uppercase();
+                        if coll.is_empty() {
+                            coll.push_str("BINARY");
+                        }
+                        Some((c.affinity, coll))
+                    })
+                    .collect()
+            };
+            let first = kinds(&targets[0], &moved[0].1)?;
+            // Rows that count as equal have to get the same answer.
+            let same_for_equal_rows = compares_columns_with_constants(&moved[0].0)
+                && first.iter().all(|(_, coll)| coll == "BINARY");
+            if !union_all && !same_for_equal_rows {
+                return None;
+            }
+            for (t, (_, used)) in targets.iter().zip(&moved).skip(1) {
+                if kinds(t, used)? != first {
+                    return None;
+                }
+            }
+        }
+        Some(moved.into_iter().map(|(e, _)| e).collect())
+    }
+
+    /// Rewrite a condition on the results of `core` to one on its tables. Also returns the columns
+    /// it uses there.
     fn move_inside(
         &self,
         cond: &Expr,
         core: &SelectCore,
         outputs: &[Output],
         reader: &Reader<'_>,
-    ) -> Option<Expr> {
+    ) -> Option<(Expr, Vec<ColumnRef>)> {
         if !is_movable(cond)
             || expr_contains_aggregate(cond, self.options)
             || !expr_is_uncorrelated_depth(cond, &[], &[], self.catalog, &self.ctes, self.options, 0)
@@ -541,7 +665,7 @@ impl<'a> QueryExec<'a> {
                 return None;
             }
         }
-        Some(cond)
+        Some((cond, used))
     }
 
     /// Result columns of `core`; `None` if a `*` in it is too hard to follow.
@@ -648,8 +772,8 @@ impl<'a> QueryExec<'a> {
         }
     }
 
-    /// Definition of `c`, if it certainly is a column of a base table in `source`.
-    fn table_column(&self, source: &FromSource, c: &ColumnRef) -> Option<ScopeColumn> {
+    /// Definition of `c`, if it certainly is a column of a base table or CTE in `source`.
+    pub(super) fn table_column(&self, source: &FromSource, c: &ColumnRef) -> Option<ScopeColumn> {
         fn leaves<'q>(source: &'q FromSource, out: &mut Vec<&'q FromSource>) {
             match source {
                 FromSource::Join { left, right, .. } => {
@@ -671,14 +795,18 @@ impl<'a> QueryExec<'a> {
                 continue;
             }
             let schema = ft.schema.as_ref().map(|s| s.name.as_str());
-            if !is_valid_schema_name(schema)
-                || (schema.is_none() && self.ctes.contains_key(&ft.name.name.to_ascii_lowercase()))
-            {
+            if !is_valid_schema_name(schema) {
                 return None;
             }
-            let t = self.catalog.get_table_arc(schema, &ft.name.name).ok()??;
-            let rel = Self::build_table_rel_meta(&t, alias);
-            for col in rel.columns {
+            let cte = self.ctes.get(&ft.name.name.to_ascii_lowercase());
+            let columns = match cte.filter(|_| schema.is_none()) {
+                Some(cte) => cte.columns().ok()?.to_vec(),
+                None => {
+                    let t = self.catalog.get_table_arc(schema, &ft.name.name).ok()??;
+                    Self::build_table_rel_meta(&t, alias).columns
+                }
+            };
+            for col in columns {
                 if col.name.eq_ignore_ascii_case(&c.column.name) && found.replace(col).is_some() {
                     return None;
                 }
