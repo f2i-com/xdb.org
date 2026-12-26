@@ -767,6 +767,344 @@ fn indexed_update_and_delete_match_sqlite() {
     );
 }
 
+/// Conditions on a derived table are applied inside it, which must not change any result.
+#[test]
+fn filters_reach_into_views_subqueries_and_ctes() {
+    let setup = [
+        r#"CREATE TABLE u(id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE, age INT, city TEXT)"#,
+        r#"CREATE INDEX u_name ON u(name)"#,
+        r#"CREATE INDEX u_city_age ON u(city, age)"#,
+        r#"INSERT INTO u VALUES(1,'Ann',30,'Oslo'),(2,'bob',25,'Rome'),(3,'Cat',NULL,'Oslo'),(4,'dan',41,NULL),(5,'ann',30,'Rome')"#,
+        r#"CREATE TABLE p(id INTEGER PRIMARY KEY, uid INT, tag, n REAL)"#,
+        r#"CREATE INDEX p_uid ON p(uid)"#,
+        r#"CREATE INDEX p_tag ON p(tag)"#,
+        r#"INSERT INTO p VALUES(10,1,'a',1.5),(11,1,2,2.0),(12,2,'2',NULL),(13,NULL,2.0,4.0),(14,5,'A',5.0),(15,99,NULL,6.0)"#,
+        r#"CREATE TABLE k(a TEXT, b INT, v, PRIMARY KEY(a, b)) WITHOUT ROWID"#,
+        r#"INSERT INTO k VALUES('x',1,'x1'),('x',2,'x2'),('y',1,'y1'),('z',3,NULL)"#,
+        r#"CREATE VIEW plain AS SELECT id AS k, name AS who, city, age + 1 AS next FROM u"#,
+        r#"CREATE VIEW named(a, b, c) AS SELECT u.id, p.id, p.n FROM u LEFT JOIN p ON p.uid = u.id"#,
+        r#"CREATE VIEW per_user AS SELECT uid, count(*) AS c, sum(n) AS total FROM p GROUP BY uid"#,
+        r#"CREATE VIEW per_name AS SELECT name, count(*) AS c FROM u GROUP BY name"#,
+        r#"CREATE VIEW top3 AS SELECT id, name FROM u ORDER BY id DESC LIMIT 3"#,
+        r#"CREATE VIEW ranked AS SELECT id, city, row_number() OVER (PARTITION BY city ORDER BY id) AS r FROM u"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT * FROM plain WHERE k = 3"#,
+            r#"3,'Cat','Oslo',NULL"#,
+        ),
+        (r#"SELECT who FROM plain WHERE k = '3'"#, r#"'Cat'"#),
+        (r#"SELECT k FROM plain WHERE who = 'ANN'"#, r#"1; 5"#),
+        (r#"SELECT k FROM plain WHERE next = 31"#, r#"1; 5"#),
+        (
+            r#"SELECT k FROM plain WHERE city = 'Oslo' AND next IS NULL"#,
+            r#"3"#,
+        ),
+        (
+            r#"SELECT x.k FROM plain x WHERE x.k > 1 AND x.who < 'c'"#,
+            r#"2; 5"#,
+        ),
+        (
+            r#"SELECT plain.k FROM plain WHERE plain.k IN (1, 4, 9)"#,
+            r#"1; 4"#,
+        ),
+        (
+            r#"SELECT * FROM named WHERE a = 1"#,
+            r#"1,10,1.5; 1,11,2.0"#,
+        ),
+        (
+            r#"SELECT * FROM named WHERE b IS NULL"#,
+            r#"3,NULL,NULL; 4,NULL,NULL"#,
+        ),
+        (
+            r#"SELECT * FROM named WHERE a = 3 AND b IS NULL"#,
+            r#"3,NULL,NULL"#,
+        ),
+        (r#"SELECT * FROM named WHERE c > 2"#, r#"5,14,5.0"#),
+        (r#"SELECT * FROM per_user WHERE uid = 1"#, r#"1,2,3.5"#),
+        (r#"SELECT * FROM per_user WHERE uid = 1 AND c > 2"#, r#""#),
+        (
+            r#"SELECT * FROM per_user WHERE c = 1"#,
+            r#"2,1,NULL; 5,1,5.0; 99,1,6.0; NULL,1,4.0"#,
+        ),
+        (
+            r#"SELECT * FROM per_user WHERE uid IS NULL"#,
+            r#"NULL,1,4.0"#,
+        ),
+        (r#"SELECT c FROM per_name WHERE name = 'ann'"#, r#"2"#),
+        (
+            r#"SELECT c FROM per_name WHERE name = 'ann' COLLATE BINARY OR name = 'Ann' COLLATE BINARY"#,
+            r#"2"#,
+        ),
+        (r#"SELECT id FROM top3 WHERE id < 5"#, r#"3; 4"#),
+        (r#"SELECT id FROM top3 WHERE name = 'ann'"#, r#"5"#),
+        (r#"SELECT id FROM ranked WHERE r = 2"#, r#"3; 5"#),
+        (r#"SELECT id, r FROM ranked WHERE id = 5"#, r#"5,2"#),
+        (
+            r#"SELECT k FROM plain WHERE nope = 1"#,
+            r#"error: no such column: nope"#,
+        ),
+        (
+            r#"SELECT * FROM (SELECT DISTINCT city FROM u) WHERE city > 'P'"#,
+            r#"'Rome'"#,
+        ),
+        (
+            r#"SELECT * FROM (SELECT id, name AS id2 FROM u) WHERE id = 2"#,
+            r#"2,'bob'"#,
+        ),
+        (
+            r#"SELECT * FROM (SELECT name AS id, id AS name FROM u) WHERE id = 'bob'"#,
+            r#"'bob',2"#,
+        ),
+        (
+            r#"SELECT * FROM (SELECT name AS id, id AS name FROM u) WHERE name = 2"#,
+            r#"'bob',2"#,
+        ),
+        (
+            r#"SELECT * FROM (SELECT * FROM u JOIN p ON p.uid = u.id) WHERE tag = 'a'"#,
+            r#"1,'Ann',30,'Oslo',10,1,'a',1.5"#,
+        ),
+        (
+            r#"SELECT id FROM (SELECT id FROM u UNION ALL SELECT uid FROM p) WHERE id = 1"#,
+            r#"1; 1; 1"#,
+        ),
+        (
+            r#"SELECT id FROM (SELECT id FROM u EXCEPT SELECT uid FROM p) WHERE id > 3"#,
+            r#"4"#,
+        ),
+        (
+            r#"WITH c AS (SELECT id, city FROM u) SELECT id FROM c WHERE city = 'Rome'"#,
+            r#"2; 5"#,
+        ),
+        (
+            r#"WITH c(i, t) AS (SELECT id, city FROM u) SELECT t FROM c WHERE i = 4"#,
+            r#"NULL"#,
+        ),
+        (
+            r#"WITH c AS (SELECT id, city FROM u) SELECT (SELECT count(*) FROM c), id FROM c WHERE id = 2"#,
+            r#"5,2"#,
+        ),
+        (
+            r#"WITH c AS (SELECT id, city FROM u) SELECT x.id, y.id FROM c x JOIN c y ON y.city = x.city WHERE x.id = 1"#,
+            r#"1,1; 1,3"#,
+        ),
+        (
+            r#"WITH c AS MATERIALIZED (SELECT id FROM u) SELECT * FROM c WHERE id = 5"#,
+            r#"5"#,
+        ),
+        (
+            r#"WITH c AS (SELECT count(*) AS n FROM u) SELECT n FROM c WHERE n > 10"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT u.id, v.total FROM u JOIN per_user v ON v.uid = u.id WHERE u.id = 1"#,
+            r#"1,3.5"#,
+        ),
+        (
+            r#"SELECT u.id, v.total FROM u LEFT JOIN per_user v ON v.uid = u.id WHERE u.id IN (1, 3)"#,
+            r#"1,3.5; 3,NULL"#,
+        ),
+        (
+            r#"SELECT u.id, v.total FROM u LEFT JOIN per_user v ON v.uid = u.id WHERE u.id = 3"#,
+            r#"3,NULL"#,
+        ),
+        (
+            r#"SELECT u.id, v.c FROM u LEFT JOIN per_user v ON v.uid = u.id AND v.c = 1"#,
+            r#"1,NULL; 2,1; 3,NULL; 4,NULL; 5,1"#,
+        ),
+        (
+            r#"SELECT u.id, v.c FROM u LEFT JOIN per_user v ON v.uid = u.id WHERE v.c = 1"#,
+            r#"2,1; 5,1"#,
+        ),
+        (
+            r#"SELECT u.id, v.c FROM u LEFT JOIN per_user v ON v.uid = u.id WHERE v.c IS NULL"#,
+            r#"3,NULL; 4,NULL"#,
+        ),
+        (
+            r#"SELECT u.id, v.c FROM u LEFT JOIN per_user v ON v.uid = u.id WHERE v.c IS NOT 2"#,
+            r#"2,1; 3,NULL; 4,NULL; 5,1"#,
+        ),
+        (
+            r#"SELECT id, (SELECT v.total FROM per_user v WHERE v.uid = u.id) FROM u"#,
+            r#"1,3.5; 2,NULL; 3,NULL; 4,NULL; 5,5.0"#,
+        ),
+        (
+            r#"SELECT id FROM u WHERE EXISTS (SELECT 1 FROM plain v WHERE v.who = u.name AND v.k <> u.id)"#,
+            r#"1; 5"#,
+        ),
+        (
+            r#"SELECT id FROM p WHERE EXISTS (SELECT 1 FROM plain v WHERE v.k = p.tag)"#,
+            r#"11; 12; 13"#,
+        ),
+        (r#"SELECT k FROM plain ORDER BY k DESC LIMIT 2"#, r#"5; 4"#),
+        (
+            r#"SELECT who AS k FROM plain ORDER BY k DESC, plain.k LIMIT 2"#,
+            r#"'dan'; 'Cat'"#,
+        ),
+        (
+            r#"SELECT * FROM (SELECT name AS id, id AS name FROM u) ORDER BY name LIMIT 2"#,
+            r#"'Ann',1; 'bob',2"#,
+        ),
+        (
+            r#"SELECT k FROM plain WHERE city = 'Rome' ORDER BY k LIMIT 1 OFFSET 1"#,
+            r#"5"#,
+        ),
+        (
+            r#"WITH c AS (SELECT * FROM u WHERE age > 26) SELECT name FROM c ORDER BY id LIMIT 2"#,
+            r#"'Ann'; 'dan'"#,
+        ),
+        (
+            r#"SELECT next FROM plain ORDER BY next LIMIT 3"#,
+            r#"NULL; 26; 31"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
+/// An equality between expressions over one table each is used like one between columns.
+#[test]
+fn joins_on_computed_keys_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE u(id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE, age INT, city TEXT)"#,
+        r#"CREATE INDEX u_name ON u(name)"#,
+        r#"CREATE INDEX u_city_age ON u(city, age)"#,
+        r#"INSERT INTO u VALUES(1,'Ann',30,'Oslo'),(2,'bob',25,'Rome'),(3,'Cat',NULL,'Oslo'),(4,'dan',41,NULL),(5,'ann',30,'Rome')"#,
+        r#"CREATE TABLE p(id INTEGER PRIMARY KEY, uid INT, tag, n REAL)"#,
+        r#"CREATE INDEX p_uid ON p(uid)"#,
+        r#"CREATE INDEX p_tag ON p(tag)"#,
+        r#"INSERT INTO p VALUES(10,1,'a',1.5),(11,1,2,2.0),(12,2,'2',NULL),(13,NULL,2.0,4.0),(14,5,'A',5.0),(15,99,NULL,6.0)"#,
+        r#"CREATE TABLE k(a TEXT, b INT, v, PRIMARY KEY(a, b)) WITHOUT ROWID"#,
+        r#"INSERT INTO k VALUES('x',1,'x1'),('x',2,'x2'),('y',1,'y1'),('z',3,NULL)"#,
+        r#"CREATE TABLE m(a INT, b TEXT, c)"#,
+        r#"INSERT INTO m VALUES(1,'2','1'),(2,'3',2),(3,'x',3.0),(4,NULL,'4.0'),(5,'ANN',x'35'),(6,'1',NULL),(7,'06','7 ')"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT a.id, b.id FROM u a JOIN u b ON b.id = a.id + 1"#,
+            r#"1,2; 2,3; 3,4; 4,5"#,
+        ),
+        (
+            r#"SELECT a.id, b.id FROM u a JOIN u b ON a.id + 1 = b.id WHERE a.age = b.age"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT a.id, b.id FROM u a LEFT JOIN u b ON b.id = a.id + 1"#,
+            r#"1,2; 2,3; 3,4; 4,5; 5,NULL"#,
+        ),
+        (
+            r#"SELECT a.id, b.id FROM u a LEFT JOIN u b ON b.id = a.age - 27"#,
+            r#"1,3; 2,NULL; 3,NULL; 4,NULL; 5,3"#,
+        ),
+        (
+            r#"SELECT x.a, y.a FROM m x JOIN m y ON x.a = y.b + 0"#,
+            r#"1,6; 2,1; 3,2; 6,7"#,
+        ),
+        (
+            r#"SELECT x.a, y.a FROM m x JOIN m y ON x.a = CAST(y.b AS INT)"#,
+            r#"1,6; 2,1; 3,2; 6,7"#,
+        ),
+        (
+            r#"SELECT x.a, y.a FROM m x JOIN m y ON x.b = CAST(y.a AS TEXT)"#,
+            r#"1,2; 2,3; 6,1"#,
+        ),
+        (
+            r#"SELECT x.a, y.a FROM m x JOIN m y ON x.c = y.a || ''"#,
+            r#"1,1"#,
+        ),
+        (
+            r#"SELECT x.a, y.a FROM m x JOIN m y ON x.c = +y.a"#,
+            r#"2,2; 3,3"#,
+        ),
+        (r#"SELECT x.a, y.a FROM m x JOIN m y ON +x.b = +y.a"#, r#""#),
+        (
+            r#"SELECT u.id, m.a FROM u JOIN m ON lower(m.b) = lower(u.name)"#,
+            r#"1,5; 5,5"#,
+        ),
+        (r#"SELECT u.id, m.a FROM u JOIN m ON m.b = u.name"#, r#""#),
+        (
+            r#"SELECT u.id, m.a FROM u JOIN m ON m.b COLLATE NOCASE = u.name || ''"#,
+            r#"1,5; 5,5"#,
+        ),
+        (
+            r#"SELECT u.id, m.a FROM u JOIN m ON m.b = u.name COLLATE BINARY"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT x.a, y.a, z.a FROM m x LEFT JOIN m y ON y.a = x.a * 2 LEFT JOIN m z ON z.a = coalesce(y.a, 3)"#,
+            r#"1,2,2; 2,4,4; 3,6,6; 4,NULL,3; 5,NULL,3; 6,NULL,3; 7,NULL,3"#,
+        ),
+        (
+            r#"SELECT x.a, y.a, z.a FROM m x LEFT JOIN m y ON y.a = x.a * 2 JOIN m z ON coalesce(y.a, 1) = z.a"#,
+            r#"1,2,2; 2,4,4; 3,6,6; 4,NULL,1; 5,NULL,1; 6,NULL,1; 7,NULL,1"#,
+        ),
+        (
+            r#"SELECT x.a, y.a FROM m x LEFT JOIN m y ON y.a = x.a + 5 WHERE coalesce(y.a, 0) = 0"#,
+            r#"3,NULL; 4,NULL; 5,NULL; 6,NULL; 7,NULL"#,
+        ),
+        (
+            r#"SELECT x.a, y.a, z.a FROM m x, m y, m z WHERE y.a = x.a + 1 AND z.a = x.a + y.a"#,
+            r#"1,2,3; 2,3,5; 3,4,7"#,
+        ),
+        (
+            r#"SELECT u.id, (SELECT count(*) FROM m x JOIN m y ON y.a = x.a + u.id) FROM u"#,
+            r#"1,6; 2,5; 3,4; 4,3; 5,2"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
+/// `*` gives its columns names that `ORDER BY` sees first, so a name in two tables is not ambiguous.
+#[test]
+fn order_by_can_name_a_star_column() {
+    let setup = [
+        r#"CREATE TABLE u(id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE, age INT, city TEXT)"#,
+        r#"CREATE INDEX u_name ON u(name)"#,
+        r#"CREATE INDEX u_city_age ON u(city, age)"#,
+        r#"INSERT INTO u VALUES(1,'Ann',30,'Oslo'),(2,'bob',25,'Rome'),(3,'Cat',NULL,'Oslo'),(4,'dan',41,NULL),(5,'ann',30,'Rome')"#,
+        r#"CREATE TABLE p(id INTEGER PRIMARY KEY, uid INT, tag, n REAL)"#,
+        r#"CREATE INDEX p_uid ON p(uid)"#,
+        r#"CREATE INDEX p_tag ON p(tag)"#,
+        r#"INSERT INTO p VALUES(10,1,'a',1.5),(11,1,2,2.0),(12,2,'2',NULL),(13,NULL,2.0,4.0),(14,5,'A',5.0),(15,99,NULL,6.0)"#,
+        r#"CREATE TABLE k(a TEXT, b INT, v, PRIMARY KEY(a, b)) WITHOUT ROWID"#,
+        r#"INSERT INTO k VALUES('x',1,'x1'),('x',2,'x2'),('y',1,'y1'),('z',3,NULL)"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT * FROM u JOIN p ON p.uid = u.id ORDER BY id, n"#,
+            r#"1,'Ann',30,'Oslo',10,1,'a',1.5; 1,'Ann',30,'Oslo',11,1,2,2.0; 2,'bob',25,'Rome',12,2,'2',NULL; 5,'ann',30,'Rome',14,5,'A',5.0"#,
+        ),
+        (
+            r#"SELECT * FROM u JOIN p ON p.uid = u.id ORDER BY id DESC, n LIMIT 2"#,
+            r#"5,'ann',30,'Rome',14,5,'A',5.0; 2,'bob',25,'Rome',12,2,'2',NULL"#,
+        ),
+        (
+            r#"SELECT p.*, u.* FROM u JOIN p ON p.uid = u.id ORDER BY id DESC"#,
+            r#"14,5,'A',5.0,5,'ann',30,'Rome'; 12,2,'2',NULL,2,'bob',25,'Rome'; 11,1,2,2.0,1,'Ann',30,'Oslo'; 10,1,'a',1.5,1,'Ann',30,'Oslo'"#,
+        ),
+        (
+            r#"SELECT p.n, u.* FROM u JOIN p ON p.uid = u.id ORDER BY id DESC, 1"#,
+            r#"5.0,5,'ann',30,'Rome'; NULL,2,'bob',25,'Rome'; 1.5,1,'Ann',30,'Oslo'; 2.0,1,'Ann',30,'Oslo'"#,
+        ),
+        (
+            r#"SELECT * FROM u a JOIN u b ON b.id = a.id + 1 ORDER BY name, a.id"#,
+            r#"1,'Ann',30,'Oslo',2,'bob',25,'Rome'; 2,'bob',25,'Rome',3,'Cat',NULL,'Oslo'; 3,'Cat',NULL,'Oslo',4,'dan',41,NULL; 4,'dan',41,NULL,5,'ann',30,'Rome'"#,
+        ),
+        (
+            r#"SELECT a.id, b.name, b.id AS id FROM u a JOIN u b ON b.id = a.id + 1 ORDER BY id DESC"#,
+            r#"4,'ann',5; 3,'dan',4; 2,'Cat',3; 1,'bob',2"#,
+        ),
+        (
+            r#"SELECT * FROM u a JOIN u b ON b.id > 99 ORDER BY id"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT u.name FROM u JOIN p ON p.uid = u.id ORDER BY id"#,
+            r#"error: ambiguous column name: id"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
 /// Error text, and `changes()`, `total_changes()` and `last_insert_rowid()` after each statement.
 #[test]
 fn constraint_errors_and_counters_match_sqlite() {
@@ -931,6 +1269,12 @@ fn indexed_lookups_do_not_read_whole_tables() {
         "SELECT * FROM p WHERE uid > 3 ORDER BY uid LIMIT 20",
         "SELECT * FROM p WHERE uid > 3 ORDER BY uid DESC LIMIT 20",
         "SELECT * FROM p WHERE slug LIKE '%9%' ORDER BY id LIMIT 20",
+        "SELECT * FROM (SELECT id AS k, uid FROM p) WHERE k = 7",
+        "SELECT * FROM (SELECT uid, count(*) AS c FROM p GROUP BY uid) WHERE uid = 7",
+        "SELECT * FROM (SELECT * FROM p) ORDER BY id DESC LIMIT 20",
+        "WITH c AS (SELECT * FROM p) SELECT * FROM c WHERE uid = 7 AND slug > 's'",
+        "WITH c AS (SELECT uid, count(*) AS n FROM p GROUP BY uid)
+         SELECT u.name, c.n FROM u LEFT JOIN c ON c.uid = u.id WHERE u.id = 7",
         "UPDATE p SET slug = 'x' || id WHERE uid IN (7, 8)",
         "UPDATE p SET slug = 'x' || id WHERE uid = 7 OR slug = 's9'",
         "UPDATE k SET v = 1 WHERE a = 7",
@@ -944,6 +1288,9 @@ fn indexed_lookups_do_not_read_whole_tables() {
     for sql in [
         "SELECT count(*) FROM u WHERE EXISTS (SELECT 1 FROM p WHERE p.uid = u.id)",
         "SELECT id, (SELECT count(*) FROM p WHERE p.uid = u.id) FROM u",
+        "SELECT count(*) FROM u a JOIN u b ON b.id = a.id + 1",
+        "SELECT id, (SELECT c.n FROM (SELECT uid, count(*) AS n FROM p GROUP BY uid) c
+         WHERE c.uid = u.id) FROM u",
         "UPDATE u SET name = (SELECT slug FROM p WHERE p.uid = u.id)",
         "DELETE FROM u WHERE NOT EXISTS (SELECT 1 FROM p WHERE p.uid = u.id)",
     ] {

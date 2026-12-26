@@ -5,9 +5,11 @@
 //!
 //! 1. Each base table is read with the best hint its own predicates allow. Tables already read
 //!    then narrow the others: `u.id = p.user_id` with one surviving `u` row becomes an index
-//!    lookup on `p.user_id`.
+//!    lookup on `p.user_id`. A view, subquery or CTE is filtered inside, by its own predicates and
+//!    by those that follow from a constant: `WHERE u.id = 5` means `v.user_id = 5` as well.
 //! 2. Tables are joined with hash tables over every available equality, whether it was written in
-//!    `ON`, `USING` or `WHERE`. Results are kept as tuples of row numbers until the end, so inner
+//!    `ON`, `USING` or `WHERE`. If one side is an expression over a single table (`b.id = a.id + 1`),
+//!    its value is added to that table's rows first. Results are kept as tuples of row numbers until the end, so inner
 //!    joins can run in any order and be sorted back.
 //!
 //! With a row cap (`LIMIT` without sorting, `EXISTS`) the first table is joined in growing batches
@@ -23,11 +25,12 @@ use super::planner::{
     coerce_seek_value, hint_rank, index_affinity_ok, rowid_equal_to, seek_list_is_cheaper,
     sort_dedup_values, SeekCol, SeekTarget, TaggedConj,
 };
+use super::pushdown::{freeze, is_comparison, is_constant, stand_in};
 use super::{
     apply_numeric_affinity, collect_and_conjuncts, compare_op, comparison_affinity,
-    comparison_collation_name, estimate_row_bytes, eval_expr, is_valid_schema_name, join_flag,
+    comparison_collation_name, estimate_row_bytes, eval_expr, expr_affinity, expr_collation, is_valid_schema_name, join_flag,
     real_to_exact_i64, Affinity, BinaryOp, BuiltinCollation, Collation, CompareOp, EvalEnv,
-    EvalScope, Expr, FromSource, LikeOperator, OperandCollation, QueryExec, Relation, ScopeColumn,
+    EvalScope, Expr, FromSource, LikeOperator, MemoryGuard, OperandCollation, QueryExec, Relation, ScopeColumn,
     SqlError, SqlResult, SqlValue, TableScanHint, TextEncoding,
 };
 use crate::catalog::{IndexMeta, TableMeta};
@@ -70,10 +73,22 @@ struct JoinScope {
     star_hidden: Vec<bool>,
     using_hidden: Vec<bool>,
     source_ids: Vec<u32>,
+    /// Leaf of each column, then of each computed join key.
     leaf_of: Vec<usize>,
     /// First column of each leaf, plus the total width.
     base: Vec<usize>,
     names_complete: bool,
+    /// Where in a row of its leaf each computed join key is. These keys count as columns after all
+    /// the others.
+    computed_slots: Vec<usize>,
+}
+
+/// A join key that is an expression over one leaf.
+struct ComputedKey<'q> {
+    leaf: usize,
+    expr: &'q Expr,
+    upto: usize,
+    refs: Vec<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -83,7 +98,7 @@ enum Resolved {
     Unknown,
 }
 
-/// `left = right` between columns of two different leaves (indices into [`JoinScope::columns`]).
+/// `left = right` between columns or computed keys of two different leaves.
 struct Edge<'e> {
     left: usize,
     right: usize,
@@ -185,6 +200,21 @@ impl JoinScope {
 
     fn end_of(&self, leaf: usize) -> usize {
         self.base[leaf + 1]
+    }
+
+    /// Where the rows of its leaf hold column `i`.
+    fn slot(&self, i: usize) -> usize {
+        match i.checked_sub(self.width()) {
+            Some(k) => self.computed_slots[k],
+            None => i - self.base[self.leaf_of[i]],
+        }
+    }
+
+    fn add_computed(&mut self, leaf: usize) -> usize {
+        let before = self.leaf_of[self.width()..].iter().filter(|&&l| l == leaf).count();
+        self.computed_slots.push(self.end_of(leaf) - self.base[leaf] + before);
+        self.leaf_of.push(leaf);
+        self.leaf_of.len() - 1
     }
 
     /// Resolve a name against leaves `0..=upto`, following the evaluator's lookup rules.
@@ -592,10 +622,12 @@ struct JoinRun<'r, 'q, 'x, 'e> {
     parts: &'r [JoinPart<'q>],
     tables: &'r [Option<TableLeaf<'q>>],
     conjs: Vec<Conj<'q, 'e>>,
+    computed: Vec<ComputedKey<'q>>,
     /// Rows of each leaf read so far.
     rows: Vec<Vec<Vec<SqlValue>>>,
     scanned: u64,
     scratch: Vec<SqlValue>,
+    mem: MemoryGuard<'r>,
 }
 
 impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
@@ -618,31 +650,18 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
         let Some(expr) = c.expr else {
             return Ok(true);
         };
-        let end = self.scope.end_of(c.upto);
-        let mut load = |i: usize| {
-            let leaf = self.scope.leaf_of[i];
-            let r = tuple[leaf];
-            self.scratch[i] = if r == NULL_ROW {
-                SqlValue::Null
-            } else {
-                self.rows[leaf][r as usize][i - self.scope.base[leaf]].clone()
-            };
-        };
-        if c.resolved {
-            c.refs.iter().copied().for_each(&mut load);
-        } else {
-            (0..end).for_each(&mut load);
-        }
-        let mut sc = EvalScope::simple(&self.scope.columns[..end], &self.scratch[..end]);
-        sc.hidden_unqualified = Some(&self.scope.using_hidden[..end]);
-        sc.source_ids = Some(&self.scope.source_ids[..end]);
-        let v = if self.outer_scopes.is_empty() {
-            eval_expr(expr, &[sc], self.env)?
-        } else {
-            let mut scopes = self.outer_scopes.to_vec();
-            scopes.push(sc);
-            eval_expr(expr, &scopes, self.env)?
-        };
+        let refs = c.resolved.then_some(c.refs.as_slice());
+        let v = eval_on_tuple(
+            self.env,
+            self.outer_scopes,
+            self.scope,
+            &self.rows,
+            &mut self.scratch,
+            expr,
+            refs,
+            c.upto,
+            tuple,
+        )?;
         Ok(xdb_core::value::boolean_value_enc(
             &v,
             false,
@@ -650,11 +669,38 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
         ))
     }
 
+    /// Append the computed join keys of `leaf` to its rows.
+    fn compute_keys(&mut self, leaf: usize) -> SqlResult<()> {
+        let mut tuple = vec![NULL_ROW; self.leaf_count()];
+        for key in self.computed.iter().filter(|k| k.leaf == leaf) {
+            self.exec.charge_steps(self.rows[leaf].len() as u64)?;
+            let mut bytes = 0;
+            for r in 0..self.rows[leaf].len() {
+                tuple[leaf] = r as u32;
+                let v = eval_on_tuple(
+                    self.env,
+                    self.outer_scopes,
+                    self.scope,
+                    &self.rows,
+                    &mut self.scratch,
+                    key.expr,
+                    Some(&key.refs),
+                    key.upto,
+                    &tuple,
+                )?;
+                bytes += estimate_row_bytes(std::slice::from_ref(&v));
+                self.rows[leaf][r].push(v);
+            }
+            self.mem.reserve(bytes)?;
+        }
+        Ok(())
+    }
+
     fn value(&self, tuple: &[u32], col: usize) -> &SqlValue {
         let leaf = self.scope.leaf_of[col];
         match tuple[leaf] {
             NULL_ROW => &SqlValue::Null,
-            r => &self.rows[leaf][r as usize][col - self.scope.base[leaf]],
+            r => &self.rows[leaf][r as usize][self.scope.slot(col)],
         }
     }
 
@@ -728,13 +774,16 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
             } else {
                 continue;
             };
+            if here >= self.scope.width() {
+                continue;
+            }
             let from = self.scope.leaf_of[there];
             let source = &self.rows[from];
             if self.scanned & bit(from) == 0 || source.len() > limit.saturating_mul(4) {
                 continue;
             }
             let col = here - self.scope.base[leaf];
-            let values = source.iter().map(|r| &r[there - self.scope.base[from]]);
+            let values = source.iter().map(|r| &r[self.scope.slot(there)]);
             let is_rowid = t.tmeta.has_rowid
                 && (col >= t.tmeta.columns.len() || t.tmeta.ipk_column == Some(col));
             let (hint, n) = if is_rowid {
@@ -796,7 +845,8 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
             )?;
         }
         self.scanned |= bit(leaf);
-        self.prefilter(leaf)
+        self.prefilter(leaf)?;
+        self.compute_keys(leaf)
     }
 
     /// Apply the predicates that involve `leaf` alone.
@@ -1056,7 +1106,6 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
     fn join_step(&mut self, step: &mut Step, tuples: &[u32], want: usize) -> SqlResult<Vec<u32>> {
         let n = self.leaf_count();
         let leaf = step.leaf;
-        let base = self.scope.base[leaf];
         let n_rows = self.rows[leaf].len();
         if step.table.is_none()
             && !step.hashable.is_empty()
@@ -1064,7 +1113,7 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
         {
             self.exec.charge_steps(n_rows as u64)?;
             step.table = Some(RowHash::build(n_rows, |r| {
-                self.hash_key(&step.hashable, |here, _| &self.rows[leaf][r][here - base])
+                self.hash_key(&step.hashable, |here, _| &self.rows[leaf][r][self.scope.slot(here)])
             }));
         }
 
@@ -1094,9 +1143,9 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
                     let row = &self.rows[leaf][r as usize];
                     self.conjs[ci].edge.as_ref().is_some_and(|e| {
                         if here == e.left {
-                            e.matches(&row[here - base], self.value(t, there))
+                            e.matches(&row[self.scope.slot(here)], self.value(t, there))
                         } else {
-                            e.matches(self.value(t, there), &row[here - base])
+                            e.matches(self.value(t, there), &row[self.scope.slot(here)])
                         }
                     })
                 });
@@ -1153,7 +1202,7 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
             let leaf = self.scope.leaf_of[col];
             self.rows[leaf].iter().any(|r| {
                 matches!(
-                    r[col - self.scope.base[leaf]],
+                    r[self.scope.slot(col)],
                     SqlValue::Int(_) | SqlValue::Real(_)
                 )
             })
@@ -1164,6 +1213,12 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
     /// Build the joined rows, moving each table row into its last use.
     fn materialize(&mut self, tuples: &[u32]) -> SqlResult<Vec<Vec<SqlValue>>> {
         let n = self.leaf_count();
+        for key in &self.computed {
+            let width = self.scope.end_of(key.leaf) - self.scope.base[key.leaf];
+            for row in &mut self.rows[key.leaf] {
+                row.truncate(width);
+            }
+        }
         let mut uses: Vec<Vec<u32>> = self.rows.iter().map(|r| vec![0; r.len()]).collect();
         for t in tuples.chunks_exact(n) {
             for (leaf, &r) in t.iter().enumerate() {
@@ -1228,25 +1283,37 @@ impl QueryExec<'_> {
 
         // Leaves: base tables get column metadata only; anything else is evaluated right away.
         let mut tables: Vec<Option<TableLeaf<'_>>> = Vec::with_capacity(n);
-        let mut rels: Vec<Relation> = Vec::with_capacity(n);
+        let mut known: Vec<Option<Relation>> = Vec::with_capacity(n);
         for p in &parts {
-            if let FromSource::Table(ft) = p.source {
-                if let Some((leaf, rel)) = self.table_leaf(ft, where_expr, needed_col_names)? {
-                    tables.push(Some(leaf));
-                    rels.push(rel);
-                    continue;
-                }
-            }
-            tables.push(None);
-            rels.push(self.eval_from_depth(
-                p.source,
-                None,
-                true,
-                None,
-                needed_col_names,
-                outer_scopes,
-                depth + 1,
-            )?);
+            let leaf = match p.source {
+                FromSource::Table(ft) => self.table_leaf(ft, where_expr, needed_col_names)?,
+                _ => None,
+            };
+            let (table, rel) = leaf.unzip();
+            tables.push(table);
+            known.push(rel);
+        }
+        let filters: Vec<Option<Expr>> = (0..n)
+            .map(|leaf| {
+                known[leaf].is_none().then(|| {
+                    self.leaf_filter(&parts, leaf, &known, where_expr, names_complete, outer_scopes, env)
+                })?
+            })
+            .collect();
+        let mut rels: Vec<Relation> = Vec::with_capacity(n);
+        for ((p, rel), filter) in parts.iter().zip(known).zip(&filters) {
+            rels.push(match rel {
+                Some(rel) => rel,
+                None => self.eval_from_depth(
+                    p.source,
+                    filter.as_ref(),
+                    false,
+                    None,
+                    needed_col_names,
+                    outer_scopes,
+                    depth + 1,
+                )?,
+            });
         }
 
         let mut scope = JoinScope {
@@ -1257,6 +1324,7 @@ impl QueryExec<'_> {
             leaf_of: Vec::new(),
             base: vec![0],
             names_complete,
+            computed_slots: Vec::new(),
         };
         let mut rows = Vec::with_capacity(n);
         let mut using_edges: Vec<(usize, usize, usize)> = Vec::new();
@@ -1298,6 +1366,7 @@ impl QueryExec<'_> {
         }
 
         let mut conjs = Vec::new();
+        let mut computed: Vec<ComputedKey<'_>> = Vec::new();
         for &(leaf, l, r) in &using_edges {
             conjs.push(Conj {
                 expr: None,
@@ -1307,7 +1376,7 @@ impl QueryExec<'_> {
                 refs: vec![l, r],
                 resolved: true,
                 pure: true,
-                edge: Some(make_edge(&scope, l, r, env)?),
+                edge: Some(make_edge(EdgeSide::column(&scope, l), EdgeSide::column(&scope, r), env)?),
                 done: false,
             });
         }
@@ -1342,19 +1411,16 @@ impl QueryExec<'_> {
                         left,
                         right,
                         ..
-                    } => match (left.as_ref(), right.as_ref()) {
-                        (Expr::Column(a), Expr::Column(b)) => {
-                            match (scope.resolve(a, upto), scope.resolve(b, upto)) {
-                                (Resolved::Col(l), Resolved::Col(r))
-                                    if scope.leaf_of[l] != scope.leaf_of[r] =>
-                                {
-                                    Some(make_edge(&scope, l, r, env)?)
-                                }
-                                _ => None,
-                            }
-                        }
-                        _ => None,
-                    },
+                    } => self.key_edge(
+                        &mut scope,
+                        &parts,
+                        &mut computed,
+                        (left, right),
+                        upto,
+                        facts.resolved && facts.pure,
+                        outer_scopes,
+                        env,
+                    )?,
                     _ => None,
                 };
                 conjs.push(Conj {
@@ -1393,9 +1459,11 @@ impl QueryExec<'_> {
                 parts: &parts,
                 tables: &tables,
                 conjs,
+                computed,
                 rows,
                 scanned: 0,
                 scratch: vec![SqlValue::Null; scope.width()],
+                mem: self.make_mem_guard(),
             };
             run.read_all()?;
             let tuples = run.join_all(row_cap)?;
@@ -1450,20 +1518,35 @@ impl QueryExec<'_> {
     }
 }
 
-fn make_edge<'e>(
-    scope: &JoinScope,
-    left: usize,
-    right: usize,
-    env: &EvalEnv<'e>,
-) -> SqlResult<Edge<'e>> {
-    let (l, r) = (&scope.columns[left], &scope.columns[right]);
-    fn operand(c: &ScopeColumn) -> Option<OperandCollation<'_>> {
-        (!c.collation.is_empty()).then_some(OperandCollation {
-            name: Some(&c.collation),
+/// One side of an [`Edge`].
+struct EdgeSide {
+    index: usize,
+    affinity: Option<Affinity>,
+    collation: Option<String>,
+    explicit: bool,
+}
+
+impl EdgeSide {
+    fn column(scope: &JoinScope, index: usize) -> Self {
+        let c = &scope.columns[index];
+        Self {
+            index,
+            affinity: Some(c.affinity),
+            collation: (!c.collation.is_empty()).then(|| c.collation.clone()),
             explicit: false,
+        }
+    }
+
+    fn operand(&self) -> Option<OperandCollation<'_>> {
+        self.collation.as_deref().map(|name| OperandCollation {
+            name: Some(name),
+            explicit: self.explicit,
         })
     }
-    let coll_name = comparison_collation_name(operand(l), operand(r))
+}
+
+fn make_edge<'e>(l: EdgeSide, r: EdgeSide, env: &EvalEnv<'e>) -> SqlResult<Edge<'e>> {
+    let coll_name = comparison_collation_name(l.operand(), r.operand())
         .unwrap_or("BINARY")
         .to_string();
     let coll = env.lookup_collation(&coll_name)?;
@@ -1475,11 +1558,281 @@ fn make_edge<'e>(
         _ => None,
     };
     Ok(Edge {
-        left,
-        right,
-        aff: comparison_affinity(Some(l.affinity), Some(r.affinity)),
+        left: l.index,
+        right: r.index,
+        aff: comparison_affinity(l.affinity, r.affinity),
         coll: Some(coll),
         coll_name,
         hash_kind,
     })
+}
+
+/// Value of `expr` for a tuple of row numbers. `refs` lists the columns it uses, if known.
+#[allow(clippy::too_many_arguments)]
+fn eval_on_tuple(
+    env: &EvalEnv<'_>,
+    outer_scopes: &[EvalScope<'_>],
+    scope: &JoinScope,
+    rows: &[Vec<Vec<SqlValue>>],
+    scratch: &mut [SqlValue],
+    expr: &Expr,
+    refs: Option<&[usize]>,
+    upto: usize,
+    tuple: &[u32],
+) -> SqlResult<SqlValue> {
+    let end = scope.end_of(upto);
+    let mut load = |i: usize| {
+        let leaf = scope.leaf_of[i];
+        scratch[i] = match tuple[leaf] {
+            NULL_ROW => SqlValue::Null,
+            r => rows[leaf][r as usize][i - scope.base[leaf]].clone(),
+        };
+    };
+    match refs {
+        Some(refs) => refs.iter().copied().for_each(&mut load),
+        None => (0..end).for_each(&mut load),
+    }
+    let mut sc = EvalScope::simple(&scope.columns[..end], &scratch[..end]);
+    sc.hidden_unqualified = Some(&scope.using_hidden[..end]);
+    sc.source_ids = Some(&scope.source_ids[..end]);
+    if outer_scopes.is_empty() {
+        eval_expr(expr, &[sc], env)
+    } else {
+        let mut scopes = outer_scopes.to_vec();
+        scopes.push(sc);
+        eval_expr(expr, &scopes, env)
+    }
+}
+
+/// What qualified names call the columns of `source`. `None` if there may be several names.
+fn leaf_alias(source: &FromSource) -> Option<&str> {
+    let name = match source {
+        FromSource::Table(ft) => ft.alias.as_ref().unwrap_or(&ft.name),
+        FromSource::Function(ff) => ff.alias.as_ref().unwrap_or(&ff.name),
+        // Without an alias its columns cannot be qualified.
+        FromSource::Subquery(fs) => return Some(fs.alias.as_ref().map_or("", |a| &a.name)),
+        FromSource::Group(fg) => fg.alias.as_ref()?,
+        FromSource::Join { .. } => return None,
+    };
+    Some(&name.name)
+}
+
+/// Is `e` a comparison that rejects a row in which all columns of `alias` are `NULL`?
+fn rejects_null_leaf(e: &Expr, alias: &str) -> bool {
+    let ours = |e: &Expr| {
+        matches!(e, Expr::Column(c) if c.table.as_ref().is_some_and(|t| t.name.eq_ignore_ascii_case(alias)))
+    };
+    match e {
+        Expr::Binary {
+            op, left, right, ..
+        } => {
+            is_comparison(*op)
+                && !matches!(op, BinaryOp::Is | BinaryOp::IsNot)
+                && (ours(left) || ours(right))
+        }
+        Expr::Between {
+            operand, not: false, ..
+        } => ours(operand),
+        Expr::InList { operand, items, .. } => !items.is_empty() && ours(operand),
+        Expr::IsNull {
+            operand, not: true, ..
+        } => ours(operand),
+        _ => false,
+    }
+}
+
+impl QueryExec<'_> {
+    /// Conditions a row of the view, subquery or CTE at `leaf` has to meet to matter, as far as
+    /// they use its columns by qualified name.
+    #[allow(clippy::too_many_arguments)]
+    fn leaf_filter(
+        &self,
+        parts: &[JoinPart<'_>],
+        leaf: usize,
+        known: &[Option<Relation>],
+        where_expr: Option<&Expr>,
+        names_complete: bool,
+        outer_scopes: &[EvalScope<'_>],
+        env: &EvalEnv<'_>,
+    ) -> Option<Expr> {
+        let aliases: Vec<&str> = parts
+            .iter()
+            .map(|p| leaf_alias(p.source))
+            .collect::<Option<_>>()?;
+        let part_called = |c: &ColumnRef| -> Option<Option<usize>> {
+            let t = c.table.as_ref().filter(|_| c.schema.is_none())?;
+            let mut at = (0..parts.len()).filter(|&i| aliases[i].eq_ignore_ascii_case(&t.name));
+            match (at.next(), at.next()) {
+                (found, None) => Some(found),
+                _ => None,
+            }
+        };
+        let alias = aliases[leaf];
+        if alias.is_empty() {
+            return None;
+        }
+
+        // Conditions every row of the result meets, and those of this leaf's own join.
+        let mut all: Vec<(&Expr, bool)> = Vec::new();
+        let ons = parts.iter().enumerate().filter_map(|(j, p)| {
+            (j == leaf || !p.left_join).then_some((p.on?, j == leaf))
+        });
+        for (clause, own) in ons.chain(where_expr.map(|w| (w, false))) {
+            let mut exprs = Vec::new();
+            collect_and_conjuncts(clause, &mut exprs);
+            all.extend(exprs.into_iter().map(|e| (e, own)));
+        }
+
+        // `c` as a constant, if a condition makes it one or it belongs to an enclosing query.
+        let constant = |c: &ColumnRef, on_the_left: bool| -> Option<Expr> {
+            let Some(part) = part_called(c)? else {
+                return names_complete.then(|| freeze(c, on_the_left, outer_scopes))?;
+            };
+            let mut columns = known[part].as_ref()?.columns.iter();
+            let col = columns.find(|k| k.name.eq_ignore_ascii_case(&c.column.name))?;
+            if !(col.collation.is_empty() || col.collation.eq_ignore_ascii_case("BINARY")) {
+                return None;
+            }
+            let same = |e: &Expr| {
+                matches!(e, Expr::Column(k)
+                    if part_called(k) == Some(Some(part))
+                        && k.column.name.eq_ignore_ascii_case(&c.column.name))
+            };
+            all.iter().find_map(|(e, _)| {
+                let Expr::Binary {
+                    op: BinaryOp::Eq,
+                    left,
+                    right,
+                    ..
+                } = e
+                else {
+                    return None;
+                };
+                let value = match (left.as_ref(), right.as_ref()) {
+                    (l, r) if same(l) && is_constant(r) => r,
+                    (l, r) if same(r) && is_constant(l) => l,
+                    _ => return None,
+                };
+                let value = eval_expr(value, outer_scopes, env).ok()?;
+                stand_in(&value, col.affinity, &col.collation, on_the_left, c.span)
+            })
+        };
+
+        let ours = |e: &Expr| matches!(e, Expr::Column(c) if part_called(c) == Some(Some(leaf)));
+        let mut out: Option<Expr> = None;
+        for &(e, own) in &all {
+            if !own && parts[leaf].left_join && !rejects_null_leaf(e, alias) {
+                continue;
+            }
+            let mut e = e.clone();
+            if let Expr::Binary {
+                op, left, right, ..
+            } = &mut e
+            {
+                let other = match (ours(left), ours(right)) {
+                    (true, false) => Some((right, false)),
+                    (false, true) => Some((left, true)),
+                    _ => None,
+                };
+                if let (true, Some((side, on_the_left))) = (is_comparison(*op), other) {
+                    if let Expr::Column(c) = side.as_ref() {
+                        match constant(c, on_the_left) {
+                            Some(k) => **side = k,
+                            None => continue,
+                        }
+                    }
+                }
+            }
+            out = Some(match out {
+                Some(first) => Expr::Binary {
+                    span: e.span(),
+                    op: BinaryOp::And,
+                    left: Box::new(first),
+                    right: Box::new(e),
+                },
+                None => e,
+            });
+        }
+        out
+    }
+
+    /// `left = right` as an edge, if each side is a column or can be computed from the columns of
+    /// one leaf. `computable`: it cannot fail, so it may be evaluated for rows that never join.
+    #[allow(clippy::too_many_arguments)]
+    fn key_edge<'q, 'e>(
+        &self,
+        scope: &mut JoinScope,
+        parts: &[JoinPart<'_>],
+        computed: &mut Vec<ComputedKey<'q>>,
+        (left, right): (&'q Expr, &'q Expr),
+        upto: usize,
+        computable: bool,
+        outer_scopes: &[EvalScope<'_>],
+        env: &EvalEnv<'e>,
+    ) -> SqlResult<Option<Edge<'e>>> {
+        enum Side {
+            Column(usize),
+            Computed(usize, Vec<usize>),
+        }
+        let side = |scope: &JoinScope, e: &Expr| -> Option<Side> {
+            if let Expr::Column(c) = e {
+                return match scope.resolve(c, upto) {
+                    Resolved::Col(i) => Some(Side::Column(i)),
+                    _ => None,
+                };
+            }
+            let mut facts = ExprFacts {
+                refs: Vec::new(),
+                resolved: true,
+                pure: true,
+                simple: true,
+            };
+            walk_facts(self, scope, e, upto, &mut facts);
+            let leaf = scope.leaf_of[*facts.refs.first()?];
+            let single = facts.refs.iter().all(|&i| scope.leaf_of[i] == leaf);
+            // A null-extended row has no computed value, which is right only if that is `NULL`.
+            (computable
+                && single
+                && (!parts[leaf].left_join || null_with_leaf(scope, e, upto, leaf)))
+            .then_some(Side::Computed(leaf, facts.refs))
+        };
+        let (Some(l), Some(r)) = (side(scope, left), side(scope, right)) else {
+            return Ok(None);
+        };
+        let leaf_of = |s: &Side| match s {
+            Side::Column(i) => scope.leaf_of[*i],
+            Side::Computed(leaf, _) => *leaf,
+        };
+        if leaf_of(&l) == leaf_of(&r) {
+            return Ok(None);
+        }
+        let mut finish = |s: Side, expr: &'q Expr| match s {
+            Side::Column(i) => EdgeSide::column(scope, i),
+            Side::Computed(leaf, refs) => {
+                let end = scope.end_of(upto);
+                let mut scopes = outer_scopes.to_vec();
+                let mut sc = EvalScope::simple(&scope.columns[..end], &[]);
+                sc.hidden_unqualified = Some(&scope.using_hidden[..end]);
+                sc.source_ids = Some(&scope.source_ids[..end]);
+                scopes.push(sc);
+                let affinity = expr_affinity(expr, &scopes);
+                let collation = expr_collation(expr, &scopes);
+                drop(scopes);
+                computed.push(ComputedKey {
+                    leaf,
+                    expr,
+                    upto,
+                    refs,
+                });
+                EdgeSide {
+                    index: scope.add_computed(leaf),
+                    affinity,
+                    collation: collation.name,
+                    explicit: collation.explicit,
+                }
+            }
+        };
+        let (l, r) = (finish(l, left), finish(r, right));
+        make_edge(l, r, env).map(Some)
+    }
 }

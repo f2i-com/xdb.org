@@ -1,6 +1,10 @@
 //! Common table expressions.
 //!
-//! An ordinary one is evaluated once, before the statement that uses it. A recursive one keeps
+//! An ordinary one is evaluated when it is first read, and then kept. If that first reader wants only
+//! some of the rows, they are looked up on their own, as if the CTE was a `FROM` subquery; many are
+//! read just once. The next reader gets the whole table.
+//!
+//! A recursive one keeps
 //! SQLite's queue of rows still to be expanded and makes new rows only as they are read, so
 //! `LIMIT`, `EXISTS` or not being used at all stops a recursion that would not end by itself.
 //!
@@ -10,11 +14,12 @@
 //! position in the queue ([`QUEUE_COLUMN`]) through the join, and the results are put back in that
 //! order.
 
-use std::cell::{Ref, RefCell};
+use std::cell::{OnceCell, Ref, RefCell};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use std::rc::Rc;
 
+use super::pushdown::Reader;
 use super::{
     apply_cte_column_names, compare_ordered_val, compound_columns, estimate_row_bytes,
     eval_expr, eval_limit_int, expand_result_columns, expr_contains_aggregate,
@@ -44,13 +49,29 @@ const QUEUE_COLUMN: &str = "\0queue";
 /// What is left to do for the rows of a [`CteTable`].
 enum Rest<'a> {
     Done,
+    Query(Box<Deferred<'a>>),
     Recursion(Box<Recursion<'a>>),
     /// Reading ahead hit this error; it counts once a reader gets that far.
     Failed(SqlError),
 }
 
+/// An ordinary CTE that has not been evaluated.
+struct Deferred<'a> {
+    exec: QueryExec<'a>,
+    cte: CommonTableExpr,
+    /// A reader has already been given a selection of the rows.
+    narrowed: bool,
+}
+
+impl Deferred<'_> {
+    fn run(&self) -> SqlResult<(Vec<ScopeColumn>, Vec<Row>)> {
+        let (cols, rows) = self.exec.execute_select_stmt(&self.cte.select, &[])?;
+        Ok((apply_cte_column_names(&self.cte, &cols)?, rows))
+    }
+}
+
 pub(super) struct CteTable<'a> {
-    pub(super) columns: Vec<ScopeColumn>,
+    columns: OnceCell<Vec<ScopeColumn>>,
     rows: RefCell<Vec<Row>>,
     rest: RefCell<Rest<'a>>,
     mem: RefCell<MemoryGuard<'a>>,
@@ -59,11 +80,67 @@ pub(super) struct CteTable<'a> {
 impl<'a> CteTable<'a> {
     fn new(columns: Vec<ScopeColumn>, rows: Vec<Row>, rest: Rest<'a>, mem: MemoryGuard<'a>) -> Self {
         Self {
-            columns,
+            columns: OnceCell::from(columns),
             rows: RefCell::new(rows),
             rest: RefCell::new(rest),
             mem: RefCell::new(mem),
         }
+    }
+
+    fn deferred(query: Deferred<'a>) -> Self {
+        let mem = MemoryGuard::new(query.exec.options.meter.as_deref());
+        Self {
+            columns: OnceCell::new(),
+            rows: RefCell::default(),
+            rest: RefCell::new(Rest::Query(Box::new(query))),
+            mem: RefCell::new(mem),
+        }
+    }
+
+    pub(super) fn columns(&self) -> SqlResult<&[ScopeColumn]> {
+        if self.columns.get().is_none() {
+            if let Rest::Query(q) = &*self.rest.borrow() {
+                let checker = q.exec.child_with_ctes(q.exec.ctes.clone()).with_validate_only();
+                let (cols, _) = checker.execute_select_stmt(&q.cte.select, &[])?;
+                let _ = self.columns.set(apply_cte_column_names(&q.cte, &cols)?);
+            }
+        }
+        Ok(self.columns.get().map_or(&[], Vec::as_slice))
+    }
+
+    /// Only the rows its first reader needs. `None` if it has to be the whole table.
+    fn narrowed(&self, reader: &Reader<'_>) -> SqlResult<Option<Relation>> {
+        let mut rest = self.rest.borrow_mut();
+        let Rest::Query(q) = &mut *rest else {
+            return Ok(None);
+        };
+        if std::mem::replace(&mut q.narrowed, true) || q.cte.materialized == Some(true) {
+            return Ok(None);
+        }
+        let select = &q.cte.select;
+        let names: Option<Vec<String>> = q
+            .cte
+            .columns
+            .as_ref()
+            .map(|cols| cols.iter().map(|c| c.name.name.clone()).collect());
+        let pushed = q.exec.push_into(select, names.as_deref(), reader);
+        let cap = match &pushed {
+            Some(p) => p.cap,
+            None => reader.cap.filter(|_| reader.filter.is_none()),
+        };
+        if (pushed.is_none() && cap.is_none())
+            // Another reader must see the same rows.
+            || !select_stmt_is_uncorrelated(select, &[], q.exec.catalog, &q.exec.ctes, q.exec.options)
+        {
+            return Ok(None);
+        }
+        let select = pushed.as_ref().map_or(select, |p| &p.select);
+        let (cols, _, rows) = q.exec.execute_select_stmt_capped(select, &[], cap)?;
+        let _ = self.columns.set(apply_cte_column_names(&q.cte, &cols)?);
+        drop(rest);
+        let mut rel = self.relation(reader.alias.unwrap_or_default())?;
+        rel.rows = rows;
+        Ok(Some(rel))
     }
 
     /// Make rows until there are `want`, or all of them. An error matters only if it left fewer
@@ -76,6 +153,15 @@ impl<'a> CteTable<'a> {
         let recursion = match &mut *rest {
             Rest::Done => return Ok(()),
             Rest::Failed(e) => return Err(e.clone()),
+            Rest::Query(q) => {
+                let (columns, rows) = q.run()?;
+                let bytes = rows.iter().map(|r| estimate_row_bytes(r)).sum();
+                self.mem.borrow_mut().reserve(bytes)?;
+                let _ = self.columns.set(columns);
+                self.rows.replace(rows);
+                *rest = Rest::Done;
+                return Ok(());
+            }
             Rest::Recursion(r) => r,
         };
         let mut rows = self.rows.take();
@@ -107,7 +193,7 @@ impl<'a> CteTable<'a> {
         to_the_end: bool,
         visit: &mut dyn FnMut(&[SqlValue]) -> SqlResult<bool>,
     ) -> SqlResult<()> {
-        if to_the_end || matches!(*self.rest.borrow(), Rest::Done) {
+        if to_the_end || matches!(*self.rest.borrow(), Rest::Done | Rest::Query(_)) {
             for row in self.all()?.iter() {
                 if !visit(row)? {
                     break;
@@ -131,22 +217,22 @@ impl<'a> CteTable<'a> {
     }
 
     /// Row-less relation for a use of this CTE under `alias`.
-    fn relation(&self, alias: &str) -> Relation {
+    fn relation(&self, alias: &str) -> SqlResult<Relation> {
         let columns: Vec<ScopeColumn> = self
-            .columns
+            .columns()?
             .iter()
             .map(|c| ScopeColumn {
                 table: Some(alias.to_string()),
                 ..c.clone()
             })
             .collect();
-        Relation {
+        Ok(Relation {
             star_hidden: columns.iter().map(|c| c.name == QUEUE_COLUMN).collect(),
             using_hidden: vec![false; columns.len()],
             source_ids: vec![0; columns.len()],
             rows: Vec::new(),
             columns,
-        }
+        })
     }
 }
 
@@ -524,6 +610,22 @@ impl<'a> QueryExec<'a> {
             }
         }
         let runner = self.child_with_ctes(existing.clone());
+        if !self.validate_only
+            && (outer_scopes.is_empty()
+                || select_stmt_is_uncorrelated(
+                    &cte.select,
+                    outer_scopes,
+                    self.catalog,
+                    existing,
+                    self.options,
+                ))
+        {
+            return Ok(CteTable::deferred(Deferred {
+                exec: runner,
+                cte: cte.clone(),
+                narrowed: false,
+            }));
+        }
         let (cols, rows) = runner.execute_select_stmt(&cte.select, outer_scopes)?;
         let mut mem = MemoryGuard::new(self.options.meter.as_deref());
         mem.reserve(rows.iter().map(|r| estimate_row_bytes(r)).sum())?;
@@ -839,7 +941,7 @@ impl<'a> QueryExec<'a> {
         rows.drain(..offset.min(rows.len()));
         if cte.select.order_by_all.is_some() {
             rows = self.apply_order_and_limit(
-                &table.columns,
+                table.columns()?,
                 rows,
                 None,
                 None,
@@ -919,7 +1021,7 @@ impl<'a> QueryExec<'a> {
         let core = expanded.as_ref().unwrap_or(core);
         let alias = ft.alias.as_ref().unwrap_or(&ft.name).name.as_str();
         let from = CteTable::new(columns.to_vec(), Vec::new(), Rest::Done, MemoryGuard::new(None))
-            .relation(alias);
+            .relation(alias)?;
         Ok(Some(SimpleTerm {
             distinct: term.distinct,
             filter: core.where_clause.clone(),
@@ -928,15 +1030,21 @@ impl<'a> QueryExec<'a> {
         }))
     }
 
-    /// Relation for `FROM cte`, with at most `row_cap` rows.
+    /// Relation for `FROM cte`. Rows that `reader` does not need may be missing.
     pub(super) fn cte_relation(
         &self,
         cte: &CteTable<'_>,
-        alias: &str,
-        row_cap: Option<usize>,
+        reader: &Reader<'_>,
     ) -> SqlResult<Relation> {
-        let mut rel = cte.relation(alias);
-        if !self.validate_only {
+        let alias = reader.alias.unwrap_or_default();
+        if self.validate_only {
+            return cte.relation(alias);
+        }
+        if let Some(rel) = cte.narrowed(reader)? {
+            return Ok(rel);
+        }
+        let row_cap = reader.cap.filter(|_| reader.filter.is_none());
+        {
             let rows = match row_cap {
                 Some(cap) => {
                     cte.fill(cap, cap, &[])?;
@@ -948,9 +1056,10 @@ impl<'a> QueryExec<'a> {
             self.charge_steps((rows.len() as u64).max(1))?;
             let bytes = rows.iter().map(|r| estimate_row_bytes(r)).sum();
             MemoryGuard::new(self.options.meter.as_deref()).reserve(bytes)?;
+            let mut rel = cte.relation(alias)?;
             rel.rows = rows.to_vec();
+            Ok(rel)
         }
-        Ok(rel)
     }
 
     /// `FROM cte WHERE ...` with nothing else in `FROM`: only matching rows are copied, and rows
@@ -962,6 +1071,7 @@ impl<'a> QueryExec<'a> {
         outer_scopes: &[EvalScope<'_>],
         env: &EvalEnv<'_>,
         row_cap: Option<usize>,
+        top: Option<(&SelectCore, &[OrderingTerm], usize)>,
     ) -> SqlResult<Option<Relation>> {
         let (false, FromSource::Table(ft), Some(where_expr)) =
             (self.validate_only, source, where_expr)
@@ -974,9 +1084,37 @@ impl<'a> QueryExec<'a> {
         let Some(cte) = self.ctes.get(&ft.name.name.to_ascii_lowercase()) else {
             return Ok(None);
         };
-        let mut rel = cte.relation(&ft.alias.as_ref().unwrap_or(&ft.name).name);
-        let mut compiled = self.row_filter(&rel, where_expr, outer_scopes, env)?;
+        let alias = &ft.alias.as_ref().unwrap_or(&ft.name).name;
         let cap = row_cap.unwrap_or(usize::MAX);
+        let reader = Reader {
+            alias: Some(alias),
+            filter: Some(where_expr),
+            names_complete: true,
+            scopes: outer_scopes,
+            cap: row_cap,
+            top,
+        };
+        if let Some(mut rel) = cte.narrowed(&reader)? {
+            let mut compiled = self.row_filter(&rel, where_expr, outer_scopes, env)?;
+            let rows = std::mem::take(&mut rel.rows);
+            let mut kept = Vec::with_capacity(rows.len());
+            for row in rows {
+                if kept.len() == cap {
+                    break;
+                }
+                self.charge_steps(1)?;
+                if self.keep_row(&rel, &mut compiled, where_expr, &row, outer_scopes, env)? {
+                    kept.push(row);
+                }
+            }
+            rel.rows = kept;
+            return Ok(Some(rel));
+        }
+        if row_cap.is_none() {
+            cte.all()?;
+        }
+        let mut rel = cte.relation(alias)?;
+        let mut compiled = self.row_filter(&rel, where_expr, outer_scopes, env)?;
         if cap == 0 {
             return Ok(Some(rel));
         }

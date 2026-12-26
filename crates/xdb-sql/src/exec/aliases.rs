@@ -11,7 +11,7 @@ use super::{
 use xdb_parser::ColumnRef;
 
 /// Visit every column reference outside nested subqueries, replacing it if `f` returns something.
-fn rewrite_columns(expr: &mut Expr, f: &mut dyn FnMut(&ColumnRef) -> SqlResult<Option<Expr>>) -> SqlResult<()> {
+pub(super) fn rewrite_columns(expr: &mut Expr, f: &mut dyn FnMut(&ColumnRef) -> SqlResult<Option<Expr>>) -> SqlResult<()> {
     match expr {
         Expr::Column(c) => {
             if let Some(new) = f(c)? {

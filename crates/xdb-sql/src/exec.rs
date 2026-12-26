@@ -39,9 +39,11 @@ mod aliases;
 mod cte;
 mod joins;
 mod planner;
+mod pushdown;
 
 use cte::CteMap;
 use planner::expr_is_seek_const;
+use pushdown::{Reader, ViewCache};
 
 /// Maximum nested query/compound/join recursion depth to prevent host stack overflow.
 const MAX_QUERY_DEPTH: usize = 128;
@@ -248,6 +250,7 @@ struct QueryExec<'a> {
     options: &'a QueryOptions,
     params: &'a QueryParams,
     ctes: CteMap<'a>,
+    views: ViewCache,
     view_depth: usize,
     active_views: Vec<String>,
     query_depth: usize,
@@ -267,6 +270,7 @@ impl<'a> QueryExec<'a> {
             options,
             params,
             ctes: HashMap::new(),
+            views: ViewCache::default(),
             view_depth: 0,
             active_views: Vec::new(),
             query_depth: 0,
@@ -287,6 +291,7 @@ impl<'a> QueryExec<'a> {
             options: self.options,
             params: self.params,
             ctes,
+            views: Rc::clone(&self.views),
             view_depth: self.view_depth,
             active_views: self.active_views.clone(),
             query_depth: self.query_depth + 1,
@@ -362,6 +367,27 @@ impl<'a> QueryExec<'a> {
             return child.execute_select_no_with(stmt, outer_scopes, reader_cap);
         }
         self.execute_select_no_with(stmt, outer_scopes, reader_cap)
+    }
+
+    /// Run the `SELECT` behind a view or `FROM` subquery whose results are called `names` if that
+    /// is given. Rows that `reader` does not need may be missing.
+    fn execute_derived(
+        &self,
+        select: &SelectStmt,
+        names: Option<&[String]>,
+        reader: &Reader<'_>,
+        outer_scopes: &[EvalScope<'_>],
+    ) -> SqlResult<SelectRowsMeta> {
+        if self.validate_only {
+            return self.execute_select_stmt_meta(select, outer_scopes);
+        }
+        match self.push_into(select, names, reader) {
+            Some(p) => self.execute_select_stmt_capped(&p.select, outer_scopes, p.cap),
+            None => {
+                let cap = reader.cap.filter(|_| reader.filter.is_none());
+                self.execute_select_stmt_capped(select, outer_scopes, cap)
+            }
+        }
     }
 
     fn materialize_with(
@@ -982,6 +1008,7 @@ impl<'a> QueryExec<'a> {
                             outer_scopes,
                             &env,
                             row_cap,
+                            ordered_cap,
                         )? {
                             where_enforced = true;
                             where_validated = true;
@@ -1003,10 +1030,13 @@ impl<'a> QueryExec<'a> {
                                 from_src,
                                 core.where_clause.as_ref(),
                                 true,
-                                order_limit_ctx.or_else(|| {
-                                    let cap = row_cap.filter(|_| core.where_clause.is_none())?;
-                                    Some((core, None, cap))
-                                }),
+                                order_limit_ctx
+                                    .or_else(|| row_cap.map(|cap| (core, None, cap)))
+                                    .or_else(|| {
+                                        let (core, terms, cap) =
+                                            ordered_cap.filter(|_| !core.from_first)?;
+                                        Some((core, Some(terms), cap))
+                                    }),
                                 table_needed_names.as_deref(),
                                 outer_scopes,
                                 self.query_depth,
@@ -1523,7 +1553,7 @@ impl<'a> QueryExec<'a> {
             from_source_ids: rel.source_ids,
             from_rows: kept_work_rows,
             precomputed: kept_pre,
-            explicit_aliases: expanded.iter().map(|p| p.explicit_alias.is_some()).collect(),
+            explicit_aliases: expanded.iter().map(ProjectedItem::is_named).collect(),
         };
         drop(dist_dedup);
         Ok((out_cols, out_colls, projected_rows, order_ctx))
@@ -1820,7 +1850,7 @@ impl<'a> QueryExec<'a> {
                 is_rowid_alias: false,
             });
             out_colls.push(ExprCollation::implicit(coll));
-            explicit_aliases.push(p.explicit_alias.is_some());
+            explicit_aliases.push(p.is_named());
         }
 
         let has_meter = self.options.meter.is_some();
@@ -2083,7 +2113,7 @@ impl<'a> QueryExec<'a> {
                 });
                 out_colls.push(ExprCollation::none());
             }
-            explicit_aliases.push(p.explicit_alias.is_some());
+            explicit_aliases.push(p.is_named());
         }
 
         let has_meter = self.options.meter.is_some();
@@ -3449,7 +3479,7 @@ impl<'a> QueryExec<'a> {
                     });
                     out_colls.push(ExprCollation::none());
                 }
-                explicit_aliases.push(p.explicit_alias.is_some());
+                explicit_aliases.push(p.is_named());
             }
             let mut out_rows = Vec::with_capacity(n_groups);
             if fast_cs_sum.is_some() {
@@ -4035,13 +4065,25 @@ impl<'a> QueryExec<'a> {
         depth: usize,
     ) -> SqlResult<Relation> {
         self.check_depth(depth)?;
-        // Rows of `source` that will be looked at, if fewer than all.
+        // Rows of `source` that will be used, if fewer than all.
         let row_cap =
             order_limit_ctx.and_then(|(_, order_by, k)| order_by.is_none().then_some(k));
+        let reader = Reader {
+            alias: None,
+            filter: where_hint_expr,
+            names_complete,
+            scopes: outer_scopes,
+            cap: row_cap,
+            top: order_limit_ctx.and_then(|(core, terms, k)| Some((core, terms?, k))),
+        };
         match source {
             FromSource::Table(ft) => {
                 let schema = ft.schema.as_ref().map(|n| n.name.as_str());
                 let alias = ft.alias.as_ref().unwrap_or(&ft.name).name.clone();
+                let reader = Reader {
+                    alias: Some(&alias),
+                    ..reader
+                };
 
                 // 1. Check CTEs first (only when unqualified)
                 if schema.is_none() {
@@ -4052,7 +4094,7 @@ impl<'a> QueryExec<'a> {
                                 idx_name.name
                             )));
                         }
-                        return self.cte_relation(cte, &alias, row_cap);
+                        return self.cte_relation(cte, &reader);
                     }
                 }
 
@@ -4135,31 +4177,18 @@ impl<'a> QueryExec<'a> {
                     view_runner.view_depth = self.view_depth + 1;
                     view_runner.active_views.push(vlower);
                     view_runner.in_trigger = false;
-                    let parse_opts = ParseOptions {
-                        dialect: self.options.dialect,
-                        ..ParseOptions::default()
-                    };
-                    let stmt = match self.options.meter.as_deref() {
-                        Some(m) => parse_statement_metered(&vmeta.select_sql, &parse_opts, m)?,
-                        None => xdb_parser::parse_statement(&vmeta.select_sql, &parse_opts)?,
-                    };
-                    let view_select = match stmt {
-                        Statement::Select(s) => s,
-                        Statement::CreateView(cv) => cv.select,
-                        _ => {
-                            return Err(SqlError::runtime(format!(
-                                "invalid view definition for {}",
-                                vmeta.name
-                            )));
-                        }
-                    };
+                    let view_select = self.view_select(&vmeta)?;
                     if !self.validate_only && crate::eval::select_contains_raise(&view_select) {
                         return Err(SqlError::runtime(
                             "RAISE() may only be used within a trigger-program",
                         ));
                     }
-                    let (mut vcols, _, vrows) =
-                        view_runner.execute_select_stmt_capped(&view_select, &[], row_cap)?;
+                    let (mut vcols, _, vrows) = view_runner.execute_derived(
+                        &view_select,
+                        vmeta.columns.as_deref(),
+                        &reader,
+                        &[],
+                    )?;
                     if let Some(ref explicit_names) = vmeta.columns {
                         if explicit_names.len() != vcols.len() {
                             return Err(SqlError::runtime(format!(
@@ -4257,7 +4286,11 @@ impl<'a> QueryExec<'a> {
                     return Ok(relation_from_tvf(&alias, tvf));
                 }
                 let lower = ff.name.name.to_ascii_lowercase();
-                let row_cap = if self.validate_only { Some(0) } else { row_cap };
+                let row_cap = if self.validate_only {
+                    Some(0)
+                } else {
+                    row_cap.filter(|_| where_hint_expr.is_none())
+                };
                 if let Some(mut tvf) =
                     call_builtin_tvf_with_limit(&lower, &arg_vals, &env.fn_ctx, row_cap)?
                 {
@@ -4273,7 +4306,15 @@ impl<'a> QueryExec<'a> {
             }
             FromSource::Subquery(fs) => {
                 let (mut cols, _, rows) =
-                    self.execute_select_stmt_capped(&fs.select, outer_scopes, row_cap)?;
+                    self.execute_derived(
+                        &fs.select,
+                        None,
+                        &Reader {
+                            alias: fs.alias.as_ref().map(|a| a.name.as_str()),
+                            ..reader
+                        },
+                        outer_scopes,
+                    )?;
                 let alias = fs.alias.as_ref().map(|n| n.name.clone());
                 for c in &mut cols {
                     c.table = alias.clone();
@@ -7576,7 +7617,8 @@ impl<'a> QueryExec<'a> {
                         });
                         term_plans.push(resolved_plan);
 
-                        if rows.is_empty() {
+                        let by_result = matches!(term_plans.last(), Some(OrderTermPlan::OutCol(_)));
+                        if rows.is_empty() && !by_result {
                             let dummy_row = vec![SqlValue::Null; out_cols.len()];
                             self.eval_order_term_validate(
                                 &term.expr,
@@ -8546,7 +8588,8 @@ impl SubqueryRunner for QueryExec<'_> {
         }
         if schema.is_none() {
             if let Some(cte) = self.ctes.get(&table.to_ascii_lowercase()) {
-                let affs = cte
+                let rel = self.cte_relation(cte, &Reader::default())?;
+                let affs = rel
                     .columns
                     .iter()
                     .map(|c| {
@@ -8557,7 +8600,7 @@ impl SubqueryRunner for QueryExec<'_> {
                         }
                     })
                     .collect();
-                let colls = cte
+                let colls = rel
                     .columns
                     .iter()
                     .map(|c| {
@@ -8568,7 +8611,7 @@ impl SubqueryRunner for QueryExec<'_> {
                         }
                     })
                     .collect();
-                return Ok((affs, colls, self.cte_relation(cte, "", None)?.rows));
+                return Ok((affs, colls, rel.rows));
             }
         }
         let tmeta = self.catalog.get_table_arc(schema, table)?;
@@ -8584,24 +8627,7 @@ impl SubqueryRunner for QueryExec<'_> {
                 let mut view_runner = self.child_with_ctes(HashMap::new());
                 view_runner.view_depth = self.view_depth + 1;
                 view_runner.active_views.push(vlower);
-                let parse_opts = ParseOptions {
-                    dialect: self.options.dialect,
-                    ..ParseOptions::default()
-                };
-                let stmt = match self.options.meter.as_deref() {
-                    Some(m) => parse_statement_metered(&vmeta.select_sql, &parse_opts, m)?,
-                    None => xdb_parser::parse_statement(&vmeta.select_sql, &parse_opts)?,
-                };
-                let view_select = match stmt {
-                    Statement::Select(s) => s,
-                    Statement::CreateView(cv) => cv.select,
-                    _ => {
-                        return Err(SqlError::runtime(format!(
-                            "invalid view definition for {}",
-                            vmeta.name
-                        )));
-                    }
-                };
+                let view_select = self.view_select(&vmeta)?;
                 let (vcols, vcolls, vrows) = view_runner.execute_select_stmt_meta(&view_select, &[])?;
                 let affs = vcols
                     .iter()
@@ -8664,6 +8690,15 @@ struct ProjectedItem {
     /// When `Some(idx)`, projects `rel.rows[r][idx]` directly by position (from `*` / `t.*`),
     /// avoiding name-lookup ambiguity on duplicate column names or self-joins.
     direct_col: Option<usize>,
+    /// Comes from `*` or `t.*`.
+    from_star: bool,
+}
+
+impl ProjectedItem {
+    /// Can `ORDER BY` use its name before any table's columns are considered?
+    fn is_named(&self) -> bool {
+        self.from_star || self.explicit_alias.is_some()
+    }
 }
 
 fn expand_result_columns(core: &SelectCore, rel: &Relation) -> SqlResult<Vec<ProjectedItem>> {
@@ -8705,6 +8740,7 @@ fn expand_result_columns(core: &SelectCore, rel: &Relation) -> SqlResult<Vec<Pro
                     output_name,
                     explicit_alias: re.alias.as_ref().map(|a| a.name.clone()),
                     direct_col,
+                    from_star: false,
                 });
             }
         }
@@ -8750,6 +8786,7 @@ fn expand_star(
                     output_name: rep.name.name.clone(),
                     explicit_alias: Some(rep.name.name.clone()),
                     direct_col: None,
+                    from_star: true,
                 });
                 continue;
             }
@@ -8773,6 +8810,7 @@ fn expand_star(
             output_name: col.name.clone(),
             explicit_alias: None,
             direct_col: Some(idx),
+            from_star: true,
         });
     }
 
@@ -11208,7 +11246,8 @@ fn collect_inner_table_cols(
             if schema.is_none() {
                 if let Some(cte) = ctes.get(&ft.name.name.to_ascii_lowercase()) {
                     let cols = cte
-                        .columns
+                        .columns()
+                        .unwrap_or_default()
                         .iter()
                         .map(|c| c.name.to_ascii_lowercase())
                         .collect();
