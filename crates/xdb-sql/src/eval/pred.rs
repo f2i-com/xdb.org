@@ -1,5 +1,6 @@
 //! `WHERE` conditions compiled for testing many rows.
 
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::cmp::Ordering;
 use std::rc::Rc;
@@ -10,7 +11,7 @@ use xdb_core::value::{
     real_literal_value, Collation, CompareOp, OperandCollation,
 };
 use xdb_core::{Affinity, SqlValue};
-use xdb_parser::{BinaryOp, Expr, LikeOperator, NumberLiteral, SelectStmt, UnaryOp};
+use xdb_parser::{BinaryOp, ColumnRef, Expr, LikeOperator, NumberLiteral, SelectStmt, UnaryOp};
 
 use super::{
     build_1col_lookup_from_vals, eval_expr, is_valid_schema_name, EvalEnv, EvalScope,
@@ -51,6 +52,8 @@ enum CompiledRowPredKind<'ast, 'env> {
         by: ColComparison<'env>,
         op: CompareOp,
         rhs: SqlValue,
+        /// Where [`CompiledRowPred::bind`] gets `rhs` from, unless it is a constant.
+        outer: Option<OuterRef>,
     },
     ColBetween {
         by: ColComparison<'env>,
@@ -84,9 +87,35 @@ enum CompiledRowPredKind<'ast, 'env> {
         state: Box<InSelectPredState<'ast, 'env>>,
     },
     Other {
-        expr: &'ast Expr,
+        expr: Cow<'ast, Expr>,
         shape: Rc<RowShape>,
     },
+}
+
+/// A column of an enclosing query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OuterRef {
+    pub scope: usize,
+    pub col: usize,
+}
+
+impl OuterRef {
+    /// Find `c`, which is no column of the innermost query, in the scopes around that.
+    pub(crate) fn resolve(c: &ColumnRef, outer: &[EvalScope<'_>]) -> Option<Self> {
+        outer.iter().enumerate().rev().find_map(|(scope, s)| {
+            let col = find_column(
+                c,
+                s.columns,
+                s.hidden_unqualified.unwrap_or(&[]),
+                s.source_ids.unwrap_or(&[]),
+            )?;
+            Some(Self { scope, col })
+        })
+    }
+
+    pub(crate) fn value<'s>(&self, outer: &[EvalScope<'s>]) -> &'s SqlValue {
+        &outer[self.scope].values[self.col]
+    }
 }
 
 /// How a column compares with constants.
@@ -151,6 +180,8 @@ struct RowShape {
 }
 
 struct Compiler<'c, 'e, 'env> {
+    /// Scopes of the enclosing queries whose columns may be used.
+    outer: &'c [EvalScope<'c>],
     columns: &'c [ScopeColumn],
     using_hidden: &'c [bool],
     source_ids: &'c [u32],
@@ -194,6 +225,15 @@ fn resolve_pred_col(
     let Expr::Column(c) = expr else {
         return None;
     };
+    find_column(c, columns, using_hidden, source_ids)
+}
+
+pub(crate) fn find_column(
+    c: &ColumnRef,
+    columns: &[ScopeColumn],
+    using_hidden: &[bool],
+    source_ids: &[u32],
+) -> Option<usize> {
     if let Some(ref ws) = c.schema {
         if !is_valid_schema_name(Some(ws.name.as_str())) {
             return None;
@@ -268,7 +308,7 @@ fn constant(expr: &Expr, env: &EvalEnv<'_>) -> Option<SqlValue> {
 }
 
 /// Does `expr` depend on nothing but its row (and the connection)?
-fn is_row_local(expr: &Expr, options: &QueryOptions) -> bool {
+pub(crate) fn is_row_local(expr: &Expr, options: &QueryOptions) -> bool {
     let local = |e: &Expr| is_row_local(e, options);
     match expr {
         Expr::Null { .. }
@@ -350,6 +390,7 @@ impl<'ast, 'env> CompiledRowPred<'ast, 'env> {
         env: &EvalEnv<'env>,
     ) -> SqlResult<Option<Self>> {
         let compiler = Compiler {
+            outer: &[],
             columns,
             using_hidden,
             source_ids,
@@ -357,6 +398,44 @@ impl<'ast, 'env> CompiledRowPred<'ast, 'env> {
             shape: OnceCell::new(),
         };
         compiler.compile(expr).map(|opt| opt.map(CompiledRowPred))
+    }
+
+    /// Compile the condition of a correlated subquery for use with many rows of the enclosing
+    /// queries: [`Self::bind`] sets the row. The names in `expr` have to be known to be right.
+    pub(crate) fn try_compile_correlated(
+        expr: &Expr,
+        columns: &[ScopeColumn],
+        outer: &[EvalScope<'_>],
+        env: &EvalEnv<'env>,
+    ) -> SqlResult<Option<CompiledRowPred<'static, 'env>>> {
+        let compiler = Compiler {
+            outer,
+            columns,
+            using_hidden: &[],
+            source_ids: &[],
+            env,
+            shape: OnceCell::new(),
+        };
+        let compiled = compiler.compile(expr)?;
+        Ok(compiled
+            .and_then(CompiledRowPredKind::detach)
+            .map(CompiledRowPred))
+    }
+
+    /// Set the current rows of the enclosing queries.
+    pub(crate) fn bind(&mut self, outer: &[EvalScope<'_>]) {
+        self.0.bind(outer);
+    }
+
+    /// Like [`Self::eval_row`], for a condition that uses columns of enclosing queries.
+    #[inline]
+    pub(crate) fn eval_correlated(
+        &mut self,
+        values: &[SqlValue],
+        outer: &[EvalScope<'_>],
+        env: &EvalEnv<'env>,
+    ) -> SqlResult<bool> {
+        self.0.eval_row(values, outer, env)
     }
 
     /// Compiling did not check all names in the condition; the caller has to.
@@ -367,7 +446,7 @@ impl<'ast, 'env> CompiledRowPred<'ast, 'env> {
 
     #[inline]
     pub(crate) fn eval_row(&mut self, values: &[SqlValue], env: &EvalEnv<'env>) -> SqlResult<bool> {
-        self.0.eval_row(values, env)
+        self.0.eval_row(values, &[], env)
     }
 
     #[inline]
@@ -386,6 +465,95 @@ impl<'ast, 'env> CompiledRowPred<'ast, 'env> {
 }
 
 impl<'ast, 'env> CompiledRowPredKind<'ast, 'env> {
+    fn bind(&mut self, scopes: &[EvalScope<'_>]) {
+        match self {
+            CompiledRowPredKind::And(parts) | CompiledRowPredKind::Or(parts) => {
+                parts.iter_mut().for_each(|p| p.bind(scopes));
+            }
+            CompiledRowPredKind::ColCmp {
+                by,
+                rhs,
+                outer: Some(outer),
+                ..
+            } => *rhs = by.prepare(outer.value(scopes).clone()),
+            _ => {}
+        }
+    }
+
+    /// Without borrowing from the statement. `None` if the condition has a subquery.
+    fn detach(self) -> Option<CompiledRowPredKind<'static, 'env>> {
+        use CompiledRowPredKind as K;
+        let detach_all = |parts: Vec<Self>| -> Option<Vec<_>> {
+            parts.into_iter().map(Self::detach).collect()
+        };
+        Some(match self {
+            K::And(parts) => K::And(detach_all(parts)?),
+            K::Or(parts) => K::Or(detach_all(parts)?),
+            K::ColCmpInt {
+                col,
+                aff,
+                coll,
+                op,
+                rhs,
+            } => K::ColCmpInt {
+                col,
+                aff,
+                coll,
+                op,
+                rhs,
+            },
+            K::ColBetweenInt {
+                col,
+                aff,
+                coll,
+                not,
+                low,
+                high,
+            } => K::ColBetweenInt {
+                col,
+                aff,
+                coll,
+                not,
+                low,
+                high,
+            },
+            K::ColCmp { by, op, rhs, outer } => K::ColCmp { by, op, rhs, outer },
+            K::ColBetween { by, not, low, high } => K::ColBetween { by, not, low, high },
+            K::ColInList {
+                by,
+                not,
+                items,
+                has_null,
+                sorted,
+            } => K::ColInList {
+                by,
+                not,
+                items,
+                has_null,
+                sorted,
+            },
+            K::ColIsNull { col, not } => K::ColIsNull { col, not },
+            K::ColLike {
+                col,
+                not,
+                pattern,
+                escape,
+                info,
+            } => K::ColLike {
+                col,
+                not,
+                pattern,
+                escape,
+                info,
+            },
+            K::Other { expr, shape } => K::Other {
+                expr: Cow::Owned(expr.into_owned()),
+                shape,
+            },
+            K::ColInSelect { .. } => return None,
+        })
+    }
+
     #[inline]
     fn needs_validation(&self) -> bool {
         match self {
@@ -398,11 +566,16 @@ impl<'ast, 'env> CompiledRowPredKind<'ast, 'env> {
     }
 
     #[inline]
-    fn eval_row(&mut self, values: &[SqlValue], env: &EvalEnv<'env>) -> SqlResult<bool> {
+    fn eval_row(
+        &mut self,
+        values: &[SqlValue],
+        outer: &[EvalScope<'_>],
+        env: &EvalEnv<'env>,
+    ) -> SqlResult<bool> {
         match self {
             CompiledRowPredKind::And(parts) => {
                 for p in parts {
-                    if !p.eval_row(values, env)? {
+                    if !p.eval_row(values, outer, env)? {
                         return Ok(false);
                     }
                 }
@@ -410,13 +583,13 @@ impl<'ast, 'env> CompiledRowPredKind<'ast, 'env> {
             }
             CompiledRowPredKind::Or(parts) => {
                 for p in parts {
-                    if p.eval_row(values, env)? {
+                    if p.eval_row(values, outer, env)? {
                         return Ok(true);
                     }
                 }
                 Ok(false)
             }
-            CompiledRowPredKind::ColCmp { by, op, rhs } => {
+            CompiledRowPredKind::ColCmp { by, op, rhs, .. } => {
                 env.fn_ctx.charge_steps(1)?;
                 Ok(by.test(*op, &values[by.col], rhs) == Some(true))
             }
@@ -484,7 +657,15 @@ impl<'ast, 'env> CompiledRowPredKind<'ast, 'env> {
                 let mut scope = EvalScope::simple(&shape.columns, values);
                 scope.hidden_unqualified = Some(&shape.using_hidden);
                 scope.source_ids = Some(&shape.source_ids);
-                let v = eval_expr(expr, &[scope], env)?;
+                let v = match outer {
+                    [] => eval_expr(expr, &[scope], env)?,
+                    [o] => eval_expr(expr, &[o.clone(), scope], env)?,
+                    _ => {
+                        let mut scopes = outer.to_vec();
+                        scopes.push(scope);
+                        eval_expr(expr, &scopes, env)?
+                    }
+                };
                 let encoding = env.options.collations.encoding();
                 Ok(boolean_value_enc(&v, false, encoding))
             }
@@ -782,6 +963,51 @@ impl<'env> Compiler<'_, '_, 'env> {
         })
     }
 
+    /// `column <op> column of an enclosing query`, or the other way round.
+    fn comparison_with_outer<'ast>(
+        &self,
+        op: CompareOp,
+        left: &Expr,
+        right: &Expr,
+    ) -> SqlResult<Option<CompiledRowPredKind<'ast, 'env>>> {
+        let outer = |e: &Expr| match e {
+            Expr::Column(c) if self.column(e).is_none() => OuterRef::resolve(c, self.outer),
+            _ => None,
+        };
+        let (col, outer, col_on_left) =
+            if let (Some(c), Some(o)) = (self.column(left), outer(right)) {
+                (c, o, true)
+            } else if let (Some(o), Some(c)) = (outer(left), self.column(right)) {
+                (c, o, false)
+            } else {
+                return Ok(None);
+            };
+        let here = &self.columns[col];
+        let there = &self.outer[outer.scope].columns[outer.col];
+        fn collation(c: &ScopeColumn) -> Option<OperandCollation<'_>> {
+            let name = Some(c.collation.as_str()).filter(|n| !n.is_empty());
+            name.is_some().then_some(OperandCollation {
+                name,
+                explicit: false,
+            })
+        }
+        let name = if col_on_left {
+            comparison_collation_name(collation(here), collation(there))
+        } else {
+            comparison_collation_name(collation(there), collation(here))
+        };
+        Ok(Some(CompiledRowPredKind::ColCmp {
+            by: ColComparison {
+                col,
+                aff: comparison_affinity(Some(here.affinity), Some(there.affinity)),
+                coll: self.env.lookup_opt_collation(name)?,
+            },
+            op: if col_on_left { op } else { flip_compare_op(op) },
+            rhs: SqlValue::Null,
+            outer: Some(outer),
+        }))
+    }
+
     /// The operands of a chain of `AND` or of `OR`, in order.
     fn chain<'ast>(
         &self,
@@ -835,7 +1061,7 @@ impl<'env> Compiler<'_, '_, 'env> {
             })
         });
         Ok(Some(CompiledRowPredKind::Other {
-            expr,
+            expr: Cow::Borrowed(expr),
             shape: Rc::clone(shape),
         }))
     }
@@ -859,7 +1085,7 @@ impl<'env> Compiler<'_, '_, 'env> {
                     } else if let (Some(v), Some(c)) = (constant(left, env), self.column(right)) {
                         (c, flip_compare_op(cmp), v)
                     } else {
-                        return Ok(None);
+                        return self.comparison_with_outer(cmp, left, right);
                     };
                 let by = self.comparison(col)?;
                 Ok(Some(match by.prepare(rhs) {
@@ -870,7 +1096,12 @@ impl<'env> Compiler<'_, '_, 'env> {
                         op,
                         rhs,
                     },
-                    rhs => CompiledRowPredKind::ColCmp { by, op, rhs },
+                    rhs => CompiledRowPredKind::ColCmp {
+                        by,
+                        op,
+                        rhs,
+                        outer: None,
+                    },
                 }))
             }
             Expr::Between {

@@ -48,23 +48,34 @@ pub(super) struct SeekTarget<'x> {
     pub estimated_rows: Option<u64>,
 }
 
-struct SeekVal {
+struct SeekVal<'q> {
+    expr: &'q Expr,
     value: SqlValue,
     aff: Option<Affinity>,
     coll: ExprCollation,
     col_on_left: bool,
+    /// Compared with `IS`.
+    null_too: bool,
 }
 
-enum TermKind {
-    Eq(SeekVal),
+enum TermKind<'q> {
+    Eq(SeekVal<'q>),
     /// Comparison normalized to `column op value`.
-    Range(BinaryOp, SeekVal),
+    Range(BinaryOp, SeekVal<'q>),
     In(Vec<SqlValue>),
 }
 
-struct Term {
+struct Term<'q> {
     col: SeekCol,
-    kind: TermKind,
+    kind: TermKind<'q>,
+}
+
+/// Lookup by equality that is the same for every run of a correlated subquery but for the values.
+pub(super) struct FixedSeek {
+    pub hint: TableScanHint,
+    /// Key values that are columns of an enclosing query: place in the key, the column, and the
+    /// affinity to compare with. The key is a rowid if the hint is a `RowidRange`.
+    pub outer_keys: Vec<(usize, ColumnRef, Affinity)>,
 }
 
 /// Selectivity class of a hint: `0` point lookups, `1` ranges, `2` everything else.
@@ -260,7 +271,7 @@ impl SeekTarget<'_> {
         idx: &IndexMeta,
         kpos: usize,
         cid: usize,
-        val: &SeekVal,
+        val: &SeekVal<'_>,
     ) -> Option<Affinity> {
         let col_meta = &self.tmeta.columns[cid];
         let col_coll = Some(OperandCollation {
@@ -288,8 +299,11 @@ impl SeekTarget<'_> {
     }
 
     /// Longest equality prefix over any index; a fully matched unique index wins.
-    fn index_eq_hint(&self, terms: &[Term]) -> Option<TableScanHint> {
-        let mut best: Option<(bool, &IndexMeta, Vec<SqlValue>)> = None;
+    fn index_eq_choice<'t, 'q>(
+        &self,
+        terms: &'t [Term<'q>],
+    ) -> Option<(&IndexMeta, Vec<(&'t SeekVal<'q>, Affinity)>)> {
+        let mut best: Option<(bool, &IndexMeta, Vec<_>)> = None;
         for idx in self.indexes() {
             let mut prefix = Vec::new();
             for (kpos, key_col) in idx.key_columns.iter().enumerate() {
@@ -297,7 +311,7 @@ impl SeekTarget<'_> {
                 let found = terms.iter().find_map(|t| match &t.kind {
                     TermKind::Eq(v) if t.col == SeekCol::Column(cid) => self
                         .index_accepts(idx, kpos, cid, v)
-                        .map(|aff| coerce_seek_value(v.value.clone(), aff)),
+                        .map(|aff| (v, aff)),
                     _ => None,
                 });
                 match found {
@@ -316,13 +330,21 @@ impl SeekTarget<'_> {
                 best = Some((unique_hit, idx, prefix));
             }
         }
-        best.map(|(_, idx, values)| TableScanHint::IndexEq {
+        best.map(|(_, idx, prefix)| (idx, prefix))
+    }
+
+    fn index_eq_hint(&self, terms: &[Term<'_>]) -> Option<TableScanHint> {
+        let (idx, prefix) = self.index_eq_choice(terms)?;
+        Some(TableScanHint::IndexEq {
             index_name: idx.name.clone(),
-            values,
+            values: prefix
+                .into_iter()
+                .map(|(v, aff)| coerce_seek_value(v.value.clone(), aff))
+                .collect(),
         })
     }
 
-    fn rowid_range_hint(&self, terms: &[Term]) -> Option<TableScanHint> {
+    fn rowid_range_hint(&self, terms: &[Term<'_>]) -> Option<TableScanHint> {
         let mut low = Bound::Unbounded;
         let mut high = Bound::Unbounded;
         let mut found = false;
@@ -340,7 +362,7 @@ impl SeekTarget<'_> {
     }
 
     /// Range over the leading key of an index, preferring one bounded on both sides.
-    fn index_range_hint(&self, terms: &[Term], env: &EvalEnv<'_>) -> Option<TableScanHint> {
+    fn index_range_hint(&self, terms: &[Term<'_>], env: &EvalEnv<'_>) -> Option<TableScanHint> {
         let mut best: Option<TableScanHint> = None;
         for idx in self.indexes() {
             let Some(cid) = idx.key_columns[0] else {
@@ -488,6 +510,95 @@ impl QueryExec<'_> {
         outer_scopes: &[EvalScope<'_>],
         env: &EvalEnv<'_>,
     ) -> TableScanHint {
+        self.with_seek_target(
+            schema,
+            tmeta,
+            alias,
+            where_expr,
+            names_complete,
+            outer_scopes,
+            |target, conjs| self.best_scan_hint(target, conjs, outer_scopes, env),
+        )
+    }
+
+    /// The hint [`Self::extract_scan_hint`] would give for every run of a correlated subquery, if
+    /// it is a lookup by equality with columns of the enclosing queries and constants.
+    pub(super) fn fixed_seek(
+        &self,
+        schema: Option<&str>,
+        tmeta: &TableMeta,
+        alias: &str,
+        where_expr: &Expr,
+        outer_scopes: &[EvalScope<'_>],
+        env: &EvalEnv<'_>,
+    ) -> Option<FixedSeek> {
+        self.with_seek_target(
+            schema,
+            tmeta,
+            alias,
+            where_expr,
+            true,
+            outer_scopes,
+            |target, conjs| {
+                let terms = self.collect_seek_terms(target, conjs, outer_scopes, env)?;
+                let on_rowid = terms.iter().find_map(|t| match &t.kind {
+                    TermKind::Eq(v) if target.is_rowid(t.col) => Some(v),
+                    _ => None,
+                });
+                let (index, keys) = if let Some(v) = on_rowid {
+                    (None, vec![(v, Affinity::Integer)])
+                } else if terms
+                    .iter()
+                    .any(|t| matches!(t.kind, TermKind::In(_)) && target.is_rowid(t.col))
+                {
+                    return None;
+                } else {
+                    let (idx, keys) = target.index_eq_choice(&terms)?;
+                    (Some(idx), keys)
+                };
+                let mut outer_keys = Vec::new();
+                for (i, (v, aff)) in keys.iter().enumerate() {
+                    if v.null_too {
+                        return None;
+                    }
+                    match v.expr {
+                        Expr::Column(c) => outer_keys.push((i, c.clone(), *aff)),
+                        e if expr_is_seek_const(e, self.options, &|_| false) => {}
+                        _ => return None,
+                    }
+                }
+                let hint = match index {
+                    Some(idx) => TableScanHint::IndexEq {
+                        index_name: idx.name.clone(),
+                        values: keys
+                            .iter()
+                            .map(|(v, aff)| coerce_seek_value(v.value.clone(), *aff))
+                            .collect(),
+                    },
+                    None => {
+                        let rowid = SqlValue::Int(rowid_equal_to(&keys[0].0.value)?);
+                        TableScanHint::RowidRange {
+                            low: Bound::Included(rowid.clone()),
+                            high: Bound::Included(rowid),
+                        }
+                    }
+                };
+                Some(FixedSeek { hint, outer_keys })
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_seek_target<R>(
+        &self,
+        schema: Option<&str>,
+        tmeta: &TableMeta,
+        alias: &str,
+        where_expr: &Expr,
+        names_complete: bool,
+        outer_scopes: &[EvalScope<'_>],
+        f: impl FnOnce(&SeekTarget<'_>, &[TaggedConj<'_>]) -> R,
+    ) -> R {
         let is_alias = |c: &ColumnRef| {
             c.table
                 .as_ref()
@@ -543,7 +654,7 @@ impl QueryExec<'_> {
             all_scopes: &all_scopes,
             estimated_rows: self.catalog.estimate_table_rows(schema, &tmeta.name),
         };
-        self.best_scan_hint(&target, &tagged, outer_scopes, env)
+        f(&target, &tagged)
     }
 
     /// Most selective hint implied by the conjunction of `conjs`.
@@ -600,26 +711,28 @@ impl QueryExec<'_> {
 
     /// Comparisons of a column with a scan-constant value. Returns `None` if one of them can
     /// never be true (`x = NULL`).
-    fn collect_seek_terms(
+    fn collect_seek_terms<'q>(
         &self,
         target: &SeekTarget<'_>,
-        conjs: &[TaggedConj<'_>],
+        conjs: &[TaggedConj<'q>],
         outer_scopes: &[EvalScope<'_>],
         env: &EvalEnv<'_>,
-    ) -> Option<Vec<Term>> {
+    ) -> Option<Vec<Term<'q>>> {
         let column = |e: &Expr, tag: usize| match e {
             Expr::Column(c) => (target.col)(c, tag),
             _ => None,
         };
-        let seek_val = |e: &Expr, tag: usize, col_on_left: bool| -> Option<SeekVal> {
+        let seek_val = |e: &'q Expr, tag: usize, col_on_left: bool| -> Option<SeekVal<'q>> {
             if !expr_is_seek_const(e, self.options, &|c| (target.outer)(c, tag)) {
                 return None;
             }
             Some(SeekVal {
+                expr: e,
                 value: eval_expr(e, outer_scopes, env).ok()?,
                 aff: expr_affinity(e, outer_scopes),
                 coll: expr_collation(e, outer_scopes),
                 col_on_left,
+                null_too: false,
             })
         };
 
@@ -638,11 +751,11 @@ impl QueryExec<'_> {
                         | BinaryOp::Ge
                 ) =>
                 {
-                    let as_term = |col_e: &Expr, val_e: &Expr, op: BinaryOp, on_left: bool| {
+                    let as_term = |col_e: &Expr, val_e: &'q Expr, op: BinaryOp, on_left: bool| {
                         let col = column(col_e, tag)?;
                         Some((col, op, seek_val(val_e, tag, on_left)?))
                     };
-                    let Some((col, op, val)) = as_term(left, right, *op, true)
+                    let Some((col, op, mut val)) = as_term(left, right, *op, true)
                         .or_else(|| as_term(right, left, flip_cmp(*op), false))
                     else {
                         continue;
@@ -653,6 +766,7 @@ impl QueryExec<'_> {
                         }
                         return None;
                     }
+                    val.null_too = op == BinaryOp::Is;
                     let kind = if matches!(op, BinaryOp::Eq | BinaryOp::Is) {
                         TermKind::Eq(val)
                     } else {

@@ -28,7 +28,7 @@ use crate::functions::{
 use crate::utf8::{text_bytes_of, MemoryGuard};
 
 mod pred;
-pub(crate) use pred::CompiledRowPred;
+pub(crate) use pred::{find_column, is_row_local, CompiledRowPred, OuterRef};
 
 /// One column binding inside an evaluation row scope.
 #[derive(Debug, Clone)]
@@ -102,6 +102,33 @@ pub type TableRowsWithMeta = (Vec<Option<Affinity>>, Vec<ExprCollation>, Vec<Vec
 /// Result of scanning a single-column `IN (SELECT col FROM table)` subquery directly.
 pub type OneColInScan = (Option<Affinity>, ExprCollation, Vec<SqlValue>);
 
+/// See [`SubqueryRunner::prepare_probe`].
+pub trait Probe {
+    /// The first row of the subquery. For `EXISTS` the value is of no use.
+    fn first_row(&self, outer_scopes: &[EvalScope<'_>], exists: bool) -> SqlResult<Probed>;
+
+    /// Affinity of the result column.
+    fn affinity(&self) -> Option<Affinity>;
+}
+
+/// Result of a [`Probe`].
+#[derive(Debug, Clone)]
+pub enum Probed {
+    NoRow,
+    Row(SqlValue),
+    /// Run the subquery the ordinary way.
+    Unsuited,
+}
+
+/// Runs a correlated subquery gets before a [`Probe`] is prepared for it.
+const RUNS_BEFORE_PROBE: u32 = 2;
+
+struct ProbeSlot<'a> {
+    select: usize,
+    runs: u32,
+    probe: Option<Rc<dyn Probe + 'a>>,
+}
+
 /// Callback invoked by the expression evaluator to execute subqueries (`EXISTS`, scalar, `IN (SELECT ...)`).
 pub trait SubqueryRunner {
     fn run_select(
@@ -167,6 +194,16 @@ pub trait SubqueryRunner {
         let (affs, rows) = self.run_in_table_with_affinities(schema, table, args)?;
         let colls = vec![ExprCollation::none(); affs.len()];
         Ok((affs, colls, rows))
+    }
+
+    /// A quicker way to run the correlated subquery `stmt` for more rows of the enclosing queries,
+    /// after it has run without an error for others. `None` if there is none.
+    fn prepare_probe(
+        &self,
+        _stmt: &SelectStmt,
+        _outer_scopes: &[EvalScope<'_>],
+    ) -> Option<Rc<dyn Probe + '_>> {
+        None
     }
 
     /// Returns `true` if `stmt` is guaranteed deterministic and uncorrelated with `outer_scopes`
@@ -361,6 +398,7 @@ pub struct EvalEnv<'a> {
     eval_depth: Cell<u32>,
     subquery_cache: RefCell<SubqueryCacheVec<'a>>,
     in_table_cache: RefCell<InTableCacheMap<'a>>,
+    probes: RefCell<Vec<ProbeSlot<'a>>>,
 }
 
 struct EvalDepthGuard<'a>(&'a Cell<u32>);
@@ -414,6 +452,7 @@ impl<'a> EvalEnv<'a> {
             eval_depth: Cell::new(0),
             subquery_cache: RefCell::new(Vec::new()),
             in_table_cache: RefCell::new(HashMap::new()),
+            probes: RefCell::new(Vec::new()),
         }
     }
 
@@ -432,6 +471,55 @@ impl<'a> EvalEnv<'a> {
     }
 
     /// `first_row`: the caller never looks past the first row.
+    /// The first row of a correlated subquery and the affinity of its column, if there is a
+    /// [`Probe`] for it.
+    fn probe(
+        &self,
+        select: &SelectStmt,
+        scopes: &[EvalScope<'_>],
+        exists: bool,
+    ) -> SqlResult<Option<(Option<SqlValue>, Option<Affinity>)>> {
+        if !self.cache_subqueries || scopes.is_empty() {
+            return Ok(None);
+        }
+        let key = select as *const SelectStmt as usize;
+        let mut ready = None;
+        let mut prepare = false;
+        {
+            let mut probes = self.probes.borrow_mut();
+            if let Some(slot) = probes.iter_mut().find(|s| s.select == key) {
+                prepare = slot.runs == RUNS_BEFORE_PROBE;
+                slot.runs = slot.runs.saturating_add(1);
+                ready.clone_from(&slot.probe);
+            } else {
+                probes.push(ProbeSlot {
+                    select: key,
+                    runs: 1,
+                    probe: None,
+                });
+            }
+        }
+        if prepare {
+            ready = self.subqueries.prepare_probe(select, scopes);
+            if let Some(slot) = self
+                .probes
+                .borrow_mut()
+                .iter_mut()
+                .find(|s| s.select == key)
+            {
+                slot.probe.clone_from(&ready);
+            }
+        }
+        let Some(probe) = ready else {
+            return Ok(None);
+        };
+        Ok(match probe.first_row(scopes, exists)? {
+            Probed::NoRow => Some((None, probe.affinity())),
+            Probed::Row(v) => Some((Some(v), probe.affinity())),
+            Probed::Unsuited => None,
+        })
+    }
+
     fn get_cached_select(
         &self,
         select: &SelectStmt,
@@ -1293,6 +1381,9 @@ pub fn eval_expr_tagged(
             if let Some(cached) = env.get_cached_select(select, scopes, true)? {
                 return Ok((SqlValue::Int(i64::from(!cached.rows.is_empty())), false));
             }
+            if let Some((row, _)) = env.probe(select, scopes, true)? {
+                return Ok((SqlValue::Int(i64::from(row.is_some())), false));
+            }
             let (.., rows) = env.subqueries.run_select_first_row(select, scopes)?;
             Ok((SqlValue::Int(i64::from(!rows.is_empty())), false))
         }
@@ -1310,6 +1401,9 @@ pub fn eval_expr_tagged(
                     .cloned()
                     .unwrap_or(SqlValue::Null);
                 return Ok((val, false));
+            }
+            if let Some((row, _)) = env.probe(select, scopes, false)? {
+                return Ok((row.unwrap_or(SqlValue::Null), false));
             }
             let (cols, _, _, rows) = env.subqueries.run_select_first_row(select, scopes)?;
             if cols.len() != 1 {
@@ -1846,6 +1940,13 @@ fn eval_compare_operand<'a>(
                     .unwrap_or(SqlValue::Null);
                 let aff = cached.affs.first().copied().flatten();
                 return Ok((val, aff, BorrowedCollation::NONE));
+            }
+            if let Some((row, aff)) = env.probe(select, scopes, false)? {
+                return Ok((
+                    row.unwrap_or(SqlValue::Null),
+                    aff,
+                    BorrowedCollation::NONE,
+                ));
             }
             let (cols, affs, _, rows) = env.subqueries.run_select_first_row(select, scopes)?;
             if cols.len() != 1 {

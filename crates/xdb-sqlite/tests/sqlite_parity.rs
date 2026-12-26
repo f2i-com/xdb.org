@@ -1793,6 +1793,197 @@ fn row_conditions_match_sqlite() {
     check(&setup, &cases, None);
 }
 
+/// Subqueries that run once for every row of the query around them, which are prepared after a few rows.
+#[test]
+fn correlated_subqueries_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE o(id INTEGER PRIMARY KEY, a, t TEXT, n INT, nc TEXT COLLATE NOCASE)"#,
+        r#"INSERT INTO o(a, t, n, nc) VALUES(1,'1',1,'A'),('1','a',NULL,'b'),(2.0,'2',2,'a'),(NULL,NULL,3,NULL),('A','A',4,'B'),(3,'3.0',5,'c'),(x'31','b',6,'A'),(2,'2',2,'x')"#,
+        r#"CREATE TABLE i(id INTEGER PRIMARY KEY, k INT, s TEXT, v, w REAL, g AS (k * 10))"#,
+        r#"CREATE INDEX i_k ON i(k)"#,
+        r#"CREATE INDEX i_s ON i(s, k)"#,
+        r#"INSERT INTO i(k, s, v, w) VALUES(1,'1',10,1),(1,'a','x',2.5),(2,'2',20,3),(2,'A',NULL,4),(3,'b',30,NULL),(NULL,NULL,40,5),(5,'3.0',50,6),(2,'2',5,7)"#,
+        r#"CREATE TABLE p(k TEXT, j INT, v, PRIMARY KEY(k, j)) WITHOUT ROWID"#,
+        r#"INSERT INTO p VALUES('1',1,'p1'),('1',2,'p2'),('a',1,'pa'),('A',4,'pA'),('2',2,'p22')"#,
+        r#"CREATE VIEW iv AS SELECT k, v FROM i"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT id, (SELECT count(*) FROM i WHERE i.k = o.a) FROM o ORDER BY id"#,
+            r#"1,2; 2,2; 3,3; 4,0; 5,0; 6,1; 7,0; 8,3"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(v) FROM i WHERE k = n) FROM o ORDER BY id"#,
+            r#"1,2; 2,0; 3,2; 4,1; 5,0; 6,1; 7,0; 8,2"#,
+        ),
+        (
+            r#"SELECT id, (SELECT sum(w) FROM i WHERE i.k = o.n AND i.v > 5) FROM o ORDER BY id"#,
+            r#"1,3.5; 2,NULL; 3,3.0; 4,NULL; 5,NULL; 6,6.0; 7,NULL; 8,3.0"#,
+        ),
+        (
+            r#"SELECT id, (SELECT avg(i.v + o.n) FROM i WHERE i.k <= o.n) FROM o ORDER BY id"#,
+            r#"1,6.0; 2,NULL; 3,10.75; 4,16.0; 5,17.0; 6,24.166666666666668; 7,25.166666666666668; 8,10.75"#,
+        ),
+        (
+            r#"SELECT id, (SELECT max(s) FROM i WHERE i.s = o.t) FROM o ORDER BY id"#,
+            r#"1,'1'; 2,'a'; 3,'2'; 4,NULL; 5,'A'; 6,'3.0'; 7,'b'; 8,'2'"#,
+        ),
+        (
+            r#"SELECT id, (SELECT min(s) FROM i WHERE i.s = o.nc) FROM o ORDER BY id"#,
+            r#"1,'A'; 2,'b'; 3,'a'; 4,NULL; 5,NULL; 6,NULL; 7,'A'; 8,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT min(s) FROM i WHERE o.nc = i.s) FROM o ORDER BY id"#,
+            r#"1,'A'; 2,'b'; 3,'A'; 4,NULL; 5,'b'; 6,NULL; 7,'A'; 8,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT total(g) FROM i WHERE i.k = o.n) FROM o ORDER BY id"#,
+            r#"1,20.0; 2,0.0; 3,60.0; 4,30.0; 5,0.0; 6,50.0; 7,0.0; 8,60.0"#,
+        ),
+        (
+            r#"SELECT id, (SELECT v FROM i WHERE i.id = o.id) FROM o ORDER BY id"#,
+            r#"1,10; 2,'x'; 3,20; 4,NULL; 5,30; 6,40; 7,50; 8,5"#,
+        ),
+        (
+            r#"SELECT id, (SELECT v FROM i WHERE i.id = o.t) FROM o ORDER BY id"#,
+            r#"1,10; 2,NULL; 3,'x'; 4,NULL; 5,NULL; 6,20; 7,NULL; 8,'x'"#,
+        ),
+        (
+            r#"SELECT id, (SELECT s || o.t FROM i WHERE id = o.a) FROM o ORDER BY id"#,
+            r#"1,'11'; 2,'1a'; 3,'a2'; 4,NULL; 5,NULL; 6,'23.0'; 7,NULL; 8,'a2'"#,
+        ),
+        (
+            r#"SELECT id, (SELECT w FROM i WHERE i.id = o.n LIMIT 1) FROM o ORDER BY id"#,
+            r#"1,1.0; 2,NULL; 3,2.5; 4,3.0; 5,4.0; 6,NULL; 7,5.0; 8,2.5"#,
+        ),
+        (
+            r#"SELECT id, (SELECT v FROM p WHERE p.k = o.t AND p.j = o.n) FROM o ORDER BY id"#,
+            r#"1,'p1'; 2,NULL; 3,'p22'; 4,NULL; 5,'pA'; 6,NULL; 7,NULL; 8,'p22'"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(*) FROM p WHERE p.k = o.t) FROM o ORDER BY id"#,
+            r#"1,2; 2,1; 3,1; 4,0; 5,1; 6,0; 7,0; 8,1"#,
+        ),
+        (
+            r#"SELECT id, (SELECT max(v) FROM iv WHERE iv.k = o.n) FROM o ORDER BY id"#,
+            r#"1,'x'; 2,NULL; 3,20; 4,30; 5,NULL; 6,50; 7,NULL; 8,20"#,
+        ),
+        (
+            r#"SELECT id, EXISTS (SELECT * FROM i WHERE i.k = o.a AND i.v > 5) FROM o ORDER BY id"#,
+            r#"1,1; 2,1; 3,1; 4,0; 5,0; 6,1; 7,0; 8,1"#,
+        ),
+        (
+            r#"SELECT id, NOT EXISTS (SELECT 1 FROM i WHERE i.k = o.n) FROM o ORDER BY id"#,
+            r#"1,0; 2,1; 3,0; 4,0; 5,1; 6,0; 7,1; 8,0"#,
+        ),
+        (
+            r#"SELECT id, EXISTS (SELECT i.v, i.w FROM i WHERE i.k IS o.n AND i.s LIKE '%2%') FROM o ORDER BY id"#,
+            r#"1,0; 2,0; 3,1; 4,0; 5,0; 6,0; 7,0; 8,1"#,
+        ),
+        (
+            r#"SELECT id, EXISTS (SELECT 1 FROM i WHERE i.k = o.n + 1) FROM o ORDER BY id"#,
+            r#"1,1; 2,0; 3,1; 4,0; 5,1; 6,0; 7,0; 8,1"#,
+        ),
+        (
+            r#"SELECT id, EXISTS (SELECT count(*) FROM i WHERE i.k = o.n) FROM o ORDER BY id"#,
+            r#"1,1; 2,1; 3,1; 4,1; 5,1; 6,1; 7,1; 8,1"#,
+        ),
+        (
+            r#"SELECT id, EXISTS (SELECT 1 FROM i WHERE i.k = o.n OR i.s = o.t) FROM o ORDER BY id"#,
+            r#"1,1; 2,1; 3,1; 4,1; 5,1; 6,1; 7,1; 8,1"#,
+        ),
+        (
+            r#"SELECT id, EXISTS (SELECT 1 FROM i WHERE i.k BETWEEN o.n AND 3 AND i.w IS NOT NULL) FROM o ORDER BY id"#,
+            r#"1,1; 2,0; 3,1; 4,0; 5,0; 6,0; 7,0; 8,1"#,
+        ),
+        (
+            r#"SELECT id, EXISTS (SELECT 1 FROM i WHERE i.k IN (o.n, 5)) FROM o ORDER BY id"#,
+            r#"1,1; 2,1; 3,1; 4,1; 5,1; 6,1; 7,1; 8,1"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(*) FROM i WHERE i.k = o.n AND EXISTS (SELECT 1 FROM p WHERE p.j = i.k AND p.k = o.t)) FROM o ORDER BY id"#,
+            r#"1,2; 2,0; 3,3; 4,0; 5,0; 6,0; 7,0; 8,3"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(*) FROM i WHERE s = nc COLLATE NOCASE) FROM o ORDER BY id"#,
+            r#"1,2; 2,1; 3,2; 4,0; 5,1; 6,0; 7,2; 8,0"#,
+        ),
+        (
+            r#"SELECT id, (SELECT sum(v) FILTER (WHERE v > 10) FROM i WHERE i.k = o.n) FROM o ORDER BY id"#,
+            r#"1,0.0; 2,NULL; 3,20; 4,30; 5,NULL; 6,50; 7,NULL; 8,20"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(DISTINCT v) FROM i WHERE i.k = o.n) FROM o ORDER BY id"#,
+            r#"1,2; 2,0; 3,2; 4,1; 5,0; 6,1; 7,0; 8,2"#,
+        ),
+        (
+            r#"SELECT id FROM o WHERE EXISTS (SELECT * FROM i WHERE i.k = o.a AND i.v > 5) ORDER BY id"#,
+            r#"1; 2; 3; 6; 8"#,
+        ),
+        (
+            r#"SELECT id FROM o WHERE NOT EXISTS (SELECT 1 FROM i WHERE i.k = o.n) ORDER BY id"#,
+            r#"2; 5; 7"#,
+        ),
+        (
+            r#"SELECT id FROM o WHERE EXISTS (SELECT i.v, i.w FROM i WHERE i.k IS o.n AND i.s LIKE '%2%') ORDER BY id"#,
+            r#"3; 8"#,
+        ),
+        (
+            r#"SELECT id FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.k = o.n + 1) ORDER BY id"#,
+            r#"1; 3; 5; 8"#,
+        ),
+        (
+            r#"SELECT id FROM o WHERE EXISTS (SELECT count(*) FROM i WHERE i.k = o.n) ORDER BY id"#,
+            r#"1; 2; 3; 4; 5; 6; 7; 8"#,
+        ),
+        (
+            r#"SELECT id FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.k = o.n OR i.s = o.t) ORDER BY id"#,
+            r#"1; 2; 3; 4; 5; 6; 7; 8"#,
+        ),
+        (
+            r#"SELECT id FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.k BETWEEN o.n AND 3 AND i.w IS NOT NULL) ORDER BY id"#,
+            r#"1; 3; 8"#,
+        ),
+        (
+            r#"SELECT id FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.k IN (o.n, 5)) ORDER BY id"#,
+            r#"1; 2; 3; 4; 5; 6; 7; 8"#,
+        ),
+        (
+            r#"SELECT id FROM o WHERE o.n = (SELECT k FROM i WHERE i.id = o.id) ORDER BY id"#,
+            r#"1; 3; 8"#,
+        ),
+        (
+            r#"SELECT id FROM o WHERE o.t = (SELECT k FROM i WHERE i.id = o.id) ORDER BY id"#,
+            r#"1; 3; 8"#,
+        ),
+        (
+            r#"SELECT id FROM o WHERE o.a >= (SELECT max(k) FROM i WHERE i.k = o.n) ORDER BY id"#,
+            r#"1; 3; 8"#,
+        ),
+        (
+            r#"SELECT id FROM o WHERE '2' = (SELECT s FROM i WHERE i.id = o.n + 1) ORDER BY id"#,
+            r#"3; 8"#,
+        ),
+        (
+            r#"SELECT o.id, q.id FROM o JOIN o q ON q.id = o.id + 1 AND EXISTS (SELECT 1 FROM i WHERE i.k = q.n AND i.id > o.id) ORDER BY 1"#,
+            r#"2,3; 3,4; 5,6; 7,8"#,
+        ),
+        (
+            r#"SELECT o.id, (SELECT count(*) FROM i WHERE i.k = q.n) FROM o LEFT JOIN o q ON q.id = o.n ORDER BY 1"#,
+            r#"1,2; 2,0; 3,0; 4,3; 5,1; 6,0; 7,1; 8,0"#,
+        ),
+        (
+            r#"SELECT n, count(*), (SELECT count(*) FROM i WHERE i.k = o.n) FROM o GROUP BY n ORDER BY 1"#,
+            r#"NULL,1,0; 1,1,2; 2,2,3; 3,1,1; 4,1,0; 5,1,1; 6,1,0"#,
+        ),
+        (
+            r#"SELECT id FROM o ORDER BY (SELECT count(*) FROM i WHERE i.k = o.n) DESC, id"#,
+            r#"3; 8; 1; 4; 6; 2; 5; 7"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
 /// Error text, and `changes()`, `total_changes()` and `last_insert_rowid()` after each statement.
 #[test]
 fn constraint_errors_and_counters_match_sqlite() {
@@ -1973,6 +2164,10 @@ fn indexed_lookups_do_not_read_whole_tables() {
         let steps = steps_for(sql);
         assert!(steps < 1_500, "{sql} took {steps} steps");
     }
+    // Without an index every run of the subquery reads all of `p`, and is charged for it.
+    let sql =
+        "SELECT id FROM u WHERE id <= 20 AND EXISTS (SELECT 1 FROM p WHERE p.slug || '' = u.name)";
+    assert!(steps_for(sql) > 20 * 6_000, "{sql}");
     // One index lookup per user, rather than one scan of `p` (12 million rows in all).
     for sql in [
         "SELECT count(*) FROM u WHERE EXISTS (SELECT 1 FROM p WHERE p.uid = u.id)",

@@ -40,6 +40,7 @@ mod compound;
 mod cte;
 mod joins;
 mod planner;
+mod probe;
 mod pushdown;
 
 use cte::CteMap;
@@ -8407,6 +8408,14 @@ fn split_column_meta((cols, colls, rows): SelectRowsMeta) -> SelectWithMeta {
 }
 
 impl SubqueryRunner for QueryExec<'_> {
+    fn prepare_probe(
+        &self,
+        stmt: &SelectStmt,
+        outer_scopes: &[EvalScope<'_>],
+    ) -> Option<Rc<dyn crate::eval::Probe + '_>> {
+        self.probe_for(stmt, outer_scopes)
+    }
+
     fn run_select_first_row(
         &self,
         stmt: &SelectStmt,
