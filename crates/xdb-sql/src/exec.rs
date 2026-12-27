@@ -1108,78 +1108,24 @@ impl<'a> QueryExec<'a> {
                         self.validate_expr_and_subqueries(where_expr, &scopes)?;
                     } else if where_enforced {
                         // The join planner already applied every conjunct.
-                    } else if outer_scopes.is_empty() {
-                        if let Some(mut compiled) = CompiledRowPred::try_compile(
-                            where_expr,
-                            &rel.columns,
-                            &rel.using_hidden,
-                            &rel.source_ids,
-                            &env,
-                        )? {
-                            if compiled.needs_validation() {
-                                let mut sc0 = EvalScope::simple(&rel.columns, &[]);
-                                sc0.hidden_unqualified = Some(&rel.using_hidden);
-                                sc0.source_ids = Some(&rel.source_ids);
-                                self.validate_expr_and_subqueries(where_expr, &[sc0])?;
-                            }
-                            let mut filtered = Vec::with_capacity(rel.rows.len());
-                            for row in rel.rows {
-                                self.charge_steps(1)?;
-                                if compiled.eval_row(&row, &env)? {
-                                    filtered.push(row);
-                                }
-                            }
-                            rel.rows = filtered;
-                        } else {
-                            let mut sc0 = EvalScope::simple(&rel.columns, &[]);
-                            sc0.hidden_unqualified = Some(&rel.using_hidden);
-                            sc0.source_ids = Some(&rel.source_ids);
-                            self.validate_expr_and_subqueries(where_expr, &[sc0])?;
-                            let mut filtered = Vec::with_capacity(rel.rows.len());
-                            for row in rel.rows {
-                                self.charge_steps(1)?;
-                                let mut sc = EvalScope::simple(&rel.columns, &row);
-                                sc.hidden_unqualified = Some(&rel.using_hidden);
-                                sc.source_ids = Some(&rel.source_ids);
-                                let cond = eval_expr(where_expr, &[sc], &env)?;
-                                if xdb_core::value::boolean_value_enc(
-                                    &cond,
-                                    false,
-                                    self.options.collations.encoding(),
-                                ) {
-                                    filtered.push(row);
-                                }
-                            }
-                            rel.rows = filtered;
-                        }
                     } else {
-                        {
-                            let mut scopes = outer_scopes.to_vec();
-                            let mut sc0 = EvalScope::simple(&rel.columns, &[]);
-                            sc0.hidden_unqualified = Some(&rel.using_hidden);
-                            sc0.source_ids = Some(&rel.source_ids);
-                            scopes.push(sc0);
-                            self.validate_expr_and_subqueries(where_expr, &scopes)?;
-                        }
-                        let mut filtered = Vec::with_capacity(rel.rows.len());
-                        for row in rel.rows {
+                        let rows = std::mem::take(&mut rel.rows);
+                        let mut compiled = self.row_filter(&rel, where_expr, outer_scopes, &env)?;
+                        let mut filtered = Vec::with_capacity(rows.len());
+                        for row in rows {
                             self.charge_steps(1)?;
-                            let cond = {
-                                let mut scopes = outer_scopes.to_vec();
-                                let mut sc = EvalScope::simple(&rel.columns, &row);
-                                sc.hidden_unqualified = Some(&rel.using_hidden);
-                                sc.source_ids = Some(&rel.source_ids);
-                                scopes.push(sc);
-                                eval_expr(where_expr, &scopes, &env)?
-                            };
-                            if xdb_core::value::boolean_value_enc(
-                                &cond,
-                                false,
-                                self.options.collations.encoding(),
-                            ) {
+                            if self.keep_row(
+                                &rel,
+                                &mut compiled,
+                                where_expr,
+                                &row,
+                                outer_scopes,
+                                &env,
+                            )? {
                                 filtered.push(row);
                             }
                         }
+                        drop(compiled);
                         rel.rows = filtered;
                     }
                 }
@@ -3972,15 +3918,26 @@ impl<'a> QueryExec<'a> {
         } else {
             None
         };
-        if compiled.as_ref().is_none_or(CompiledRowPred::needs_validation) {
-            let mut scopes = outer_scopes.to_vec();
-            let mut sc = EvalScope::simple(&rel.columns, &[]);
-            sc.hidden_unqualified = Some(&rel.using_hidden);
-            sc.source_ids = Some(&rel.source_ids);
-            scopes.push(sc);
-            self.validate_expr_and_subqueries(where_expr, &scopes)?;
+        if compiled.as_ref().is_some_and(|c| !c.needs_validation()) {
+            return Ok(compiled);
         }
-        Ok(compiled)
+        let mut scopes = outer_scopes.to_vec();
+        let mut sc = EvalScope::simple(&rel.columns, &[]);
+        sc.hidden_unqualified = Some(&rel.using_hidden);
+        sc.source_ids = Some(&rel.source_ids);
+        scopes.push(sc);
+        self.validate_expr_and_subqueries(where_expr, &scopes)?;
+        if outer_scopes.is_empty() {
+            return Ok(compiled);
+        }
+        CompiledRowPred::try_compile_within(
+            where_expr,
+            &rel.columns,
+            &rel.using_hidden,
+            &rel.source_ids,
+            outer_scopes,
+            env,
+        )
     }
 
     /// Does `row` of `rel` pass `where_expr`?
@@ -3994,7 +3951,7 @@ impl<'a> QueryExec<'a> {
         env: &EvalEnv<'env>,
     ) -> SqlResult<bool> {
         if let Some(pred) = compiled {
-            return pred.eval_row(row, env);
+            return pred.eval_correlated(row, outer_scopes, env);
         }
         let mut sc = EvalScope::simple(&rel.columns, row);
         sc.hidden_unqualified = Some(&rel.using_hidden);

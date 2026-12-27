@@ -402,6 +402,34 @@ impl<'ast, 'env> CompiledRowPred<'ast, 'env> {
         compiler.compile(expr).map(|opt| opt.map(CompiledRowPred))
     }
 
+    /// Compile a condition that may use columns of enclosing queries, for the current rows of
+    /// those. The names in `expr` have to be known to be right.
+    pub(crate) fn try_compile_within(
+        expr: &'ast Expr,
+        columns: &[ScopeColumn],
+        using_hidden: &[bool],
+        source_ids: &[u32],
+        outer: &[EvalScope<'_>],
+        env: &EvalEnv<'env>,
+    ) -> SqlResult<Option<Self>> {
+        if outer.iter().any(|s| s.aliases.is_some_and(|a| !a.is_empty())) {
+            return Ok(None);
+        }
+        let compiler = Compiler {
+            outer,
+            columns,
+            using_hidden,
+            source_ids,
+            env,
+            shape: OnceCell::new(),
+        };
+        let mut compiled = compiler.compile(expr)?;
+        if let Some(pred) = &mut compiled {
+            pred.bind(outer);
+        }
+        Ok(compiled.map(CompiledRowPred))
+    }
+
     /// Compile the condition of a correlated subquery for use with many rows of the enclosing
     /// queries: [`Self::bind`] sets the row. The names in `expr` have to be known to be right.
     pub(crate) fn try_compile_correlated(
@@ -1239,7 +1267,9 @@ impl<'env> Compiler<'_, '_, 'env> {
                 let mut sample = EvalScope::simple(self.columns, &[]);
                 sample.hidden_unqualified = Some(self.using_hidden);
                 sample.source_ids = Some(self.source_ids);
-                if !env.subqueries.is_select_uncorrelated(select, &[sample]) {
+                let mut scopes = self.outer.to_vec();
+                scopes.push(sample);
+                if !env.subqueries.is_select_uncorrelated(select, &scopes) {
                     return Ok(None);
                 }
                 // Defer subquery execution until the first row actually reaches this predicate
