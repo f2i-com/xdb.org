@@ -3,6 +3,8 @@
 
 use std::sync::Arc;
 
+use xdb_core::Meter;
+
 use super::pager::Pager;
 use super::record_view::RecordView;
 use crate::errors::{SqliteError, SqliteResult};
@@ -532,15 +534,26 @@ impl TableCursor {
         self.core.record()
     }
 
+    /// The meter to charge for what is read without a [`RecordView`]; `None` when nothing counts.
+    pub(crate) fn meter(&self) -> Option<&Arc<dyn Meter>> {
+        (!self.core.noop_meter).then(|| self.core.pager.meter())
+    }
+
+    /// Charge `steps` for fields read from [`Self::current_local_payload`].
+    #[inline]
+    pub(crate) fn charge_steps(&self, steps: u64) -> SqliteResult<()> {
+        if !self.core.noop_meter && steps > 0 {
+            self.core.pager.meter().charge_steps(steps)?;
+        }
+        Ok(())
+    }
+
     /// Zero-copy access to `(rowid, local_payload_bytes, encoding)` for the current table
     /// leaf row when the entire record fits inline on the leaf page (no overflow chain).
     #[inline]
     pub(crate) fn current_local_payload(
         &mut self,
     ) -> SqliteResult<Option<(i64, &[u8], xdb_core::TextEncoding)>> {
-        if !self.core.noop_meter {
-            return Ok(None);
-        }
         let cell = self.core.current_cell()?;
         if cell.overflow_page != 0 || cell.local_size as u32 != cell.payload_size {
             return Ok(None);
@@ -564,7 +577,8 @@ impl TableCursor {
     }
 
     /// Snapshot the current leaf `Arc<BtreePage>` and geometry for whole-leaf batch scanning
-    /// (zero per-row `CellInfo` / `CursorCore::next()` overhead on un-metered table scans).
+    /// (zero per-row `CellInfo` / `CursorCore::next()` overhead). The reader charges what it
+    /// takes from the page with the meter of [`Self::meter`].
     #[inline]
     #[allow(clippy::type_complexity)]
     pub(crate) fn current_leaf_batch(
@@ -577,7 +591,7 @@ impl TableCursor {
         crate::format::PayloadLimits,
         xdb_core::TextEncoding,
     )> {
-        if !self.core.valid || !self.core.noop_meter || self.core.pages.is_empty() {
+        if !self.core.valid || self.core.pages.is_empty() {
             return None;
         }
         let d = self.core.depth();

@@ -735,6 +735,10 @@ pub(crate) enum FastPeekVal {
     Other(SqlValue),
 }
 
+/// Columns from this one on are left to [`RecordView`], which charges a step for every 32
+/// columns it passes.
+const MAX_FAST_FIELDS: usize = 31;
+
 #[inline]
 fn decode_int_serial_inline(payload: &[u8], st: u32, off: usize) -> Option<i64> {
     match st {
@@ -968,9 +972,29 @@ impl RowCursor {
         if matches!(self.plan.src[j], ValueSrc::Rowid) {
             return Ok(FastPeekVal::Int(self.rowid()?));
         }
-        let target_f = self.plan.field[j];
-        let real_back = self.plan.real_back[j];
         if let RowCursorInner::Rowid(ref mut tc) = self.cur {
+            if let Some((peeked, steps)) = Self::peek_local_payload(&self.plan, j, tc)? {
+                tc.charge_steps(steps)?;
+                return Ok(peeked);
+            }
+        }
+        let v = self.value(j)?;
+        Ok(match v {
+            SqlValue::Int(iv) => FastPeekVal::Int(iv),
+            other => FastPeekVal::Other(other),
+        })
+    }
+
+    /// The value of column `j` if its record is on the leaf page, and the steps to charge for it.
+    #[inline]
+    fn peek_local_payload(
+        plan: &ScanPlan,
+        j: usize,
+        tc: &mut TableCursor,
+    ) -> SqliteResult<Option<(FastPeekVal, u64)>> {
+        let target_f = plan.field[j];
+        let real_back = plan.real_back[j];
+        if target_f < MAX_FAST_FIELDS {
             if let Some((_rid, payload, enc)) = tc.current_local_payload()? {
                 if !payload.is_empty() {
                     let b0 = payload[0];
@@ -1012,40 +1036,41 @@ impl RowCursor {
                                 }
                                 if !real_back {
                                     if let Some(iv) = decode_int_serial_inline(payload, st, boff) {
-                                        return Ok(FastPeekVal::Int(iv));
+                                        return Ok(Some((FastPeekVal::Int(iv), 1)));
                                     }
                                 }
                                 let v = decode_serial_value(&payload[boff..end], st, enc);
                                 let v = if real_back { real_read_back(v) } else { v };
-                                return Ok(match v {
+                                let peeked = match v {
                                     SqlValue::Int(iv) => FastPeekVal::Int(iv),
                                     other => FastPeekVal::Other(other),
-                                });
+                                };
+                                return Ok(Some((peeked, 1)));
                             }
                             boff = end;
                             col += 1;
                         }
                         if ok && hpos == hdr_len && boff == payload.len() && col <= target_f {
                             // Column past record end -> default value (matches `decode_value`).
-                            let v = self.plan.dflt[j].clone();
-                            return Ok(match v {
+                            let steps = u64::from(plan.dflt[j].is_null());
+                            let peeked = match plan.dflt[j].clone() {
                                 SqlValue::Int(iv) => FastPeekVal::Int(iv),
                                 other => FastPeekVal::Other(other),
-                            });
+                            };
+                            return Ok(Some((peeked, steps)));
                         }
                     }
                 }
             }
         }
-        let v = self.value(j)?;
-        Ok(match v {
-            SqlValue::Int(iv) => FastPeekVal::Int(iv),
-            other => FastPeekVal::Other(other),
-        })
+        Ok(None)
     }
 
     /// Fast inline local-payload decoder writing directly into `buf[cids[j]]` using the cursor's
     /// preallocated `fast_slots` scratch buffer (zero per-row `RecordView` or stack array memset).
+    ///
+    /// Returns the steps to charge, which are those of reading the same fields through a
+    /// [`RecordView`], or `None` if the record has to be read that way.
     #[inline]
     fn decode_local_payload_into_sparse(
         plan: &ScanPlan,
@@ -1055,16 +1080,16 @@ impl RowCursor {
         enc: TextEncoding,
         buf: &mut [SqlValue],
         cids: &[usize],
-    ) -> bool {
+    ) -> Option<u64> {
         if !plan.any_field {
             for &cid in cids {
                 buf[cid] = SqlValue::Int(rid);
             }
-            return true;
+            return Some(0);
         }
         let max_f = plan.max_field;
-        if max_f >= 32 || payload.is_empty() || payload.len() > u32::MAX as usize {
-            return false;
+        if max_f >= MAX_FAST_FIELDS || payload.is_empty() || payload.len() > u32::MAX as usize {
+            return None;
         }
         let b0 = payload[0];
         let (hdr_len_u32, mut hpos) = if b0 < 0x80 {
@@ -1074,7 +1099,7 @@ impl RowCursor {
         };
         let hdr_len = hdr_len_u32 as usize;
         if hdr_len <= hpos || hdr_len > payload.len() {
-            return false;
+            return None;
         }
         let mut boff = hdr_len;
         let mut col = 0usize;
@@ -1087,28 +1112,28 @@ impl RowCursor {
             };
             hpos += n;
             if hpos > hdr_len {
-                return false;
+                return None;
             }
             let blen = serial_type_length(st);
-            let Some(end) = boff.checked_add(blen) else {
-                return false;
-            };
+            let end = boff.checked_add(blen)?;
             if end > payload.len() {
-                return false;
+                return None;
             }
             slots[col] = (st, boff as u32, end as u32);
             boff = end;
             col += 1;
         }
         if hpos == hdr_len && boff != payload.len() {
-            return false;
+            return None;
         }
+        let mut steps = 0;
         for (j, &cid) in cids.iter().enumerate() {
             if plan.src[j] == ValueSrc::Rowid {
                 buf[cid] = SqlValue::Int(rid);
             } else {
                 let f = plan.field[j];
                 if f < col {
+                    steps += 1;
                     let (st, s_off, e_off) = slots[f];
                     let s_off = s_off as usize;
                     let e_off = e_off as usize;
@@ -1123,11 +1148,12 @@ impl RowCursor {
                         v
                     };
                 } else {
+                    steps += u64::from(plan.dflt[j].is_null());
                     buf[cid] = plan.dflt[j].clone();
                 }
             }
         }
-        true
+        Some(steps)
     }
 
     /// Decode projected values into an existing `buf` slice at positions `cids` AND return
@@ -1144,7 +1170,7 @@ impl RowCursor {
                 return Ok(Some(tc.rowid()?));
             }
             if let Some((rid, payload, enc)) = tc.current_local_payload()? {
-                if Self::decode_local_payload_into_sparse(
+                if let Some(steps) = Self::decode_local_payload_into_sparse(
                     &self.plan,
                     &mut self.fast_slots,
                     rid,
@@ -1153,6 +1179,7 @@ impl RowCursor {
                     buf,
                     cids,
                 ) {
+                    tc.charge_steps(steps)?;
                     return Ok(Some(rid));
                 }
             }
@@ -1195,17 +1222,19 @@ impl RowCursor {
                         return Ok(None);
                     }
                 }
-                if cids.is_empty()
-                    || Self::decode_local_payload_into_sparse(
-                        &self.plan,
-                        &mut self.fast_slots,
-                        rid,
-                        payload,
-                        enc,
-                        buf,
-                        cids,
-                    )
-                {
+                if cids.is_empty() {
+                    return Ok(Some(rid));
+                }
+                if let Some(steps) = Self::decode_local_payload_into_sparse(
+                    &self.plan,
+                    &mut self.fast_slots,
+                    rid,
+                    payload,
+                    enc,
+                    buf,
+                    cids,
+                ) {
+                    tc.charge_steps(steps)?;
                     return Ok(Some(rid));
                 }
             } else {
@@ -1244,8 +1273,8 @@ impl RowCursor {
     /// locks onto each leaf page's raw bytes ONCE per page, checks `closed` ONCE per page,
     /// and decodes local inline records directly into `buf[cids[j]]` without per-row
     /// `CellInfo` construction or `CursorCore::next()` overhead. Falls back cleanly per row
-    /// for overflow payloads / >32-col tables, and falls back to normal cursor stepping for
-    /// `WITHOUT ROWID` tables or metered B-trees.
+    /// for overflow payloads and columns past [`MAX_FAST_FIELDS`], and falls back to normal
+    /// cursor stepping for `WITHOUT ROWID` tables. Both ways charge the same steps for a row.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub(crate) fn visit_sparse_range<E>(
         &mut self,
@@ -1269,6 +1298,28 @@ impl RowCursor {
 
         if let RowCursorInner::Rowid(ref mut tc) = self.cur {
             let mut batch_ready = tc.current_leaf_batch();
+            // `row` steps are for the query's meter and `storage` steps for that of the pages,
+            // which is usually the same one.
+            let storage_meter = tc.meter().cloned();
+            let one_meter = match (meter, &storage_meter) {
+                (Some(m), Some(s)) => std::ptr::addr_eq(m, Arc::as_ptr(s)),
+                _ => false,
+            };
+            let charge = |row: u64, storage: u64| -> Result<(), E> {
+                if one_meter {
+                    if let Some(m) = meter {
+                        m.charge_steps(row + storage).map_err(map_limit)?;
+                    }
+                    return Ok(());
+                }
+                if let Some(m) = meter {
+                    m.charge_steps(row).map_err(map_limit)?;
+                }
+                match &storage_meter {
+                    Some(s) if storage > 0 => s.charge_steps(storage).map_err(map_limit),
+                    _ => Ok(()),
+                }
+            };
             if batch_ready.is_some() {
                 while let Some((page, start_ci, n_cell, usable, limits, enc)) = batch_ready.take() {
                     if self.closed.load(Ordering::Acquire) {
@@ -1285,9 +1336,8 @@ impl RowCursor {
                     }
                     let max_leaf = limits.max_leaf;
                     for ci in start_ci..n_cell {
-                        if let Some(m) = meter {
-                            m.charge_steps(1).map_err(map_limit)?;
-                        }
+                        // The step from the row before; the cursor charges the one to a new page.
+                        let moved = u64::from(ci > start_ci);
                         let pc = usize::from(read_u16_be(data, ptr_off + 2 * ci));
                         if pc >= bound {
                             return Err(map_err(SqliteError::corrupt(format!(
@@ -1344,10 +1394,11 @@ impl RowCursor {
                         }
                         if let Some(h) = hi {
                             if rid > h {
-                                return Ok(());
+                                return charge(1, moved);
                             }
                         }
                         if cids.is_empty() {
+                            charge(1, moved)?;
                             if !visit(Some(rid), buf)? {
                                 return Ok(());
                             }
@@ -1364,10 +1415,11 @@ impl RowCursor {
                                 cids,
                             )
                         } else {
-                            false
+                            None
                         };
+                        charge(1, moved + inline_decoded.unwrap_or(0))?;
                         let mut emitted_rid = Some(rid);
-                        if !inline_decoded {
+                        if inline_decoded.is_none() {
                             tc.set_leaf_cell_index(ci);
                             let r_rid = tc.rowid().map_err(map_err)?;
                             emitted_rid = Some(r_rid);
@@ -1391,7 +1443,7 @@ impl RowCursor {
             }
         }
 
-        // Fallback row-by-row path (metered B-tree or WITHOUT ROWID table).
+        // Fallback row-by-row path (WITHOUT ROWID table).
         loop {
             if let Some(m) = meter {
                 m.charge_steps(1).map_err(map_limit)?;

@@ -4214,3 +4214,50 @@ fn aggregates_do_not_collect_rows() {
     }
     assert!(conn.query("SELECT DISTINCT b FROM t").is_err());
 }
+
+/// Rows are read a page at a time, but the steps charged for them are part of what a sandbox
+/// sees: they stay those of reading every field on its own.
+#[test]
+fn steps_for_reading_rows_stay_the_same() {
+    let meter = Arc::new(BudgetMeter::new(ResourceLimits::default()));
+    let mut conn = SqliteConnection::open_in_memory(ConnectionOptions {
+        meter: Some(meter.clone()),
+        ..ConnectionOptions::default()
+    })
+    .unwrap();
+    let wide: Vec<String> = (0..33).map(|i| format!("c{i}")).collect();
+    let values: Vec<String> = (0..33).map(|i| format!("a + {i}")).collect();
+    for sql in [
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b TEXT, c REAL)",
+        "INSERT INTO t WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500) \
+         SELECT i * 2, i % 7, CASE WHEN i % 100 = 0 THEN printf('%06000d', i) ELSE 'text ' || i END, \
+         i / 4.0 FROM n",
+        "ALTER TABLE t ADD COLUMN d INT DEFAULT 5",
+        "ALTER TABLE t ADD COLUMN e INT",
+        &format!("CREATE TABLE w({})", wide.join(", ")),
+        &format!("INSERT INTO w SELECT {} FROM t", values.join(", ")),
+        "CREATE INDEX t_a ON t(a)",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    for (sql, steps, rows) in [
+        ("SELECT count(*) FROM t WHERE c > 3", 2762, 1),
+        ("SELECT * FROM t", 3551, 500),
+        (
+            "SELECT a, d, e FROM t WHERE id > 100 AND id <= 301",
+            790,
+            100,
+        ),
+        ("SELECT b FROM t WHERE a = 3", 1018, 72),
+        ("SELECT id FROM t ORDER BY c DESC LIMIT 3", 2082, 3),
+        ("SELECT b FROM t LIMIT 4 OFFSET 98", 273, 4),
+        ("SELECT sum(c30) FROM w", 2710, 1),
+        ("SELECT sum(c31), sum(c32) FROM w", 4077, 1),
+        ("SELECT x.b FROM t x JOIN t y ON y.id = x.a * 2", 5955, 429),
+    ] {
+        let before = meter.usage().steps;
+        let got = conn.execute(sql).unwrap();
+        assert_eq!(got.rows.len(), rows, "{sql}");
+        assert_eq!(meter.usage().steps - before, steps, "{sql}");
+    }
+}
