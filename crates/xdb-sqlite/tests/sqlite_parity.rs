@@ -3153,6 +3153,136 @@ fn limit_zero_runs_nothing() {
     check(&setup, &cases, None);
 }
 
+/// `OFFSET` with and without an index that has the order.
+#[test]
+fn offsets_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE p(id INTEGER PRIMARY KEY, st TEXT, at INT, n INT, v AS (n * 2))"#,
+        r#"CREATE INDEX p_st_at ON p(st, at)"#,
+        r#"CREATE INDEX p_at ON p(at)"#,
+        r#"CREATE TABLE w(a INT, b INT, PRIMARY KEY(a, b)) WITHOUT ROWID"#,
+        r#"WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 500) INSERT INTO p SELECT i, CASE i % 3 WHEN 0 THEN 'live' WHEN 1 THEN 'old' END, nullif(i * 37 % 501, 7), i % 10 FROM c"#,
+        r#"INSERT INTO w SELECT n, id FROM p"#,
+        r#"DELETE FROM p WHERE id BETWEEN 100 AND 140"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT id, n FROM p ORDER BY id LIMIT 4 OFFSET 200"#,
+            r#"242,2; 243,3; 244,4; 245,5"#,
+        ),
+        (
+            r#"SELECT id, n FROM p ORDER BY id DESC LIMIT 4 OFFSET 200"#,
+            r#"300,0; 299,9; 298,8; 297,7"#,
+        ),
+        (
+            r#"SELECT rowid, * FROM p ORDER BY rowid LIMIT 2 OFFSET 98"#,
+            r#"99,99,'live',156,9,18; 141,141,'live',207,1,2"#,
+        ),
+        (
+            r#"SELECT id, v FROM p ORDER BY id LIMIT 3 OFFSET 300"#,
+            r#"342,4; 343,6; 344,8"#,
+        ),
+        (
+            r#"SELECT count(*) FROM (SELECT id FROM p LIMIT 30 OFFSET 440)"#,
+            r#"19"#,
+        ),
+        (
+            r#"SELECT id FROM p ORDER BY id LIMIT 5 OFFSET 457"#,
+            r#"499; 500"#,
+        ),
+        (r#"SELECT id FROM p ORDER BY id LIMIT 5 OFFSET 459"#, r#""#),
+        (
+            r#"SELECT id FROM p ORDER BY id LIMIT 5 OFFSET 10000"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT id FROM p ORDER BY id LIMIT -1 OFFSET 455"#,
+            r#"497; 498; 499; 500"#,
+        ),
+        (
+            r#"SELECT id FROM p ORDER BY id LIMIT 3 OFFSET -5"#,
+            r#"1; 2; 3"#,
+        ),
+        (
+            r#"SELECT id, at FROM p ORDER BY at LIMIT 4 OFFSET 100"#,
+            r#"179,110; 3,111; 328,112; 152,113"#,
+        ),
+        (
+            r#"SELECT id, at FROM p ORDER BY at DESC LIMIT 4 OFFSET 455"#,
+            r#"474,3; 149,2; 325,1; 271,NULL"#,
+        ),
+        (
+            r#"SELECT id, at FROM p ORDER BY at DESC NULLS FIRST LIMIT 4 OFFSET 1"#,
+            r#"176,500; 352,499; 27,498; 203,497"#,
+        ),
+        (
+            r#"SELECT id, at FROM p WHERE st = 'live' ORDER BY at DESC LIMIT 4 OFFSET 60"#,
+            r#"306,300; 333,297; 360,294; 387,291"#,
+        ),
+        (
+            r#"SELECT id, at FROM p WHERE st = 'live' AND at > 100 ORDER BY at LIMIT 4 OFFSET 60"#,
+            r#"360,294; 333,297; 306,300; 279,303"#,
+        ),
+        (
+            r#"SELECT id, at FROM p WHERE st = 'live' AND n > 3 ORDER BY at LIMIT 4 OFFSET 30"#,
+            r#"18,165; 465,171; 438,174; 384,180"#,
+        ),
+        (
+            r#"SELECT id FROM p WHERE n = 3 ORDER BY id LIMIT 4 OFFSET 20"#,
+            r#"243; 253; 263; 273"#,
+        ),
+        (
+            r#"SELECT id FROM p WHERE id > 50 ORDER BY id DESC LIMIT 4 OFFSET 200"#,
+            r#"300; 299; 298; 297"#,
+        ),
+        (
+            r#"SELECT id, n FROM p ORDER BY n, id DESC LIMIT 4 OFFSET 200"#,
+            r#"324,4; 314,4; 304,4; 294,4"#,
+        ),
+        (
+            r#"SELECT id, at FROM p ORDER BY at, id LIMIT 4 OFFSET 200"#,
+            r#"33,219; 358,220; 182,221; 6,222"#,
+        ),
+        (
+            r#"SELECT id FROM p WHERE st = 'nope' ORDER BY at LIMIT 4 OFFSET 1"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT a, b FROM w ORDER BY a, b LIMIT 3 OFFSET 200"#,
+            r#"4,4; 4,14; 4,24"#,
+        ),
+        (
+            r#"SELECT b FROM w ORDER BY b LIMIT 3 OFFSET 200"#,
+            r#"201; 202; 203"#,
+        ),
+        (
+            r#"SELECT * FROM (SELECT id, at FROM p ORDER BY at LIMIT 10 OFFSET 40) ORDER BY id LIMIT 3 OFFSET 2"#,
+            r#"69,48; 96,45; 191,53"#,
+        ),
+        (
+            r#"SELECT id, (SELECT q.id FROM p q WHERE q.id > p.id ORDER BY q.id LIMIT 1 OFFSET 2) FROM p ORDER BY id LIMIT 4 OFFSET 455"#,
+            r#"497,500; 498,NULL; 499,NULL; 500,NULL"#,
+        ),
+        (
+            r#"SELECT p.id, w.a FROM p JOIN w ON w.b = p.id ORDER BY p.at DESC, p.id LIMIT 4 OFFSET 50"#,
+            r#"337,7; 12,2; 188,8; 364,4"#,
+        ),
+        (
+            r#"SELECT id FROM p ORDER BY id LIMIT 2 OFFSET 'x'"#,
+            r#"error: datatype mismatch"#,
+        ),
+        (
+            r#"SELECT id FROM p NOT INDEXED ORDER BY at LIMIT 3 OFFSET 40"#,
+            r#"96; 421; 245"#,
+        ),
+        (
+            r#"SELECT id FROM p INDEXED BY p_at ORDER BY at LIMIT 3 OFFSET 40"#,
+            r#"96; 421; 245"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
 /// Steps charged by `sql` on a database of 2,000 users and 6,000 posts.
 fn steps_for(sql: &str) -> u64 {
     let meter = Arc::new(BudgetMeter::new(ResourceLimits::default()));
@@ -3324,6 +3454,70 @@ fn rows_can_grow_on_pages_with_many_holes() {
             "'ok'",
             "{holes} holes"
         );
+    }
+}
+
+/// SQLite does not promise it, but its pages never overlap either.
+#[test]
+fn pages_have_every_row_once() {
+    let mut conn = SqliteConnection::open_in_memory(ConnectionOptions::default()).unwrap();
+    for sql in [
+        "CREATE TABLE u(id INTEGER PRIMARY KEY, name TEXT)",
+        "CREATE TABLE p(id INTEGER PRIMARY KEY, uid INT, at INT, st INT, n INT)",
+        "CREATE INDEX p_at ON p(at)",
+        "CREATE INDEX p_st_uid ON p(st, uid)",
+        "INSERT INTO u WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 30)
+         SELECT i, 'n' || (i % 7) FROM c",
+        "INSERT INTO p WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 600)
+         SELECT i, i * 7 % 30 + 1, i * 13 % 50, i % 4, i * 11 % 6 FROM c",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    for from in [
+        // No index: the first rows are picked in one pass over the table.
+        "p.id FROM p ORDER BY n",
+        "p.id FROM p ORDER BY n DESC",
+        "p.id FROM p ORDER BY n DESC, st",
+        // An index with the order, which may be left for a scan.
+        "p.id FROM p ORDER BY at DESC",
+        "p.id FROM p ORDER BY st DESC",
+        "p.id FROM p WHERE n < 4 ORDER BY at DESC",
+        "p.id FROM p WHERE n < 4 ORDER BY st",
+        "p.id FROM p WHERE n < 4 ORDER BY at, st DESC",
+        "p.id FROM p JOIN u ON u.id = p.uid ORDER BY p.at",
+        "p.id FROM p JOIN u ON u.id = p.uid ORDER BY p.at DESC",
+        "p.id FROM u JOIN p ON u.id = p.uid ORDER BY p.at DESC",
+        "p.id FROM u JOIN p ON u.id = p.uid ORDER BY p.st DESC",
+        "p.id FROM p LEFT JOIN u ON u.id = p.uid ORDER BY p.at DESC, u.name",
+        "p.id FROM p JOIN u ON u.id = p.uid ORDER BY u.name",
+    ] {
+        let total = run(&mut conn, &format!("SELECT {from}"))
+            .split("; ")
+            .count();
+        let mut ids: Vec<String> = Vec::new();
+        for offset in (0..total).step_by(17) {
+            let page = run(
+                &mut conn,
+                &format!("SELECT {from} LIMIT 17 OFFSET {offset}"),
+            );
+            ids.extend(page.split("; ").map(str::to_owned));
+        }
+        assert_eq!(ids.len(), total, "{from}");
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), total, "{from}: some rows are on two pages");
+    }
+}
+
+#[test]
+fn rows_before_an_offset_are_not_read() {
+    // Passing over 3,000 rows takes about two steps for each. Reading them took 27,000 steps by
+    // `id` and 56,000 by `slug`, with a lookup in the table for each.
+    for order in ["id", "slug"] {
+        let steps = steps_for(&format!(
+            "SELECT * FROM p ORDER BY {order} LIMIT 20 OFFSET 3000"
+        ));
+        assert!(steps < 8000, "by {order}: {steps} steps");
     }
 }
 

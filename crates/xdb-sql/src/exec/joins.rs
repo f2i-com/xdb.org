@@ -646,6 +646,8 @@ struct JoinRun<'r, 'q, 'x, 'e> {
     scanned: u64,
     scratch: Vec<SqlValue>,
     mem: MemoryGuard<'r>,
+    /// Set if rows with equal `ORDER BY` keys have to come in another order than `FROM` order.
+    ties: Option<in_order::TieOrder>,
 }
 
 impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
@@ -1563,6 +1565,7 @@ impl QueryExec<'_> {
                 scanned: 0,
                 scratch: vec![SqlValue::Null; scope.width()],
                 mem: self.make_mem_guard(),
+                ties: None,
             };
             let rows_in_order = match &first_rows {
                 Some((key, first)) => run.join_in_order(*key, first)?,
@@ -1572,7 +1575,8 @@ impl QueryExec<'_> {
                 (rows, true)
             } else {
                 run.read_all()?;
-                let tuples = run.join_all(row_cap)?;
+                let mut tuples = run.join_all(row_cap)?;
+                run.sort_ties(&mut tuples);
                 (run.materialize(&tuples, 0)?, run.where_enforced())
             }
         };

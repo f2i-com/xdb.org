@@ -250,6 +250,17 @@ fn unfiltered_source_table(select: &SelectStmt) -> Option<(Option<&str>, &str)> 
     }
 }
 
+/// Do two hints made from the same conditions use the same index in the same way?
+pub(super) fn same_lookup(a: &TableScanHint, b: &TableScanHint) -> bool {
+    use TableScanHint::{IndexEq, IndexEqRange, IndexRange};
+    match (a, b) {
+        (IndexEq { index_name: a, .. }, IndexEq { index_name: b, .. })
+        | (IndexEqRange { index_name: a, .. }, IndexEqRange { index_name: b, .. })
+        | (IndexRange { index_name: a, .. }, IndexRange { index_name: b, .. }) => a == b,
+        _ => false,
+    }
+}
+
 impl SeekTarget<'_> {
     fn is_rowid(&self, col: SeekCol) -> bool {
         self.tmeta.has_rowid

@@ -257,7 +257,7 @@ pub trait SqlCatalog {
     }
 
     /// Like [`Self::visit_table`], but with rows in `order`, so that the caller may stop at a
-    /// `LIMIT`. An `IndexOrder` hint only names the index to walk from end to end. Returns
+    /// `LIMIT`. The first `skip` rows, those before an `OFFSET`, are left out. An `IndexOrder` hint only names the index to walk from end to end. Returns
     /// `false`, having visited nothing, if storage cannot deliver that order.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn visit_table_ordered(
@@ -266,6 +266,7 @@ pub trait SqlCatalog {
         _name: &str,
         _hint: &TableScanHint,
         _order: &RowOrder<'_>,
+        _skip: usize,
         _needed_columns: Option<&[usize]>,
         _meter: Option<&dyn Meter>,
         _visit: &mut dyn FnMut(Option<i64>, &[SqlValue]) -> SqlResult<bool>,

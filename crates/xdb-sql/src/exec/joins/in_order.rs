@@ -3,14 +3,25 @@
 //! That table, the driver, is read in order, a batch at a time. Each batch is joined to the other
 //! tables, which are looked up by the values in the batch where an index allows it, until there
 //! are enough rows. The result has the rows that come first; the caller still sorts them.
+//!
+//! A walk of a whole index may turn out too long. Then everything is joined after all, with rows
+//! that `ORDER BY` leaves equal in the order the walk would have given them ([`TieOrder`]): for
+//! another `OFFSET` the same query may not give up, and pages must not overlap.
 
-use super::super::ordered::{hint_in_order, is_rowid, walk_budget, FirstRows};
+use super::super::ordered::{hint_in_order, is_rowid, ties_reversed, walk_budget, FirstRows};
 use super::*;
 
 /// Rows a lookup by constants may find in a table for that table to be read before the driver.
 const FEW_ROWS: usize = 64;
 /// How much larger each batch is than the one before.
 const BATCH_GROWTH: usize = 4;
+
+/// Rows that `ORDER BY` leaves equal come in the order of the rowids of one table, and then as
+/// nested loops in `FROM` order would find them.
+pub(super) struct TieOrder {
+    driver: usize,
+    reversed: bool,
+}
 
 /// Work that is the same for each batch.
 struct BatchPlan {
@@ -52,6 +63,21 @@ impl JoinRun<'_, '_, '_, '_> {
             return Ok(None);
         };
         let mut budget = walk_budget(&hint, t.estimated_rows);
+        // The rows of an index with more columns come in their order. Those with equal keys are
+        // all read then, and put in rowid order.
+        let mut by_group = false;
+        if let TableScanHint::IndexOrder { index_name, .. } = &hint {
+            let reversed = ties_reversed(&t.tmeta, index_name, &first.order);
+            by_group = reversed.is_none();
+            self.ties = Some(TieOrder {
+                driver,
+                reversed: reversed.unwrap_or(false),
+            });
+        }
+        let first = &FirstRows {
+            exact: first.exact && !by_group,
+            ..*first
+        };
         if first.cap as u64 > budget {
             return Ok(None);
         }
@@ -83,6 +109,7 @@ impl JoinRun<'_, '_, '_, '_> {
         let mut out: Vec<Vec<SqlValue>> = Vec::new();
         let mut batch = first.cap;
         let mut tuple = vec![NULL_ROW; n];
+        let mut rowids: Vec<Option<i64>> = Vec::new();
         let mut gave_up = false;
         let key_slot = self.scope.slot(key);
         let by_rowid = is_rowid(&t.tmeta, first.order.column);
@@ -91,6 +118,7 @@ impl JoinRun<'_, '_, '_, '_> {
             &t.ft.name.name,
             &hint,
             &first.order,
+            0,
             t.needed.as_deref(),
             exec.options.meter.as_deref(),
             &mut |rowid, vals| {
@@ -104,6 +132,16 @@ impl JoinRun<'_, '_, '_, '_> {
                     gave_up = true;
                     return Ok(false);
                 }
+                let full = by_group
+                    && self.rows[driver].len() >= batch
+                    && self.rows[driver]
+                        .last()
+                        .is_some_and(|last| first.is_past(&vals[key_slot], &last[key_slot]));
+                if full {
+                    self.sort_group_rows(driver, &mut rowids);
+                    self.join_batch(&mut plan, first, &mut out)?;
+                    batch = batch.saturating_mul(BATCH_GROWTH);
+                }
                 budget -= 1;
                 exec.charge_steps(1)?;
                 let mut row = Vec::with_capacity(vals.len() + t.synth_rowid_slots);
@@ -112,13 +150,16 @@ impl JoinRun<'_, '_, '_, '_> {
                 row.extend(std::iter::repeat_n(rid, t.synth_rowid_slots));
                 tuple[driver] = self.rows[driver].len() as u32;
                 self.rows[driver].push(row);
+                rowids.push(rowid);
                 for &ci in &plan.prefilters[driver] {
                     if !self.eval_conj(ci, &tuple)? {
                         self.rows[driver].pop();
+                        rowids.pop();
                         break;
                     }
                 }
-                if self.rows[driver].len() >= batch {
+                if !by_group && self.rows[driver].len() >= batch {
+                    rowids.clear();
                     self.join_batch(&mut plan, first, &mut out)?;
                     batch = batch.saturating_mul(BATCH_GROWTH);
                 }
@@ -127,6 +168,9 @@ impl JoinRun<'_, '_, '_, '_> {
         )?;
         if walked && !gave_up {
             if !self.rows[driver].is_empty() {
+                if by_group {
+                    self.sort_group_rows(driver, &mut rowids);
+                }
                 self.join_batch(&mut plan, first, &mut out)?;
             }
             return Ok(Some(out));
@@ -141,6 +185,32 @@ impl JoinRun<'_, '_, '_, '_> {
         }
         self.scanned = fixed_before;
         Ok(None)
+    }
+
+    /// Put the rows read so far, which have these rowids, in table order.
+    fn sort_group_rows(&mut self, driver: usize, rowids: &mut Vec<Option<i64>>) {
+        let rows = std::mem::take(&mut self.rows[driver]);
+        let mut rows: Vec<_> = rowids.drain(..).zip(rows).collect();
+        rows.sort_unstable_by_key(|(rowid, _)| *rowid);
+        self.rows[driver] = rows.into_iter().map(|(_, row)| row).collect();
+    }
+
+    /// Put joined rows, which are in `FROM` order, in the order a walk that was given up would
+    /// have left rows with equal keys in.
+    pub(super) fn sort_ties(&self, tuples: &mut Vec<u32>) {
+        let Some(TieOrder { driver, reversed }) = self.ties else {
+            return;
+        };
+        if driver == 0 && !reversed {
+            return;
+        }
+        let mut sorted: Vec<&[u32]> = tuples.chunks_exact(self.leaf_count()).collect();
+        if reversed {
+            sorted.sort_by_key(|t| std::cmp::Reverse(t[driver]));
+        } else {
+            sorted.sort_by_key(|t| t[driver]);
+        }
+        *tuples = sorted.concat();
     }
 
     /// How to read `driver` in the given order, or `None` if that is not possible or if the

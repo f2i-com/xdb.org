@@ -169,6 +169,19 @@ pub(super) fn hint_in_order(
     }
 }
 
+/// If a walk of this whole index is given up, a table scan and a sort take its place, and rows with
+/// equal keys have to come in the same order: other `OFFSET`s of the same query may not give up.
+/// In an index on the sorted column alone they are in rowid order. Returns whether it is reversed,
+/// or `None` if other columns of the index come before the rowid.
+pub(super) fn ties_reversed(
+    tmeta: &TableMeta,
+    index_name: &str,
+    order: &RowOrder<'_>,
+) -> Option<bool> {
+    let ix = tmeta.indexes.iter().find(|ix| ix.name == *index_name)?;
+    (ix.key_columns.len() == 1).then(|| ix.key_desc.first() != Some(&order.desc))
+}
+
 /// Rows to visit at most before the unordered way becomes the better bet. Only a walk of a whole
 /// index can turn out worse, when few of its rows are wanted.
 pub(super) fn walk_budget(hint: &TableScanHint, estimated_rows: Option<u64>) -> u64 {

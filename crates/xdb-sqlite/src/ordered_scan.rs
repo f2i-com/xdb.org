@@ -3,13 +3,12 @@
 //! The table is walked by rowid, or an index by the column after its fixed leading ones:
 //! `(user_id, created)` yields one user's rows by `created`, and `(user_id)` by rowid.
 
-use xdb_core::value::{mem_compare, BuiltinCollation, Collation, TextEncoding};
 use xdb_core::{Meter, SqlValue};
 use xdb_sql::{Bound, RowOrder, SqlResult, TableScanHint};
 
 use crate::access::SearchKey;
 use crate::btree::{SeekOp, SeekResult};
-use crate::database::TableReader;
+use crate::database::{IndexEntryCursor, TableReader};
 use crate::errors::SqliteError;
 use crate::index_rows::{IndexedRows, StoredRow};
 use crate::sql::{bound_to_int, map_sqlite_err, SqliteSqlCatalog};
@@ -40,13 +39,16 @@ fn rowid_span(low: &Bound, high: &Bound) -> Option<(i64, i64)> {
 }
 
 impl SqliteSqlCatalog<'_> {
-    /// Visit the rows selected by `hint` in the given order. Returns `false`, having visited
-    /// nothing, if no single walk of the table or of the hint's index produces that order.
+    /// Visit the rows selected by `hint` in the given order, but not the first `skip` of them.
+    /// Returns `false`, having visited nothing, if no single walk of the table or of the hint's
+    /// index produces that order.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn walk_in_order(
         &self,
         reader: &TableReader,
         hint: &TableScanHint,
         order: &RowOrder<'_>,
+        mut skip: usize,
         stored_cids: &[usize],
         meter: Option<&dyn Meter>,
         on_row: &mut OnRow<'_>,
@@ -64,14 +66,15 @@ impl SqliteSqlCatalog<'_> {
         };
         let (index_name, prefix, low, high) = match hint {
             TableScanHint::FullScan if by_rowid => {
-                self.walk_rowids(reader, (i64::MIN, i64::MAX), order.desc, stored_cids, meter, on_row)?;
+                let all = (i64::MIN, i64::MAX);
+                self.walk_rowids(reader, all, order.desc, skip, stored_cids, meter, on_row)?;
                 return Ok(true);
             }
             TableScanHint::RowidRange { low, high } if by_rowid => {
                 let Some(span) = rowid_span(low, high) else {
                     return Ok(false);
                 };
-                self.walk_rowids(reader, span, order.desc, stored_cids, meter, on_row)?;
+                self.walk_rowids(reader, span, order.desc, skip, stored_cids, meter, on_row)?;
                 return Ok(true);
             }
             TableScanHint::RowidIn { values } if by_rowid => {
@@ -86,9 +89,12 @@ impl SqliteSqlCatalog<'_> {
                     if let Some(m) = meter {
                         m.charge_steps(1)?;
                     }
-                    if rows.seek(rowid).map_err(map_sqlite_err)? == SeekResult::Exact
-                        && !on_row(rowid, &mut rows)?
-                    {
+                    if rows.seek(rowid).map_err(map_sqlite_err)? != SeekResult::Exact {
+                        continue;
+                    }
+                    if skip > 0 {
+                        skip -= 1;
+                    } else if !on_row(rowid, &mut rows)? {
                         break;
                     }
                 }
@@ -147,16 +153,6 @@ impl SqliteSqlCatalog<'_> {
         if entries.width() != rowid_col + 1 {
             return Ok(false);
         }
-        let utf16_binary = (key_info.encoding != TextEncoding::Utf8)
-            .then(|| Collation::builtin(BuiltinCollation::Binary, key_info.encoding));
-        let coll = |i: usize| {
-            key_info
-                .collations
-                .get(i)
-                .and_then(|c| c.as_ref())
-                .or(utf16_binary.as_ref())
-        };
-
         // Bound where the walk starts, and the one that ends it.
         let (first, last) = if order.desc { (high, low) } else { (low, high) };
         let backward = order.desc != index_desc;
@@ -172,6 +168,16 @@ impl SqliteSqlCatalog<'_> {
                 false
             }
         };
+        // Entries up to the end of the walk come before this key, or start with it.
+        let mut end = prefix.to_vec();
+        if let Bound::Included(v) | Bound::Excluded(v) = last {
+            end.push(v.clone());
+        }
+        let past_equal = matches!(last, Bound::Excluded(_));
+        let ending = if past_equal != backward { 1 } else { -1 };
+        let Ok(mut end_key) = SearchKey::new(key_info.clone(), &end, ending) else {
+            return Ok(false);
+        };
         let mut more = if key.is_empty() {
             if backward {
                 entries.last()
@@ -186,33 +192,36 @@ impl SqliteSqlCatalog<'_> {
                 (true, true) => (SeekOp::Le, -1),
                 (true, false) => (SeekOp::Lt, 1),
             };
-            let Ok(mut search) = SearchKey::new(key_info.clone(), &key, rc) else {
+            let Ok(mut search) = SearchKey::new(key_info, &key, rc) else {
                 return Ok(false);
             };
             entries.seek_key(&mut search, op)
         }
         .map_err(map_sqlite_err)?;
 
+        let step = |entries: &mut IndexEntryCursor| {
+            if backward {
+                entries.prev()
+            } else {
+                entries.next()
+            }
+            .map_err(map_sqlite_err)
+        };
         let mut rows = IndexedRows::new(reader, idx, stored_cids)?;
         while more {
             if let Some(m) = meter {
                 m.charge_steps(1)?;
             }
-            for (i, want) in prefix.iter().enumerate() {
-                let v = entries.value(i).map_err(map_sqlite_err)?;
-                if mem_compare(&v, want, coll(i)).is_ne() {
-                    return Ok(true);
-                }
-            }
-            if let Bound::Included(end) | Bound::Excluded(end) = last {
-                let v = entries.value(n).map_err(map_sqlite_err)?;
-                let mut past = mem_compare(&v, end, coll(n));
-                if order.desc {
-                    past = past.reverse();
-                }
-                if past.is_gt() || (past.is_eq() && matches!(last, Bound::Excluded(_))) {
+            if !end.is_empty() {
+                let c = entries.compare(&mut end_key).map_err(map_sqlite_err)?;
+                if (c < 0) == backward {
                     break;
                 }
+            }
+            if skip > 0 {
+                skip -= 1;
+                more = step(&mut entries)?;
+                continue;
             }
             let rowid = entries.value(rowid_col).map_err(map_sqlite_err)?;
             let Some(rowid) = rowid.as_i64() else {
@@ -223,12 +232,7 @@ impl SqliteSqlCatalog<'_> {
             if rows.with_row(&mut entries, rowid, |row| on_row(rowid, row))? == Some(false) {
                 break;
             }
-            more = if backward {
-                entries.prev()
-            } else {
-                entries.next()
-            }
-            .map_err(map_sqlite_err)?;
+            more = step(&mut entries)?;
         }
         Ok(true)
     }
@@ -351,14 +355,16 @@ impl SqliteSqlCatalog<'_> {
             collation: &next.collation,
             desc: next.desc,
         };
-        self.walk_in_order(reader, hint, &order, stored_cids, meter, on_row)
+        self.walk_in_order(reader, hint, &order, 0, stored_cids, meter, on_row)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn walk_rowids(
         &self,
         reader: &TableReader,
         (low, high): (i64, i64),
         desc: bool,
+        mut skip: usize,
         stored_cids: &[usize],
         meter: Option<&dyn Meter>,
         on_row: &mut OnRow<'_>,
@@ -382,7 +388,12 @@ impl SqliteSqlCatalog<'_> {
                 m.charge_steps(1)?;
             }
             let rowid = rows.rowid().map_err(map_sqlite_err)?;
-            if rowid < low || rowid > high || !on_row(rowid, &mut rows)? {
+            if rowid < low || rowid > high {
+                break;
+            }
+            if skip > 0 {
+                skip -= 1;
+            } else if !on_row(rowid, &mut rows)? {
                 break;
             }
             more = if desc { rows.prev() } else { rows.next() }.map_err(map_sqlite_err)?;

@@ -908,11 +908,9 @@ impl<'a> SqliteSqlCatalog<'a> {
             }
         }
 
-        let mut rows = Vec::with_capacity(heap.len());
-        for (_, _, srow) in heap {
-            rows.push(srow);
-        }
-        Ok(Some(rows))
+        // In table order, so that rows with equal keys keep it for any `LIMIT` and `OFFSET`.
+        heap.sort_unstable_by_key(|(_, seq, _)| *seq);
+        Ok(Some(heap.into_iter().map(|(_, _, row)| row).collect()))
     }
 
     fn try_rowid_in_scan(
@@ -2634,6 +2632,7 @@ impl SqlCatalog for SqliteSqlCatalog<'_> {
         name: &str,
         hint: &TableScanHint,
         order: &RowOrder<'_>,
+        skip: usize,
         needed_columns: Option<&[usize]>,
         meter: Option<&dyn Meter>,
         visit: &mut dyn FnMut(Option<i64>, &[SqlValue]) -> SqlResult<bool>,
@@ -2646,7 +2645,7 @@ impl SqlCatalog for SqliteSqlCatalog<'_> {
             return Ok(false);
         };
         let mut buf = vec![SqlValue::Null; reader.info().columns.len()];
-        self.walk_in_order(&reader, hint, order, &cids, meter, &mut |rowid, row| {
+        self.walk_in_order(&reader, hint, order, skip, &cids, meter, &mut |rowid, row| {
             row.read_into(&mut buf, &cids)?;
             visit(Some(rowid), &buf)
         })

@@ -853,6 +853,7 @@ impl<'a> QueryExec<'a> {
                                         from_rows: Vec::new(),
                                         precomputed: Vec::new(),
                                         explicit_aliases: vec![re.alias.is_some()],
+                                        skipped: 0,
                                     };
                                     return Ok((out_cols, out_colls, out_rows, order_ctx));
                                 }
@@ -966,6 +967,8 @@ impl<'a> QueryExec<'a> {
             None
         };
 
+        // How many rows before `OFFSET` are left out already.
+        let mut skipped = 0;
         let (rel, expanded, work_rows, mut precomputed_per_row) =
             if let Some((rel_meta, expanded, work_rows, pre)) = streamed_agg {
                 (rel_meta, expanded, work_rows, pre)
@@ -1045,6 +1048,10 @@ impl<'a> QueryExec<'a> {
                 } else {
                     None
                 };
+                let (limit_cap, offset) = match limit_cap {
+                    Some((cap, offset)) => (Some(cap), offset),
+                    None => (None, 0),
+                };
                 // Enough rows in any order, or enough in `ORDER BY` order.
                 let (row_cap, ordered_cap) = match outer_order_by {
                     None => (limit_cap, None),
@@ -1093,7 +1100,7 @@ impl<'a> QueryExec<'a> {
                             where_enforced = true;
                             where_validated = true;
                             rel
-                        } else if let Some(rel) = self.try_filtered_scan(
+                        } else if let Some((rel, left_out)) = self.try_filtered_scan(
                             from_src,
                             core.where_clause.as_ref(),
                             table_needed_names.as_deref(),
@@ -1101,9 +1108,11 @@ impl<'a> QueryExec<'a> {
                             &env,
                             row_cap,
                             ordered_cap,
+                            offset,
                         )? {
                             where_enforced = true;
                             where_validated = true;
+                            skipped = left_out;
                             rel
                         } else {
                             self.eval_from_depth(
@@ -1589,6 +1598,7 @@ impl<'a> QueryExec<'a> {
             from_rows: kept_work_rows,
             precomputed: kept_pre,
             explicit_aliases: expanded.iter().map(ProjectedItem::is_named).collect(),
+            skipped,
         };
         drop(dist_dedup);
         Ok((out_cols, out_colls, projected_rows, order_ctx))
@@ -1781,6 +1791,7 @@ impl<'a> QueryExec<'a> {
             from_rows: Vec::new(),
             precomputed: Vec::new(),
             explicit_aliases: vec![re.alias.is_some()],
+            skipped: 0,
         };
         Ok(Some((out_cols, out_colls, out_rows, order_ctx)))
     }
@@ -1792,7 +1803,7 @@ impl<'a> QueryExec<'a> {
         core: &SelectCore,
         table_needed_names: Option<&[&str]>,
         env: &EvalEnv<'_>,
-        row_cap: Option<usize>,
+        row_cap: Option<(usize, usize)>,
     ) -> SqlResult<Option<SelectCoreResult>> {
         if core.group_by.is_some()
             || core.group_by_all
@@ -1905,8 +1916,9 @@ impl<'a> QueryExec<'a> {
         let has_meter = self.options.meter.is_some();
         let mut mem = self.make_mem_guard();
         let mut out_rows: Vec<Vec<SqlValue>> = Vec::with_capacity(64);
-        let cap = row_cap.unwrap_or(usize::MAX);
+        let (cap, offset) = row_cap.unwrap_or((usize::MAX, 0));
         let hint = if cap == 0 { TableScanHint::Empty } else { hint };
+        let mut before_offset = offset;
 
         self.catalog.visit_table(
             schema,
@@ -1923,6 +1935,10 @@ impl<'a> QueryExec<'a> {
                         return Ok(true);
                     }
                 }
+                if before_offset > 0 {
+                    before_offset -= 1;
+                    return Ok(true);
+                }
                 let mut out_row = Vec::with_capacity(proj_len);
                 for &c in &proj_cids {
                     out_row.push(vals[c].clone());
@@ -1931,7 +1947,7 @@ impl<'a> QueryExec<'a> {
                     mem.reserve(estimate_row_bytes(&out_row))?;
                 }
                 out_rows.push(out_row);
-                Ok(out_rows.len() < cap)
+                Ok(out_rows.len() < cap - offset)
             },
         )?;
 
@@ -1942,6 +1958,7 @@ impl<'a> QueryExec<'a> {
             from_rows: Vec::new(),
             precomputed: Vec::new(),
             explicit_aliases,
+            skipped: offset,
         };
         Ok(Some((out_cols, out_colls, out_rows, order_ctx)))
     }
@@ -2462,6 +2479,7 @@ impl<'a> QueryExec<'a> {
             from_rows: Vec::new(),
             precomputed: Vec::new(),
             explicit_aliases,
+            skipped: 0,
         };
         Ok(Some((out_cols, out_colls, out_rows, order_ctx)))
     }
@@ -2748,6 +2766,7 @@ impl<'a> QueryExec<'a> {
                 from_rows: Vec::new(),
                 precomputed: Vec::new(),
                 explicit_aliases,
+                skipped: 0,
             };
             return Ok(Some((out_cols, out_colls, Vec::new(), order_ctx)));
         }
@@ -2981,6 +3000,7 @@ impl<'a> QueryExec<'a> {
             from_rows: Vec::new(),
             precomputed: Vec::new(),
             explicit_aliases,
+            skipped: 0,
         };
         Ok(Some((out_cols, out_colls, out_rows, order_ctx)))
     }
@@ -3599,6 +3619,7 @@ impl<'a> QueryExec<'a> {
                 from_rows: Vec::new(),
                 precomputed: Vec::new(),
                 explicit_aliases,
+                skipped: 0,
             };
             return Ok(Some(StreamedGroupBy::Direct((
                 out_cols, out_colls, out_rows, order_ctx,
@@ -3692,7 +3713,8 @@ impl<'a> QueryExec<'a> {
     }
 
     /// Number of `FROM` rows (after `WHERE`) that decide the result, when that is fewer than all:
-    /// each output row must come from exactly one source row, taken in order.
+    /// each output row must come from exactly one source row, taken in order. The second number is
+    /// how many of them come before the `OFFSET`.
     fn source_row_cap(
         &self,
         core: &SelectCore,
@@ -3700,7 +3722,7 @@ impl<'a> QueryExec<'a> {
         reader_cap: Option<usize>,
         outer_scopes: &[EvalScope<'_>],
         env: &EvalEnv<'_>,
-    ) -> Option<usize> {
+    ) -> Option<(usize, usize)> {
         if self.validate_only
             || (limit.is_none() && reader_cap.is_none())
             || core.group_by.is_some()
@@ -3725,7 +3747,7 @@ impl<'a> QueryExec<'a> {
             return None;
         }
         let Some(lim) = limit else {
-            return reader_cap;
+            return reader_cap.map(|cap| (cap, 0));
         };
         let as_const = |e: &Expr| {
             expr_is_pushdown_const(e, self.options)
@@ -3742,10 +3764,9 @@ impl<'a> QueryExec<'a> {
             (Some(a), Some(b)) => a.min(b),
             (a, b) => a.or(b)?,
         };
-        Some(if wanted == 0 {
-            0
-        } else {
-            offset.saturating_add(wanted)
+        Some(match wanted {
+            0 => (0, 0),
+            _ => (offset.saturating_add(wanted), offset),
         })
     }
 
@@ -3847,6 +3868,9 @@ impl<'a> QueryExec<'a> {
     /// Scan a base table applying `WHERE` row by row, so only matching rows are copied and the
     /// scan can stop at `row_cap`, or once it has the first rows by `ordered_cap`. `None` if
     /// `source` is anything else, or has no `WHERE` and no useful order.
+    ///
+    /// The first `offset` rows are left out if the scan has the final order. The second result
+    /// says how many were.
     #[allow(clippy::too_many_arguments)]
     fn try_filtered_scan(
         &self,
@@ -3857,12 +3881,14 @@ impl<'a> QueryExec<'a> {
         env: &EvalEnv<'_>,
         row_cap: Option<usize>,
         ordered_cap: Option<(&SelectCore, &[OrderingTerm], usize)>,
-    ) -> SqlResult<Option<Relation>> {
+        offset: usize,
+    ) -> SqlResult<Option<(Relation, usize)>> {
         let (false, FromSource::Table(ft)) = (self.validate_only, source) else {
             return Ok(None);
         };
         // The scan itself has the order of a single term, if there is no `WHERE`.
-        if where_expr.is_none() && ordered_cap.is_none_or(|(_, terms, _)| terms.len() < 2) {
+        let one_term = ordered_cap.is_none_or(|(_, terms, _)| terms.len() < 2);
+        if where_expr.is_none() && one_term && offset == 0 {
             return Ok(None);
         }
         let schema = ft.schema.as_ref().map(|n| n.name.as_str());
@@ -3876,6 +3902,10 @@ impl<'a> QueryExec<'a> {
         };
         let alias = ft.alias.as_ref().unwrap_or(&ft.name).name.as_str();
         Self::validate_table_indexed_by(&tmeta, ft.indexed_by.as_ref(), where_expr, alias)?;
+        if where_expr.is_none() && one_term {
+            let rel = self.scan_from_offset(ft, &tmeta, needed_col_names, row_cap, ordered_cap, offset)?;
+            return Ok(rel.map(|rel| (rel, offset)));
+        }
         let needed = Self::needed_column_indices(&tmeta, needed_col_names);
         let (mut rel, slots) = Self::table_relation(&tmeta, alias, needed_col_names);
 
@@ -3889,7 +3919,7 @@ impl<'a> QueryExec<'a> {
             }
             _ => TableScanHint::FullScan,
         };
-        let first = ordered_cap
+        let mut first = ordered_cap
             .filter(|_| ft.indexed_by.is_none())
             .and_then(|(core, terms, cap)| self.first_rows_of_table(core, terms, cap, &tmeta, alias))
             .and_then(|first| {
@@ -3897,12 +3927,33 @@ impl<'a> QueryExec<'a> {
                 let by_index = matches!(hint, TableScanHint::IndexOrder { .. });
                 (!(ft.not_indexed && by_index)).then_some((first, hint))
             });
+        // For the walk of a whole index, which may be given up: how it orders equal keys.
+        let ties = match &mut first {
+            Some((first, TableScanHint::IndexOrder { index_name, .. })) => {
+                let ties = ordered::ties_reversed(&tmeta, index_name, &first.order);
+                first.exact &= ties.is_some();
+                Some(ties.filter(|_| first.exact))
+            }
+            _ => None,
+        };
         if first.is_none() && where_expr.is_none() {
             return Ok(None);
         }
         if first.as_ref().map_or(row_cap, |(first, _)| Some(first.cap)) == Some(0) {
-            return Ok(Some(rel));
+            return Ok(Some((rel, 0)));
         }
+        let offset = match &first {
+            Some((first, _)) if first.exact => offset,
+            None if ordered_cap.is_none() => offset,
+            _ => 0,
+        };
+        // Storage can pass over rows that need no test.
+        let untested = offset > 0
+            && first.is_some()
+            && where_expr
+                .and_then(|e| self.exact_scan_hint(schema, &tmeta, alias, e, env))
+                .is_some_and(|exact| planner::same_lookup(&exact, &hint));
+        let before_offset = std::cell::Cell::new(if untested { 0 } else { offset });
 
         let mut with_rowid: Vec<SqlValue> = Vec::new();
         // The row as a row of `rel`, if `WHERE` accepts it.
@@ -3921,12 +3972,18 @@ impl<'a> QueryExec<'a> {
                 Some(e) => self.keep_row(&rel, &mut compiled, e, row, outer_scopes, env)?,
                 None => true,
             };
+            if keep && before_offset.get() > 0 {
+                before_offset.set(before_offset.get() - 1);
+                return Ok(None);
+            }
             Ok(keep.then(|| row.to_vec()))
         };
         let name = ft.name.name.as_str();
         let meter = self.options.meter.as_deref();
         let mut rows: Vec<Vec<SqlValue>> = Vec::new();
+        let mut rowids: Vec<Option<i64>> = Vec::new();
         let mut done = false;
+        let mut left_out = offset;
         if let Some((first, hint)) = &first {
             let mut budget =
                 ordered::walk_budget(hint, self.catalog.estimate_table_rows(schema, name));
@@ -3936,6 +3993,7 @@ impl<'a> QueryExec<'a> {
                 name,
                 hint,
                 &first.order,
+                if untested { offset } else { 0 },
                 needed.as_deref(),
                 meter,
                 &mut |rowid, vals| {
@@ -3949,20 +4007,32 @@ impl<'a> QueryExec<'a> {
                         return Ok(false);
                     }
                     budget -= 1;
-                    rows.extend(accept(rowid, vals)?);
-                    Ok(!first.exact || rows.len() < first.cap)
+                    if let Some(row) = accept(rowid, vals)? {
+                        rows.push(row);
+                        rowids.push(rowid);
+                    }
+                    Ok(!first.exact || rows.len() < first.cap - offset)
                 },
             )?;
             done = walked && !gave_up;
             if !done {
                 rows.clear();
+            } else if ties == Some(None) {
+                // Equal keys come in table order.
+                let mut in_table: Vec<_> = rowids.into_iter().zip(rows).collect();
+                in_table.sort_unstable_by_key(|(rowid, _)| *rowid);
+                rows = in_table.into_iter().map(|(_, row)| row).collect();
             }
         }
         if !done {
             if where_expr.is_none() {
                 return Ok(None);
             }
-            let cap = row_cap.unwrap_or(usize::MAX);
+            // With `ORDER BY`, the rows have yet to be sorted.
+            let offset = if ordered_cap.is_none() { offset } else { 0 };
+            before_offset.set(offset);
+            left_out = offset;
+            let cap = row_cap.unwrap_or(usize::MAX) - offset;
             self.catalog.visit_table(
                 schema,
                 name,
@@ -3974,9 +4044,86 @@ impl<'a> QueryExec<'a> {
                     Ok(rows.len() < cap)
                 },
             )?;
+            if ties == Some(Some(true)) {
+                rows.reverse();
+            }
         }
         rel.rows = rows;
-        Ok(Some(rel))
+        Ok(Some((rel, left_out)))
+    }
+
+    /// The rows of a table after the first `offset`, up to number `cap`, in table order or in the
+    /// order of one `ORDER BY` term. `None` if they would have to be sorted.
+    fn scan_from_offset(
+        &self,
+        ft: &xdb_parser::FromTable,
+        tmeta: &crate::catalog::TableMeta,
+        needed_col_names: Option<&[&str]>,
+        row_cap: Option<usize>,
+        ordered_cap: Option<(&SelectCore, &[OrderingTerm], usize)>,
+        offset: usize,
+    ) -> SqlResult<Option<Relation>> {
+        if !tmeta.has_rowid || ft.indexed_by.is_some() {
+            return Ok(None);
+        }
+        let alias = ft.alias.as_ref().unwrap_or(&ft.name).name.as_str();
+        let by_rowid = |desc| RowOrder {
+            column: None,
+            collation: "BINARY",
+            desc,
+        };
+        let (cap, hint, order) = match (row_cap, ordered_cap) {
+            (Some(cap), None) => (cap, TableScanHint::FullScan, by_rowid(false)),
+            (None, Some((core, terms, cap))) => {
+                // The same index as without an `OFFSET`: rows with equal keys have to come in the
+                // same order for each part of the result.
+                let hint = self.extract_order_limit_hint(
+                    tmeta,
+                    alias,
+                    ft.not_indexed,
+                    None,
+                    core,
+                    Some(terms),
+                    cap,
+                );
+                match hint {
+                    TableScanHint::RowidOrder { desc, .. } => {
+                        (cap, TableScanHint::FullScan, by_rowid(desc))
+                    }
+                    TableScanHint::IndexOrder { .. } => {
+                        let Some((order, _)) = self.order_by_column(core, terms, tmeta, alias)
+                        else {
+                            return Ok(None);
+                        };
+                        (cap, hint, order)
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            _ => return Ok(None),
+        };
+        let needed = Self::needed_column_indices(tmeta, needed_col_names);
+        let (mut rel, slots) = Self::table_relation(tmeta, alias, needed_col_names);
+        let mut mem = self.make_mem_guard();
+        let walked = self.catalog.visit_table_ordered(
+            ft.schema.as_ref().map(|n| n.name.as_str()),
+            &ft.name.name,
+            &hint,
+            &order,
+            offset,
+            needed.as_deref(),
+            self.options.meter.as_deref(),
+            &mut |rowid, vals| {
+                let mut row = Vec::with_capacity(vals.len() + slots);
+                row.extend_from_slice(vals);
+                let rid = rowid.map_or(SqlValue::Null, SqlValue::Int);
+                row.extend(std::iter::repeat_n(rid, slots));
+                mem.reserve(estimate_row_bytes(&row))?;
+                rel.rows.push(row);
+                Ok(rel.rows.len() < cap - offset)
+            },
+        )?;
+        Ok(walked.then_some(rel))
     }
 
     /// Check `where_expr` against the columns of `rel` and compile it if it is simple enough, for
@@ -7585,6 +7732,7 @@ impl<'a> QueryExec<'a> {
         outer_scopes: &[EvalScope<'_>],
     ) -> SqlResult<Vec<Vec<SqlValue>>> {
         let env = self.make_env();
+        let skipped = order_ctx.map_or(0, |ctx| ctx.skipped);
 
         // Pre-validate ORDER BY terms & collations before checking LIMIT (SQLite validates
         // ORDER BY at compile time even when LIMIT 0 or rows is empty).
@@ -7771,7 +7919,7 @@ impl<'a> QueryExec<'a> {
                     let offset = match &lim.offset {
                         Some(off_expr) => {
                             let o = eval_limit_int(off_expr, outer_scopes, &env)?.max(0);
-                            usize::try_from(o).unwrap_or(usize::MAX)
+                            usize::try_from(o).unwrap_or(usize::MAX).saturating_sub(skipped)
                         }
                         None => 0,
                     };
@@ -8029,7 +8177,7 @@ impl<'a> QueryExec<'a> {
             let offset = match &lim.offset {
                 Some(off_expr) => {
                     let o = eval_limit_int(off_expr, outer_scopes, &env)?.max(0);
-                    usize::try_from(o).unwrap_or(usize::MAX)
+                    usize::try_from(o).unwrap_or(usize::MAX).saturating_sub(skipped)
                 }
                 None => 0,
             };
@@ -8835,6 +8983,8 @@ struct OrderEvalContext {
     from_rows: Vec<Vec<SqlValue>>,
     precomputed: Vec<PrecomputedRow>,
     explicit_aliases: Vec<bool>,
+    /// How many of the rows before `OFFSET` the scan has left out already.
+    skipped: usize,
 }
 
 struct ProjectedItem {
