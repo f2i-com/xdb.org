@@ -3283,6 +3283,69 @@ fn offsets_match_sqlite() {
     check(&setup, &cases, None);
 }
 
+/// The SQL text that is stored after `ALTER TABLE` and for `CREATE TABLE … AS`.
+#[test]
+fn altered_schemas_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE a(id INTEGER PRIMARY KEY, x INT CHECK(x > 0 AND a.x < 100), "y" TEXT)"#,
+        r#"CREATE TABLE b(id INTEGER PRIMARY KEY, a_id REFERENCES a(id), z, FOREIGN KEY(z) REFERENCES "a"("x"))"#,
+        r#"CREATE INDEX a_x ON a(x, "y" DESC) WHERE a.x > 5"#,
+        r#"CREATE VIEW v AS SELECT a.x, "a"."y", b.z FROM a JOIN b ON b.a_id = a.id"#,
+        r#"CREATE VIEW w AS SELECT "x"FROM"a""#,
+        r#"CREATE TRIGGER g AFTER INSERT ON a BEGIN UPDATE a SET x = new.x + 1 WHERE id = new.id; INSERT INTO b(a_id) SELECT id FROM a WHERE a.x = 3; END"#,
+        r#"CREATE TABLE gen(p, q AS (p + 1))"#,
+        r#"CREATE TABLE full(p, q AS (p + 1))"#,
+        r#"INSERT INTO full VALUES (1)"#,
+        r#"ALTER TABLE a RENAME TO c"#,
+        r#"ALTER TABLE c RENAME COLUMN x TO x2"#,
+        r#"ALTER TABLE c RENAME y TO "y 2""#,
+        r#"ALTER TABLE c RENAME COLUMN id TO "key""#,
+        r#"ALTER TABLE b RENAME TO "b b""#,
+        r#"ALTER TABLE c ADD COLUMN n1 NOT NULL"#,
+        r#"ALTER TABLE c ADD COLUMN n2 INT NOT NULL DEFAULT NULL"#,
+        r#"ALTER TABLE c ADD COLUMN n3 AS (x2 + 1) STORED"#,
+        r#"ALTER TABLE c ADD COLUMN n4 DEFAULT CURRENT_TIMESTAMP"#,
+        r#"ALTER TABLE gen ADD COLUMN r NOT NULL"#,
+        r#"ALTER TABLE gen ADD COLUMN s DEFAULT (random() * 0 + 5)"#,
+        r#"ALTER TABLE full ADD COLUMN r NOT NULL DEFAULT 7"#,
+        r#"INSERT INTO c("key", x2, n1, n2) VALUES (1, 9, 'n', 2)"#,
+        r#"INSERT INTO gen(p, r) VALUES (1, 2)"#,
+        r#"CREATE TABLE s1 AS SELECT p, r AS "my col", q AS "select" FROM full"#,
+        r#"CREATE TABLE "s 2" AS SELECT CAST(p AS TEXT) AS t, CAST(p AS REAL) AS r, CAST(p AS INT) AS i, CAST(p AS NUMERIC) AS n, p AS a_longer_name, p AS p, p AS P, p AS "q""q" FROM full"#,
+        r#"CREATE TABLE s3 AS SELECT 1 AS a23456789012345678901234567890123"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE type <> 'view' ORDER BY type, name"#,
+            r#"'index','a_x','c','CREATE INDEX a_x ON "c"(x2, "y 2" DESC) WHERE "c".x2 > 5'; 'table','b b','b b','CREATE TABLE "b b"(id INTEGER PRIMARY KEY, a_id REFERENCES "c"("key"), z, FOREIGN KEY(z) REFERENCES "c"("x2"))'; 'table','c','c','CREATE TABLE "c"("key" INTEGER PRIMARY KEY, x2 INT CHECK(x2 > 0 AND "c".x2 < 100), "y 2" TEXT, n1 NOT NULL, n2 INT NOT NULL DEFAULT NULL, n3 AS (x2 + 1) STORED, n4 DEFAULT CURRENT_TIMESTAMP)'; 'table','full','full','CREATE TABLE full(p, q AS (p + 1), r NOT NULL DEFAULT 7)'; 'table','gen','gen','CREATE TABLE gen(p, q AS (p + 1), r NOT NULL, s DEFAULT (random() * 0 + 5))'; 'table','s 2','s 2','CREATE TABLE "s 2"(
+  t TEXT,
+  r REAL,
+  i INT,
+  n NUM,
+  a_longer_name,
+  p,
+  "P:1",
+  "q""q"
+)'; 'table','s1','s1','CREATE TABLE s1(p,"my col","select")'; 'table','s3','s3','CREATE TABLE s3(a23456789012345678901234567890123)'; 'trigger','g','c','CREATE TRIGGER g AFTER INSERT ON "c" BEGIN UPDATE "c" SET x2 = new.x2 + 1 WHERE "key" = new."key"; INSERT INTO "b b"(a_id) SELECT "key" FROM "c" WHERE "c".x2 = 3; END'"#,
+        ),
+        (
+            r#"SELECT name, sql FROM sqlite_schema WHERE type = 'view' ORDER BY name"#,
+            r#"'v','CREATE VIEW v AS SELECT "c".x2, "c"."y 2", "b b".z FROM "c" JOIN "b b" ON "b b".a_id = "c"."key"'; 'w','CREATE VIEW w AS SELECT "x2"FROM"c"'"#,
+        ),
+        (
+            r#"SELECT "key", x2, n1, n2, n3, n4 IS NOT NULL FROM c"#,
+            r#"1,10,'n',2,11,1"#,
+        ),
+        (r#"SELECT * FROM gen"#, r#"1,2,2,5"#),
+        (r#"SELECT * FROM full"#, r#"1,2,7"#),
+        (r#"SELECT * FROM s1"#, r#"1,7,2"#),
+        (r#"SELECT * FROM "s 2""#, r#"'1',1.0,1,1,1,1,1,1"#),
+        (r#"SELECT * FROM v"#, r#""#),
+        (r#"SELECT a_id FROM "b b""#, r#""#),
+    ];
+    check(&setup, &cases, None);
+}
+
 /// Steps charged by `sql` on a database of 2,000 users and 6,000 posts.
 fn steps_for(sql: &str) -> u64 {
     let meter = Arc::new(BudgetMeter::new(ResourceLimits::default()));
@@ -3519,6 +3582,49 @@ fn rows_before_an_offset_are_not_read() {
         ));
         assert!(steps < 8000, "by {order}: {steps} steps");
     }
+}
+
+#[test]
+fn failed_statements_keep_the_parsed_schema() {
+    let meter = Arc::new(BudgetMeter::new(ResourceLimits::default()));
+    let mut conn = SqliteConnection::open_in_memory(ConnectionOptions {
+        meter: Some(meter.clone() as Arc<dyn Meter>),
+        ..ConnectionOptions::default()
+    })
+    .unwrap();
+    for i in 0..100 {
+        conn.execute(&format!(
+            "CREATE TABLE t{i}(id INTEGER PRIMARY KEY, a UNIQUE, b, c, d)"
+        ))
+        .unwrap();
+    }
+    conn.execute("INSERT INTO t5(a) VALUES (1)").unwrap();
+    let before = meter.usage().steps;
+    for sql in [
+        "INSERT INTO t5(a) VALUES (1)",
+        "SAVEPOINT s; ROLLBACK TO s; RELEASE s",
+    ] {
+        for _ in 0..10 {
+            let _ = conn.execute(sql);
+        }
+    }
+    conn.execute("SELECT a FROM t5").unwrap();
+    // To parse the schema again takes 5,000 steps.
+    let steps = meter.usage().steps - before;
+    assert!(steps < 4000, "{steps} steps");
+
+    // What was rolled back is not kept.
+    conn.execute("BEGIN").unwrap();
+    conn.execute("ALTER TABLE t5 ADD COLUMN e DEFAULT 7")
+        .unwrap();
+    assert_eq!(run(&mut conn, "SELECT e FROM t5"), "7");
+    conn.execute("ROLLBACK").unwrap();
+    assert!(conn.execute("SELECT e FROM t5").is_err());
+    conn.execute("SAVEPOINT s").unwrap();
+    conn.execute("DROP TABLE t5").unwrap();
+    assert!(conn.execute("SELECT a FROM t5").is_err());
+    conn.execute("ROLLBACK TO s").unwrap();
+    assert_eq!(run(&mut conn, "SELECT a FROM t5"), "1");
 }
 
 #[test]

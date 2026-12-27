@@ -5,8 +5,8 @@
 use xdb_core::value::{apply_affinity, mem_compare, CollationRegistry};
 use xdb_core::{Meter, SqlValue};
 use xdb_parser::{
-    keyword_code, parse_statement, tk, ColumnConstraint, ForeignKeyDefinition, ParseOptions, Span,
-    Statement, TableConstraint,
+    parse_statement, ColumnConstraint, ForeignKeyDefinition, ParseOptions, Statement,
+    TableConstraint,
 };
 use xdb_sql::QueryOptions;
 
@@ -14,6 +14,7 @@ use crate::database::{ColumnSpec, ScanOptions, SqliteDatabase};
 use crate::errors::{SqliteError, SqliteResult};
 use crate::schema::{ColumnHiddenKind, SchemaCatalog, TableInfo};
 use crate::sql::VirtualColumnPlan;
+use crate::write::rename::{replace_names, NewName};
 use crate::write::btree::table_get_record_fields;
 use crate::write::pager::WritePager;
 
@@ -579,63 +580,6 @@ pub(crate) fn parent_key_unchanged(
 
 // ───────────────────────────── ALTER TABLE FK DDL rewriters ─────────────────────────────
 
-fn quote_ident_if_needed(name: &str) -> String {
-    let simple = !name.is_empty()
-        && name.bytes().enumerate().all(|(i, b)| {
-            if i == 0 {
-                b.is_ascii_alphabetic() || b == b'_'
-            } else {
-                b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
-            }
-        })
-        && keyword_code(name.as_bytes()) == tk::ID;
-    if simple {
-        name.to_string()
-    } else {
-        format!("\"{}\"", name.replace('"', "\"\""))
-    }
-}
-
-#[inline]
-fn is_ident_boundary_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
-}
-
-fn apply_spans(sql: &str, mut spans: Vec<Span>, replacement: &str) -> String {
-    if spans.is_empty() {
-        return sql.to_string();
-    }
-    spans.sort_by_key(|s| (s.start, s.end));
-    spans.dedup();
-    let already_quoted = replacement.starts_with('"');
-    let forced_quoted = if already_quoted {
-        None
-    } else {
-        Some(format!("\"{}\"", replacement.replace('"', "\"\"")))
-    };
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len() + spans.len() * (replacement.len() + 2));
-    let mut last = 0usize;
-    for sp in spans {
-        if sp.start < last || sp.end > sql.len() || sp.start > sp.end {
-            continue;
-        }
-        out.push_str(&sql[last..sp.start]);
-        let need_quote = !already_quoted
-            && (matches!(bytes.get(sp.start), Some(b'"' | b'`' | b'[' | b'\''))
-                || (sp.start > 0 && is_ident_boundary_byte(bytes[sp.start - 1]))
-                || (sp.end < bytes.len() && is_ident_boundary_byte(bytes[sp.end])));
-        if need_quote {
-            out.push_str(forced_quoted.as_deref().unwrap_or(replacement));
-        } else {
-            out.push_str(replacement);
-        }
-        last = sp.end;
-    }
-    out.push_str(&sql[last..]);
-    out
-}
-
 /// Rewrite `REFERENCES <old_table>` clauses inside a `CREATE TABLE` DDL (including self-references).
 pub(crate) fn rewrite_fk_table_name_in_ddl(ddl: &str, old_table: &str, new_table: &str) -> String {
     let Ok(Statement::CreateTable(ct)) = parse_statement(ddl, &ParseOptions::default()) else {
@@ -658,7 +602,7 @@ pub(crate) fn rewrite_fk_table_name_in_ddl(ddl: &str, old_table: &str, new_table
             }
         }
     }
-    apply_spans(ddl, spans, &quote_ident_if_needed(new_table))
+    replace_names(ddl, spans, NewName::of_table(new_table))
 }
 
 /// Rewrite `REFERENCES <parent_table>(..., <old_col>, ...)` clauses inside a `CREATE TABLE` DDL.
@@ -666,7 +610,7 @@ pub(crate) fn rewrite_fk_parent_column_in_ddl(
     ddl: &str,
     parent_table: &str,
     old_col: &str,
-    new_col: &str,
+    new_col: NewName<'_>,
 ) -> String {
     let Ok(Statement::CreateTable(ct)) = parse_statement(ddl, &ParseOptions::default()) else {
         return ddl.to_string();
@@ -700,5 +644,5 @@ pub(crate) fn rewrite_fk_parent_column_in_ddl(
             }
         }
     }
-    apply_spans(ddl, spans, &quote_ident_if_needed(new_col))
+    replace_names(ddl, spans, new_col)
 }

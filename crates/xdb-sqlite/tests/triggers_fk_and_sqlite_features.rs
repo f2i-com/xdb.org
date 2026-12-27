@@ -2829,7 +2829,7 @@ fn audit2_ddl_maintenance_pragmas_fast_scans_and_eqp() {
     // Recursive CTE `WITH RECURSIVE tr_t(id, val)` must NOT be renamed to `tr_t2` / `amount`!
     assert!(tr_sql.contains("WITH RECURSIVE tr_t(id, val)"));
     assert!(tr_sql.contains("PARTITION BY amount"));
-    assert!(tr_sql.contains("FROM tr_t2"));
+    assert!(tr_sql.contains("FROM \"tr_t2\""));
 
     // 4. ALTER TABLE ALTER COLUMN SET NOT NULL ON CONFLICT IGNORE replaces existing NOT NULL!
     conn.execute(

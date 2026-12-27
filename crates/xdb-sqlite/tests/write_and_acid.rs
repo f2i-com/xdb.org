@@ -2438,7 +2438,10 @@ fn pass7_audit_pager_limits_btree_safety_dml_and_fastpaths_verified_by_c_sqlite(
     assert!(fseq2.rows[0][0].exact_eq(&SqlValue::Int(4)));
 
     // 6. M3: `ALTER TABLE ADD COLUMN` NOT NULL checks final DEFAULT including `+NULL` / `-NULL`.
+    // As in SQLite, only a table with rows needs the default.
     c.execute("CREATE TABLE alt_t (id INTEGER PRIMARY KEY)").unwrap();
+    c.execute("ALTER TABLE alt_t ADD COLUMN ok0 INT NOT NULL DEFAULT +NULL").unwrap();
+    c.execute("INSERT INTO alt_t(id, ok0) VALUES (1, 0)").unwrap();
     assert!(c.execute("ALTER TABLE alt_t ADD COLUMN bad1 INT NOT NULL DEFAULT +NULL").is_err());
     assert!(c.execute("ALTER TABLE alt_t ADD COLUMN bad2 INT NOT NULL DEFAULT -NULL").is_err());
     assert!(
@@ -2447,7 +2450,6 @@ fn pass7_audit_pager_limits_btree_safety_dml_and_fastpaths_verified_by_c_sqlite(
     );
     c.execute("ALTER TABLE alt_t ADD COLUMN ok1 INT NOT NULL DEFAULT NULL DEFAULT 7")
         .unwrap();
-    c.execute("INSERT INTO alt_t(id) VALUES (1)").unwrap();
     assert!(
         c.query("SELECT ok1 FROM alt_t WHERE id = 1").unwrap().rows[0][0]
             .exact_eq(&SqlValue::Int(7))

@@ -68,6 +68,9 @@ use crate::write::messages::{
     DeferredTypeError,
 };
 use crate::write::pager::WritePager;
+use crate::write::rename::{
+    create_table_sql, quote_ident_if_needed, remove_spans, replace_names, NewName,
+};
 use crate::write::record::{
     encode_record_refs_into, encode_record_with_format, encode_record_with_format_into,
     encode_two_int_record_stack,
@@ -4648,27 +4651,27 @@ impl SqliteConnection {
                 self.invalidate_warm_view();
                 self.exec_pragma(p)
             }
-            Statement::CreateTable(ct) => self.run_mutating_stmt(|conn| {
+            Statement::CreateTable(ct) => self.run_schema_stmt(|conn| {
                 conn.check_writable()?;
                 conn.flush_seq_cache()?;
                 conn.exec_create_table(ct, full_sql, raw_sql, params, dialect)
             }),
-            Statement::CreateIndex(ci) => self.run_mutating_stmt(|conn| {
+            Statement::CreateIndex(ci) => self.run_schema_stmt(|conn| {
                 conn.check_writable()?;
                 conn.flush_seq_cache()?;
                 conn.exec_create_index(ci, raw_sql)
             }),
-            Statement::CreateView(cv) => self.run_mutating_stmt(|conn| {
+            Statement::CreateView(cv) => self.run_schema_stmt(|conn| {
                 conn.check_writable()?;
                 conn.flush_seq_cache()?;
                 conn.exec_create_view(cv, raw_sql)
             }),
-            Statement::CreateTrigger(ct) => self.run_mutating_stmt(|conn| {
+            Statement::CreateTrigger(ct) => self.run_schema_stmt(|conn| {
                 conn.check_writable()?;
                 conn.flush_seq_cache()?;
                 conn.exec_create_trigger(ct, raw_sql)
             }),
-            Statement::Drop(dr) => self.run_mutating_stmt(|conn| {
+            Statement::Drop(dr) => self.run_schema_stmt(|conn| {
                 conn.check_writable()?;
                 conn.flush_seq_cache()?;
                 conn.cached_seq = None;
@@ -4676,7 +4679,7 @@ impl SqliteConnection {
                 conn.invalidate_max_rowid_cache();
                 conn.exec_drop(dr)
             }),
-            Statement::AlterTable(al) => self.run_mutating_stmt(|conn| {
+            Statement::AlterTable(al) => self.run_schema_stmt(|conn| {
                 conn.check_writable()?;
                 conn.flush_seq_cache()?;
                 conn.cached_seq = None;
@@ -4728,11 +4731,11 @@ impl SqliteConnection {
                     self.exec_vacuum()
                 }
             }
-            Statement::Analyze { schema, name, .. } => self.run_mutating_stmt(|conn| {
+            Statement::Analyze { schema, name, .. } => self.run_schema_stmt(|conn| {
                 conn.check_writable()?;
                 conn.exec_analyze(schema.as_ref(), name.as_ref())
             }),
-            Statement::Reindex { schema, name, .. } => self.run_mutating_stmt(|conn| {
+            Statement::Reindex { schema, name, .. } => self.run_schema_stmt(|conn| {
                 conn.check_writable()?;
                 conn.exec_reindex(schema.as_ref(), name.as_ref())
             }),
@@ -5049,6 +5052,20 @@ impl SqliteConnection {
             changes: 0,
             last_insert_rowid: self.last_insert_rowid,
         }
+    }
+
+    /// [`run_mutating_stmt`](Self::run_mutating_stmt) for a statement that writes the schema. It
+    /// may fail between a change to `sqlite_schema` and the note that there was one, so the schema
+    /// is always read again after a failure.
+    fn run_schema_stmt<F>(&mut self, f: F) -> SqliteResult<ExecResult>
+    where
+        F: FnOnce(&mut Self) -> SqliteResult<ExecResult>,
+    {
+        let done = self.run_mutating_stmt(f);
+        if done.is_err() {
+            self.pager.invalidate_schema_cache();
+        }
+        done
     }
 
     /// Execute a mutating statement inside an automatic statement savepoint with proper
@@ -6480,15 +6497,9 @@ impl SqliteConnection {
                     Affinity::Numeric | Affinity::Flexnum => "NUM",
                     Affinity::Blob | Affinity::None => "",
                 };
-                let escaped = unique_name.replace('"', "\"\"");
-                if col_type.is_empty() {
-                    col_defs.push(format!("\"{escaped}\""));
-                } else {
-                    col_defs.push(format!("\"{escaped}\" {col_type}"));
-                }
+                col_defs.push((unique_name, col_type));
             }
-            let escaped_tname = tname.replace('"', "\"\"");
-            let synth_sql = format!("CREATE TABLE \"{escaped_tname}\"({})", col_defs.join(","));
+            let synth_sql = create_table_sql(tname, &col_defs);
             let root_pg = create_btree(&mut self.pager, BtreePageType::TableLeaf)?;
             self.insert_schema_row("table", tname, tname, root_pg, Some(&synth_sql))?;
             self.pager.bump_schema_cookie()?;
@@ -7685,6 +7696,14 @@ impl SqliteConnection {
                 let mut has_check = false;
                 let mut has_references = false;
                 let mut is_generated = false;
+                // Several rules are only about the value that existing rows would get.
+                let has_rows = || {
+                    let no_columns = ScanOptions {
+                        columns: Some(Vec::new()),
+                        rowid: false,
+                    };
+                    view.table(&tbl.name)?.cursor(Some(&no_columns))?.next()
+                };
                 for c in &column.constraints {
                     match c {
                         ColumnConstraint::PrimaryKey { .. } => {
@@ -7698,7 +7717,7 @@ impl SqliteConnection {
                             ));
                         }
                         ColumnConstraint::Generated { storage, .. } => {
-                            if *storage == Some(GeneratedStorage::Stored) {
+                            if *storage == Some(GeneratedStorage::Stored) && has_rows()? {
                                 return Err(SqliteError::Sql(
                                     "cannot add a STORED column".to_string(),
                                 ));
@@ -7731,13 +7750,10 @@ impl SqliteConnection {
                             };
                             let is_non_const =
                                 is_current_time || (*form == DefaultForm::Paren && paren_const_val.is_none());
-                            if is_non_const {
-                                let has_rows = view.table(&tbl.name)?.cursor(None)?.next()?;
-                                if has_rows {
-                                    return Err(SqliteError::Sql(
-                                        "Cannot add a column with non-constant default".to_string(),
-                                    ));
-                                }
+                            if is_non_const && has_rows()? {
+                                return Err(SqliteError::Sql(
+                                    "Cannot add a column with non-constant default".to_string(),
+                                ));
                             }
                             let is_null_dflt = if is_current_time {
                                 false
@@ -7765,19 +7781,15 @@ impl SqliteConnection {
                         _ => {}
                     }
                 }
-                if has_not_null && !is_generated && !has_non_null_default {
+                if has_not_null && !is_generated && !has_non_null_default && has_rows()? {
                     return Err(SqliteError::Sql(
                         "Cannot add a NOT NULL column with default value NULL".to_string(),
                     ));
                 }
-                if self.foreign_keys && has_references && has_non_null_default {
-                    let has_rows = view.table(&tbl.name)?.cursor(None)?.next()?;
-                    if has_rows {
-                        return Err(SqliteError::Sql(
-                            "Cannot add a REFERENCES column with non-NULL default value"
-                                .to_string(),
-                        ));
-                    }
+                if self.foreign_keys && has_references && has_non_null_default && has_rows()? {
+                    return Err(SqliteError::Sql(
+                        "Cannot add a REFERENCES column with non-NULL default value".to_string(),
+                    ));
                 }
                 let col_def_sql = full_sql[column.span.start..column.span.end].trim();
                 let updated_sql = append_column_to_create_table(&old_sql, col_def_sql)?;
@@ -7870,12 +7882,13 @@ impl SqliteConnection {
                     )));
                 }
                 let old_col_name = tbl.columns[cid].name.clone();
+                let new_col = NewName::of_column(new_name);
                 let updated_sql = rewrite_column_name_in_ddl(
                     &old_sql,
                     &tbl.name,
                     cid,
                     &old_col_name,
-                    &new_name.name,
+                    new_col,
                 )?;
                 let dep_indexes: Vec<_> = view
                     .schema()
@@ -7908,7 +7921,7 @@ impl SqliteConnection {
                         vsql,
                         &tbl.name,
                         &old_col_name,
-                        &new_name.name,
+                        new_col,
                         view.schema(),
                     );
                     if new_vsql != vsql {
@@ -7933,7 +7946,7 @@ impl SqliteConnection {
                             tsql,
                             &tbl.name,
                             &old_col_name,
-                            &new_name.name,
+                            new_col,
                         );
                         if new_tsql != tsql {
                             Some((te.clone(), new_tsql))
@@ -7968,7 +7981,7 @@ impl SqliteConnection {
                         tsql,
                         &tbl.name,
                         &old_col_name,
-                        &new_name.name,
+                        new_col,
                         Some(view.schema()),
                     );
                     if new_tsql != tsql {
@@ -7990,7 +8003,7 @@ impl SqliteConnection {
                             dep_sql,
                             &tbl.name,
                             &old_col_name,
-                            &new_name.name,
+                            new_col,
                         )?;
                         if new_dep_sql != *dep_sql {
                             self.update_schema_row(
@@ -20380,20 +20393,6 @@ fn normalize_stored_ddl(raw_sql: &str, has_if_not_exists: bool, has_schema: bool
     sql
 }
 
-fn quote_ident_if_needed(name: &str) -> String {
-    if !name.is_empty()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        && !name.as_bytes()[0].is_ascii_digit()
-        && xdb_parser::keyword_code(name.as_bytes()) == xdb_parser::tk::ID
-    {
-        name.to_string()
-    } else {
-        format!("\"{}\"", name.replace('"', "\"\""))
-    }
-}
-
 fn rewrite_create_table_name(ddl: &str, new_name: &str) -> SqliteResult<String> {
     let stmt = xdb_parser::parse_statement(ddl, &ParseOptions::default())
         .map_err(|e| SqliteError::Sql(e.to_string()))?;
@@ -20415,8 +20414,7 @@ fn rewrite_create_table_name(ddl: &str, new_name: &str) -> SqliteResult<String> 
             collect_expr_table_ref_spans(&chk.expr, old_name, &mut spans);
         }
     }
-    let quoted = quote_ident_if_needed(new_name);
-    Ok(apply_span_replacements(ddl, spans, &quoted))
+    Ok(replace_names(ddl, spans, NewName::of_table(new_name)))
 }
 
 fn collect_expr_table_ref_spans(expr: &Expr, old_name: &str, out: &mut Vec<xdb_parser::Span>) {
@@ -20442,13 +20440,11 @@ fn rewrite_on_table_name(ddl: &str, old_name: &str, new_name: &str) -> String {
             if let Some(ref we) = ci.where_clause {
                 collect_expr_table_ref_spans(we, old_name, &mut spans);
             }
-            let quoted = quote_ident_if_needed(new_name);
-            apply_span_replacements(ddl, spans, &quoted)
+            replace_names(ddl, spans, NewName::of_table(new_name))
         }
         Ok(Statement::CreateTrigger(ct)) => {
             if ct.table.name.eq_ignore_ascii_case(old_name) {
-                let quoted = quote_ident_if_needed(new_name);
-                apply_span_replacements(ddl, vec![ct.table.span], &quoted)
+                replace_names(ddl, vec![ct.table.span], NewName::of_table(new_name))
             } else {
                 ddl.to_string()
             }
@@ -20550,7 +20546,7 @@ fn drop_not_null_from_ddl(ddl: &str, cid: usize) -> SqliteResult<String> {
     if spans.is_empty() {
         return Ok(ddl.to_string());
     }
-    Ok(apply_span_replacements(ddl, spans, ""))
+    Ok(remove_spans(ddl, spans))
 }
 
 fn set_not_null_in_ddl(
@@ -20882,50 +20878,12 @@ fn collect_create_table_col_refs(
     }
 }
 
-#[inline]
-fn is_ident_boundary_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
-}
-
-fn apply_span_replacements(ddl: &str, mut spans: Vec<xdb_parser::Span>, replacement: &str) -> String {
-    if spans.is_empty() {
-        return ddl.to_string();
-    }
-    spans.sort_by(|a, b| b.start.cmp(&a.start).then_with(|| b.end.cmp(&a.end)));
-    spans.dedup();
-    let already_quoted = replacement.starts_with('"');
-    let forced_quoted = if already_quoted {
-        None
-    } else {
-        Some(format!("\"{}\"", replacement.replace('"', "\"\"")))
-    };
-    let orig_bytes = ddl.as_bytes();
-    let mut out = ddl.to_string();
-    let mut last_start = usize::MAX;
-    for sp in spans {
-        if sp.end <= out.len() && sp.start <= sp.end && sp.end <= last_start {
-            let need_quote = !already_quoted
-                && (matches!(orig_bytes.get(sp.start), Some(b'"' | b'`' | b'[' | b'\''))
-                    || (sp.start > 0 && is_ident_boundary_byte(orig_bytes[sp.start - 1]))
-                    || (sp.end < orig_bytes.len() && is_ident_boundary_byte(orig_bytes[sp.end])));
-            let rep = if need_quote {
-                forced_quoted.as_deref().unwrap_or(replacement)
-            } else {
-                replacement
-            };
-            out.replace_range(sp.start..sp.end, rep);
-            last_start = sp.start;
-        }
-    }
-    out
-}
-
 fn rewrite_column_name_in_ddl(
     ddl: &str,
     table_name: &str,
     cid: usize,
     old_col: &str,
-    new_name: &str,
+    new_name: NewName<'_>,
 ) -> SqliteResult<String> {
     let stmt = xdb_parser::parse_statement(ddl, &ParseOptions::default())
         .map_err(|e| SqliteError::Sql(e.to_string()))?;
@@ -20934,15 +20892,14 @@ fn rewrite_column_name_in_ddl(
     };
     let mut spans = vec![ct.columns[cid].name.span];
     collect_create_table_col_refs(&ct, table_name, None, old_col, &mut spans);
-    let quoted = quote_ident_if_needed(new_name);
-    Ok(apply_span_replacements(ddl, spans, &quoted))
+    Ok(replace_names(ddl, spans, new_name))
 }
 
 fn rewrite_column_name_in_index_ddl(
     ddl: &str,
     table_name: &str,
     old_col: &str,
-    new_name: &str,
+    new_name: NewName<'_>,
 ) -> SqliteResult<String> {
     let stmt = xdb_parser::parse_statement(ddl, &ParseOptions::default())
         .map_err(|e| SqliteError::Sql(e.to_string()))?;
@@ -20956,8 +20913,7 @@ fn rewrite_column_name_in_index_ddl(
     if let Some(ref we) = ci.where_clause {
         collect_expr_col_ref_spans(we, table_name, old_col, &mut spans);
     }
-    let quoted = quote_ident_if_needed(new_name);
-    Ok(apply_span_replacements(ddl, spans, &quoted))
+    Ok(replace_names(ddl, spans, new_name))
 }
 
 fn collect_view_table_rename_spans_from(
@@ -21417,8 +21373,7 @@ fn rewrite_table_name_in_view_ddl(ddl: &str, old_name: &str, new_name: &str) -> 
     };
     let mut spans = Vec::new();
     collect_view_table_rename_spans_select(&cv.select, old_name, false, &[], &mut spans);
-    let quoted = quote_ident_if_needed(new_name);
-    apply_span_replacements(ddl, spans, &quoted)
+    replace_names(ddl, spans, NewName::of_table(new_name))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -21984,7 +21939,7 @@ fn rewrite_column_name_in_view_ddl(
     ddl: &str,
     table_name: &str,
     old_col: &str,
-    new_name: &str,
+    new_name: NewName<'_>,
     schema: &crate::schema::SchemaCatalog,
 ) -> String {
     let Some(cv) = parse_view_ddl_stmt(ddl) else {
@@ -22001,8 +21956,7 @@ fn rewrite_column_name_in_view_ddl(
         schema,
         &mut spans,
     );
-    let quoted = quote_ident_if_needed(new_name);
-    apply_span_replacements(ddl, spans, &quoted)
+    replace_names(ddl, spans, new_name)
 }
 
 fn check_column_unreferenced_in_ddl(

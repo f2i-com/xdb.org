@@ -5,12 +5,13 @@ use std::sync::Arc;
 
 use xdb_core::{Affinity, SqlValue};
 use xdb_parser::{
-    expr_children, keyword_code, parse_statement, tk, Expr, FromSource, ParseOptions, SelectBody,
-    SelectStmt, Span, Statement, TriggerEventKind, TriggerStep, TriggerTime,
+    expr_children, parse_statement, Expr, FromSource, ParseOptions, SelectBody, SelectStmt, Span,
+    Statement, TriggerEventKind, TriggerStep, TriggerTime,
 };
 use xdb_sql::{EvalScope, ScopeColumn};
 
 use crate::schema::{SchemaCatalog, TableInfo};
+use crate::write::rename::{replace_names, NewName};
 
 /// Pre-parsed trigger ready for execution against a table or view.
 #[derive(Debug, Clone)]
@@ -200,63 +201,6 @@ pub(crate) fn compile_triggers_for_target(
 }
 
 // ───────────────────────────── ALTER TABLE trigger DDL rewriters ─────────────────────────────
-
-fn quote_ident_if_needed(name: &str) -> String {
-    let simple = !name.is_empty()
-        && name.bytes().enumerate().all(|(i, b)| {
-            if i == 0 {
-                b.is_ascii_alphabetic() || b == b'_'
-            } else {
-                b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
-            }
-        })
-        && keyword_code(name.as_bytes()) == tk::ID;
-    if simple {
-        name.to_string()
-    } else {
-        format!("\"{}\"", name.replace('"', "\"\""))
-    }
-}
-
-#[inline]
-fn is_ident_boundary_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
-}
-
-fn apply_spans(sql: &str, mut spans: Vec<Span>, replacement: &str) -> String {
-    if spans.is_empty() {
-        return sql.to_string();
-    }
-    spans.sort_by_key(|s| (s.start, s.end));
-    spans.dedup();
-    let already_quoted = replacement.starts_with('"');
-    let forced_quoted = if already_quoted {
-        None
-    } else {
-        Some(format!("\"{}\"", replacement.replace('"', "\"\"")))
-    };
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len() + spans.len() * (replacement.len() + 2));
-    let mut last = 0usize;
-    for sp in spans {
-        if sp.start < last || sp.end > sql.len() || sp.start > sp.end {
-            continue;
-        }
-        out.push_str(&sql[last..sp.start]);
-        let need_quote = !already_quoted
-            && (matches!(bytes.get(sp.start), Some(b'"' | b'`' | b'[' | b'\''))
-                || (sp.start > 0 && is_ident_boundary_byte(bytes[sp.start - 1]))
-                || (sp.end < bytes.len() && is_ident_boundary_byte(bytes[sp.end])));
-        if need_quote {
-            out.push_str(forced_quoted.as_deref().unwrap_or(replacement));
-        } else {
-            out.push_str(replacement);
-        }
-        last = sp.end;
-    }
-    out.push_str(&sql[last..]);
-    out
-}
 
 fn is_shadowed(name: &str, ctes: &[String], aliases: &[String]) -> bool {
     ctes.iter().any(|c| c.eq_ignore_ascii_case(name))
@@ -646,8 +590,7 @@ pub(crate) fn rewrite_trigger_table_name(ddl: &str, old_name: &str, new_name: &s
             }
         }
     }
-    let quoted = quote_ident_if_needed(new_name);
-    apply_spans(ddl, spans, &quoted)
+    replace_names(ddl, spans, NewName::of_table(new_name))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1129,7 +1072,7 @@ pub(crate) fn rewrite_trigger_column_name(
     ddl: &str,
     table_name: &str,
     old_col: &str,
-    new_col: &str,
+    new_col: NewName<'_>,
     schema: Option<&SchemaCatalog>,
 ) -> String {
     let opts = ParseOptions {
@@ -1450,8 +1393,7 @@ pub(crate) fn rewrite_trigger_column_name(
             }
         }
     }
-    let quoted = quote_ident_if_needed(new_col);
-    apply_spans(ddl, spans, &quoted)
+    replace_names(ddl, spans, new_col)
 }
 
 #[allow(clippy::too_many_arguments)]

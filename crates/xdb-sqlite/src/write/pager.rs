@@ -148,6 +148,7 @@ struct UndoFrame {
     user_version: i32,
     application_id: i32,
     change_counter: u32,
+    schema_gen: u64,
     initialized: bool,
 }
 
@@ -1225,6 +1226,7 @@ impl WritePager {
             user_version: self.user_version,
             application_id: self.application_id,
             change_counter: self.change_counter,
+            schema_gen: self.schema_gen,
             initialized: self.page_count > 0,
         }
     }
@@ -1528,7 +1530,10 @@ impl WritePager {
             }
         }
         self.mut_gen = self.mut_gen.wrapping_add(1);
-        self.invalidate_schema_cache();
+        // What was cached before the frame still describes the schema if nothing changed it since.
+        if self.schema_gen != frame.schema_gen {
+            self.invalidate_schema_cache();
+        }
     }
 
     /// Play back an on-disk hot rollback journal left by an earlier failed `flush_to_vfs`,

@@ -10,6 +10,7 @@ mod messages;
 mod nesting;
 pub mod pager;
 pub mod record;
+mod rename;
 pub mod seed;
 pub(crate) mod trigger;
 
