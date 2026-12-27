@@ -555,8 +555,9 @@ fn try_replace_table_leaf_cell_in_place(
             return Ok(false);
         }
         let reinsert = || {
-            let free = leaf_space::free_bytes(data, pgno, usable)?;
-            if n_cell < 2 || free + old_alloc < new_alloc {
+            if n_cell < 2
+                || !leaf_space::has_room_after_delete(data, pgno, usable, old_alloc, new_alloc)
+            {
                 return None;
             }
             find_freeblock_insert_pos(data, pgno, usable, old_pc, old_alloc).map(Plan::Reinsert)

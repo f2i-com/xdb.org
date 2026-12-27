@@ -93,8 +93,9 @@ impl Iterator for Freeblocks<'_> {
     }
 }
 
-/// All free bytes of a leaf page, or `None` if the page is damaged.
-pub(super) fn free_bytes(data: &[u8], pgno: u32, usable: usize) -> Option<usize> {
+/// All free bytes of a leaf page and the number of its freeblocks. `None` if the page is damaged
+/// or has too many blocks.
+fn free_space(data: &[u8], pgno: u32, usable: usize) -> Option<(usize, usize)> {
     let hdr = header_offset(pgno);
     if hdr + 8 > usable || usable > data.len() {
         return None;
@@ -105,10 +106,31 @@ pub(super) fn free_bytes(data: &[u8], pgno: u32, usable: usize) -> Option<usize>
         return None;
     }
     let mut free = start - ptr_end + usize::from(data[hdr + 7]);
+    let mut blocks = 0;
     for block in Freeblocks::new(data, hdr, usable) {
         free += block?.1;
+        blocks += 1;
     }
-    Some(free)
+    Some((free, blocks))
+}
+
+/// All free bytes of a leaf page, or `None` if the page is damaged or has too many freeblocks.
+pub(super) fn free_bytes(data: &[u8], pgno: u32, usable: usize) -> Option<usize> {
+    free_space(data, pgno, usable).map(|(free, _)| free)
+}
+
+/// Will [`room_for`] find room for a cell of `new_alloc` bytes once a cell of `old_alloc` bytes
+/// is deleted from the page?
+pub(super) fn has_room_after_delete(
+    data: &[u8],
+    pgno: u32,
+    usable: usize,
+    old_alloc: usize,
+    new_alloc: usize,
+) -> bool {
+    // The deleted cell may become one more freeblock.
+    free_space(data, pgno, usable)
+        .is_some_and(|(free, blocks)| free + old_alloc >= new_alloc && blocks < MAX_FREEBLOCKS)
 }
 
 /// Where the leaf page `data` has room for a cell of `alloc` bytes and its pointer.

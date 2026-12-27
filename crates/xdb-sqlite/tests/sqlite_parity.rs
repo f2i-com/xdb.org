@@ -2937,6 +2937,35 @@ fn seeded_decimals_are_stored_as_numbers() {
 
 /// SQLite would run until it is out of memory.
 #[test]
+fn rows_can_grow_on_pages_with_many_holes() {
+    // A page is searched for free space only if it has at most 64 holes. Growing a row first
+    // frees its old place, which can be one hole too many.
+    for holes in 30..=80 {
+        let mut conn = SqliteConnection::open_in_memory(ConnectionOptions::default()).unwrap();
+        for sql in [
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)".to_string(),
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 900)
+             INSERT INTO t SELECT i, 'abc' FROM n"
+                .to_string(),
+            format!("DELETE FROM t WHERE id % 3 = 0 AND id <= {}", 3 * holes),
+        ] {
+            conn.execute(&sql).unwrap();
+        }
+        let grown = "UPDATE t SET v = 'abcde' WHERE id BETWEEN 250 AND 340 AND id % 2 = 0";
+        if let Err(e) = conn.execute(grown) {
+            panic!("{holes} holes: {e}");
+        }
+        let left = 900 - holes;
+        assert_eq!(
+            run(&mut conn, "SELECT count(*), sum(v = 'abcde'), sum(v = 'abc') FROM t"),
+            format!("{left},46,{}", left - 46),
+            "{holes} holes"
+        );
+        assert_eq!(run(&mut conn, "PRAGMA integrity_check"), "'ok'", "{holes} holes");
+    }
+}
+
+#[test]
 fn endless_recursion_ends_in_an_error() {
     let conn = SqliteConnection::open_in_memory(ConnectionOptions::default()).unwrap();
     let unmetered =
