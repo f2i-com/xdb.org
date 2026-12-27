@@ -53,8 +53,110 @@ const MIN_PAIRS_FOR_HASH: usize = 48;
 
 pub(super) struct PlannedJoin {
     pub rel: Relation,
-    /// Every `WHERE` conjunct was already applied to `rel.rows`.
+    /// The rows, if they are not in `rel`.
+    pub joined: Option<JoinedRows>,
+    /// Every `WHERE` conjunct was already applied to the rows.
     pub where_enforced: bool,
+}
+
+/// The result of a join, before its rows are put together. There is at least one.
+pub(super) struct JoinedRows {
+    /// The rows of each leaf. They may have more values than the leaf has columns.
+    leaves: Vec<Vec<Vec<SqlValue>>>,
+    /// For each row of the result, the number of its row in every leaf.
+    tuples: Vec<u32>,
+    /// As in [`JoinScope`].
+    base: Vec<usize>,
+}
+
+impl JoinedRows {
+    /// Call `f` for each row.
+    pub(super) fn visit(
+        mut self,
+        exec: &QueryExec<'_>,
+        f: &mut dyn FnMut(&[SqlValue]) -> SqlResult<()>,
+    ) -> SqlResult<()> {
+        let n = self.leaves.len();
+        let mut row = vec![SqlValue::Null; self.base[n]];
+        // The values of these rows are in `row`, and its `NULL`s are in their places.
+        let mut inside = vec![NULL_ROW; n];
+        for tuple in self.tuples.chunks_exact(n) {
+            exec.charge_steps(1)?;
+            for (leaf, (now, &r)) in inside.iter_mut().zip(tuple).enumerate() {
+                if *now == r {
+                    continue;
+                }
+                let part = &mut row[self.base[leaf]..self.base[leaf + 1]];
+                for r in [*now, r] {
+                    if r != NULL_ROW {
+                        part.swap_with_slice(&mut self.leaves[leaf][r as usize][..part.len()]);
+                    }
+                }
+                *now = r;
+            }
+            f(&row)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn collect(mut self, exec: &QueryExec<'_>) -> SqlResult<Vec<Vec<SqlValue>>> {
+        put_together(exec, &mut self.leaves, &self.tuples, &self.base, 0)
+    }
+}
+
+/// Build the joined rows, moving each row of a leaf into its last use, except for the leaves in
+/// `keep`: their rows are left as they are.
+fn put_together(
+    exec: &QueryExec<'_>,
+    leaves: &mut [Vec<Vec<SqlValue>>],
+    tuples: &[u32],
+    base: &[usize],
+    keep: u64,
+) -> SqlResult<Vec<Vec<SqlValue>>> {
+    let n = leaves.len();
+    let counted = |(leaf, rows): (usize, &Vec<Vec<SqlValue>>)| match keep & bit(leaf) {
+        0 => vec![0; rows.len()],
+        _ => Vec::new(),
+    };
+    let mut uses: Vec<Vec<u32>> = leaves.iter().enumerate().map(counted).collect();
+    for t in tuples.chunks_exact(n) {
+        for (leaf, &r) in t.iter().enumerate() {
+            if r != NULL_ROW && keep & bit(leaf) == 0 {
+                uses[leaf][r as usize] += 1;
+            }
+        }
+    }
+    let mut mem = exec.make_mem_guard();
+    let has_meter = exec.options.meter.is_some();
+    let mut out = Vec::with_capacity(tuples.len() / n);
+    for t in tuples.chunks_exact(n) {
+        exec.charge_steps(1)?;
+        let mut row: Vec<SqlValue> = Vec::with_capacity(base[n]);
+        for (leaf, &r) in t.iter().enumerate() {
+            if r == NULL_ROW {
+                row.resize(base[leaf + 1], SqlValue::Null);
+                continue;
+            }
+            let r = r as usize;
+            // Computed join keys come after the columns.
+            let width = base[leaf + 1] - base[leaf];
+            let part = &mut leaves[leaf][r];
+            if keep & bit(leaf) == 0 {
+                uses[leaf][r] -= 1;
+                if uses[leaf][r] == 0 {
+                    part.truncate(width);
+                    row.append(part);
+                    continue;
+                }
+            }
+            row.extend_from_slice(&part[..width]);
+        }
+        if has_meter {
+            mem.reserve(estimate_row_bytes(&row))?;
+        }
+        out.push(row);
+    }
+    Ok(out)
 }
 
 struct JoinPart<'q> {
@@ -1239,58 +1341,9 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
         e.aff != Affinity::Text || !(has_number(here) && has_number(there))
     }
 
-    /// Build the joined rows, moving each table row into its last use, except for the leaves in
-    /// `keep`: their rows are left as they are.
+    /// See [`put_together`].
     fn materialize(&mut self, tuples: &[u32], keep: u64) -> SqlResult<Vec<Vec<SqlValue>>> {
-        let n = self.leaf_count();
-        for key in self.computed.iter().filter(|k| keep & bit(k.leaf) == 0) {
-            let width = self.scope.end_of(key.leaf) - self.scope.base[key.leaf];
-            for row in &mut self.rows[key.leaf] {
-                row.truncate(width);
-            }
-        }
-        let counted = |(leaf, rows): (usize, &Vec<Vec<SqlValue>>)| match keep & bit(leaf) {
-            0 => vec![0; rows.len()],
-            _ => Vec::new(),
-        };
-        let mut uses: Vec<Vec<u32>> = self.rows.iter().enumerate().map(counted).collect();
-        for t in tuples.chunks_exact(n) {
-            for (leaf, &r) in t.iter().enumerate() {
-                if r != NULL_ROW && keep & bit(leaf) == 0 {
-                    uses[leaf][r as usize] += 1;
-                }
-            }
-        }
-        let mut mem = self.exec.make_mem_guard();
-        let has_meter = self.exec.options.meter.is_some();
-        let mut out = Vec::with_capacity(tuples.len() / n);
-        for t in tuples.chunks_exact(n) {
-            self.exec.charge_steps(1)?;
-            let mut row: Vec<SqlValue> = Vec::with_capacity(self.scope.width());
-            for (leaf, &r) in t.iter().enumerate() {
-                if r == NULL_ROW {
-                    row.resize(self.scope.end_of(leaf), SqlValue::Null);
-                    continue;
-                }
-                let r = r as usize;
-                if keep & bit(leaf) != 0 {
-                    let width = self.scope.end_of(leaf) - self.scope.base[leaf];
-                    row.extend_from_slice(&self.rows[leaf][r][..width]);
-                    continue;
-                }
-                uses[leaf][r] -= 1;
-                if uses[leaf][r] == 0 {
-                    row.append(&mut self.rows[leaf][r]);
-                } else {
-                    row.extend_from_slice(&self.rows[leaf][r]);
-                }
-            }
-            if has_meter {
-                mem.reserve(estimate_row_bytes(&row))?;
-            }
-            out.push(row);
-        }
-        Ok(out)
+        put_together(self.exec, &mut self.rows, tuples, &self.scope.base, keep)
     }
 }
 
@@ -1300,6 +1353,8 @@ impl QueryExec<'_> {
     ///
     /// `names_complete` is false when `source` is only part of the `FROM` clause; names it does
     /// not define are then left alone instead of being treated as outer-query columns.
+    ///
+    /// With `apart` the rows may come as [`JoinedRows`], if `WHERE` is done with.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn try_planned_join(
         &self,
@@ -1311,6 +1366,7 @@ impl QueryExec<'_> {
         env: &EvalEnv<'_>,
         row_cap: Option<usize>,
         ordered_cap: Option<(&SelectCore, &[OrderingTerm], usize)>,
+        apart: bool,
         depth: usize,
     ) -> SqlResult<Option<PlannedJoin>> {
         if !matches!(source, FromSource::Join { .. }) {
@@ -1502,6 +1558,7 @@ impl QueryExec<'_> {
                     source_ids: scope.source_ids,
                     rows: Vec::new(),
                 },
+                joined: None,
                 where_enforced: false,
             }));
         }
@@ -1510,6 +1567,7 @@ impl QueryExec<'_> {
 
         let first_rows = ordered_cap
             .and_then(|(core, terms, cap)| self.first_rows_of_join(core, terms, cap, &scope, &tables));
+        let mut joined = None;
         let (out_rows, where_enforced) = {
             let mut run = JoinRun {
                 exec: self,
@@ -1536,7 +1594,17 @@ impl QueryExec<'_> {
                 run.read_all()?;
                 let mut tuples = run.join_all(row_cap)?;
                 run.sort_ties(&mut tuples);
-                (run.materialize(&tuples, 0)?, run.where_enforced())
+                let where_enforced = run.where_enforced();
+                if apart && where_enforced && !tuples.is_empty() {
+                    joined = Some(JoinedRows {
+                        leaves: std::mem::take(&mut run.rows),
+                        tuples,
+                        base: scope.base.clone(),
+                    });
+                    (Vec::new(), true)
+                } else {
+                    (run.materialize(&tuples, 0)?, where_enforced)
+                }
             }
         };
         Ok(Some(PlannedJoin {
@@ -1547,6 +1615,7 @@ impl QueryExec<'_> {
                 source_ids: scope.source_ids,
                 rows: out_rows,
             },
+            joined,
             where_enforced,
         }))
     }

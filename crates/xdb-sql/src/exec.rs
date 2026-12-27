@@ -50,6 +50,7 @@ mod pushdown;
 use aggregate::{group_key_items, Having};
 use cte::CteMap;
 use distinct::RowDedup;
+use joins::JoinedRows;
 use planner::expr_is_seek_const;
 use pushdown::{Reader, ViewCache};
 
@@ -1091,6 +1092,8 @@ impl<'a> QueryExec<'a> {
                 // `WHERE` was applied to every row, and (second flag) its names were validated.
                 let mut where_enforced = false;
                 let mut where_validated = false;
+                // The rows of a join for an aggregate query, which are not in `rel`.
+                let mut joined = None;
                 let mut rel = match &core.from {
                     None => {
                         if self.validate_only {
@@ -1114,9 +1117,11 @@ impl<'a> QueryExec<'a> {
                             &env,
                             row_cap,
                             ordered_cap,
+                            self.is_aggregate_query(core),
                             self.query_depth,
                         )? {
                             where_enforced = planned.where_enforced;
+                            joined = planned.joined;
                             planned.rel
                         } else if let Some(rel) = self.try_filtered_cte(
                             from_src,
@@ -1166,7 +1171,7 @@ impl<'a> QueryExec<'a> {
                 // 2. Apply WHERE filter (and validate WHERE column/subquery references even on
                 // 0-row tables or short-circuited boolean branches!)
                 if let Some(where_expr) = core.where_clause.as_ref().filter(|_| !where_validated) {
-                    if rel.rows.is_empty() {
+                    if rel.rows.is_empty() && joined.is_none() {
                         let mut scopes = outer_scopes.to_vec();
                         let mut sc = EvalScope::simple(&rel.columns, &[]);
                         sc.hidden_unqualified = Some(&rel.using_hidden);
@@ -1290,8 +1295,18 @@ impl<'a> QueryExec<'a> {
 
                 // 5. Grouping & Aggregation (produces working rows + per-row precomputed aggregate slots)
                 let (work_rows, precomputed_per_row) = if is_aggregate {
-                    self.eval_aggregation(core, &rel, &expanded, outer_order_by, outer_scopes)?
+                    self.eval_aggregation(
+                        core,
+                        &mut rel,
+                        joined,
+                        &expanded,
+                        outer_order_by,
+                        outer_scopes,
+                    )?
                 } else {
+                    if let Some(joined) = joined {
+                        rel.rows = joined.collect(self)?;
+                    }
                     (rel.rows, Vec::new())
                 };
                 let rel_meta = Relation {
@@ -4006,6 +4021,7 @@ impl<'a> QueryExec<'a> {
                         &env,
                         None,
                         None,
+                        false,
                         depth,
                     )? {
                         return Ok(planned.rel);
@@ -5038,7 +5054,8 @@ impl<'a> QueryExec<'a> {
     fn eval_aggregation(
         &self,
         core: &SelectCore,
-        rel: &Relation,
+        rel: &mut Relation,
+        mut joined: Option<JoinedRows>,
         expanded: &[ProjectedItem],
         outer_order_by: Option<&[OrderingTerm]>,
         outer_scopes: &[EvalScope<'_>],
@@ -5057,7 +5074,8 @@ impl<'a> QueryExec<'a> {
             .collect();
         let calls = self.aggregate_calls(core, expanded, outer_order_by, &in_windows)?;
         let grouping = self.grouping(core, rel, expanded, outer_scopes, &env)?;
-        if rel.rows.is_empty() || grouping.may_leave_parts_out(core, &calls) {
+        let no_rows = rel.rows.is_empty() && joined.is_none();
+        if no_rows || grouping.may_leave_parts_out(core, &calls) {
             self.validate_grouping(core, rel, expanded, &grouping, &calls, outer_scopes, &env)?;
         }
         let agg_calls = &calls.all;
@@ -5087,11 +5105,16 @@ impl<'a> QueryExec<'a> {
             outer_scopes,
             &env,
         )? {
-            for row in &rel.rows {
-                online.add(row)?;
+            match joined.take() {
+                Some(joined) => joined.visit(self, &mut |row| online.add(row))?,
+                None => rel.rows.iter().try_for_each(|row| online.add(row))?,
             }
             return online.finish();
         }
+        if let Some(joined) = joined {
+            rel.rows = joined.collect(self)?;
+        }
+        let rel = &*rel;
 
         // Only the results whose names are used in `GROUP BY` are evaluated for each row.
         let mut names = HashSet::new();

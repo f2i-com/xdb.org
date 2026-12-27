@@ -186,13 +186,7 @@ impl QueryExec<'_> {
         env: &EvalEnv<'_>,
     ) -> SqlResult<Option<(Relation, Vec<ProjectedItem>, Vec<Vec<SqlValue>>, Vec<PrecomputedRow>)>>
     {
-        let is_aggregate = core.group_by.is_some()
-            || core.group_by_all
-            || core.columns.iter().any(|item| match item {
-                ResultColumn::Expr(e) => expr_contains_aggregate(&e.expr, self.options),
-                _ => false,
-            });
-        if !is_aggregate || core.windows.is_some() || core.from_first {
+        if !self.is_aggregate_query(core) || core.windows.is_some() || core.from_first {
             return Ok(None);
         }
         let Some(source) = self.scanned_table(core, needed_col_names)? else {
@@ -247,6 +241,16 @@ impl QueryExec<'_> {
         }
         let (rows, results) = online.finish()?;
         Ok(Some((source.rel, expanded, rows, results)))
+    }
+
+    /// Does the query have `GROUP BY` or, outside of a `*`, an aggregate?
+    pub(super) fn is_aggregate_query(&self, core: &SelectCore) -> bool {
+        core.group_by.is_some()
+            || core.group_by_all
+            || core.columns.iter().any(|item| match item {
+                ResultColumn::Expr(e) => expr_contains_aggregate(&e.expr, self.options),
+                _ => false,
+            })
     }
 
     /// The table that a query reads, if that is all there is in `FROM`.

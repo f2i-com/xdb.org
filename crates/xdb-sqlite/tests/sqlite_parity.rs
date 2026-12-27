@@ -4343,8 +4343,9 @@ fn aggregates_and_distinct_do_not_collect_rows() {
     let file = conn.to_bytes();
 
     // Enough for the file and the pages read from it, but not for the 1.5 MB of texts as well.
-    let limit = opts(Some(2 * file.len() as u64 + 100_000));
-    let conn = SqliteConnection::open_from_owned_bytes(file, None, None, limit).unwrap();
+    let limit = |more| opts(Some(2 * file.len() as u64 + more));
+    let conn =
+        SqliteConnection::open_from_owned_bytes(file.clone(), None, None, limit(100_000)).unwrap();
     for (sql, expected) in [
         (
             "SELECT sum(length(b)), count(b), max(b) > '1' FROM t",
@@ -4373,6 +4374,18 @@ fn aggregates_and_distinct_do_not_collect_rows() {
         assert_eq!(row.join("|"), expected, "{sql}");
     }
     assert!(conn.query("SELECT DISTINCT b FROM t").is_err());
+
+    // The same for the rows of a join: here 30 MB, made from 1.5 MB.
+    let conn = SqliteConnection::open_from_owned_bytes(file.clone(), None, None, limit(6_000_000))
+        .unwrap();
+    let pairs = "FROM t x JOIN t y ON y.g = x.g WHERE y.id <= 100";
+    let rows = conn
+        .query(&format!("SELECT count(*), sum(length(x.b)) {pairs}"))
+        .unwrap()
+        .rows;
+    let row: Vec<String> = rows[0].iter().map(render_value).collect();
+    assert_eq!(row.join("|"), "60000|30000000");
+    assert!(conn.query(&format!("SELECT x.b {pairs}")).is_err());
 }
 
 /// Rows are read a page at a time, but the steps charged for them are part of what a sandbox
