@@ -8,6 +8,7 @@ use xdb_core::Meter;
 use super::pager::Pager;
 use super::record_view::RecordView;
 use crate::errors::{SqliteError, SqliteResult};
+use crate::format::page::RowidPlace;
 use crate::format::{BtreePage, CellInfo, BTREE_MAX_DEPTH};
 
 /// Result of [`TableCursor::seek`].
@@ -173,6 +174,14 @@ impl CursorCore {
         rec.reset(cur_pgno, page_data, c.payload_offset, c.local_size, c.payload_size);
         self.record_stamp = self.stamp;
         Ok(rec)
+    }
+
+    #[inline]
+    fn charge_steps(&self, steps: u64) -> SqliteResult<()> {
+        if !self.noop_meter && steps > 0 {
+            self.pager.meter().charge_steps(steps)?;
+        }
+        Ok(())
     }
 
     fn step_dir(&mut self, dir: i8) {
@@ -542,10 +551,7 @@ impl TableCursor {
     /// Charge `steps` for fields read from [`Self::current_local_payload`].
     #[inline]
     pub(crate) fn charge_steps(&self, steps: u64) -> SqliteResult<()> {
-        if !self.core.noop_meter && steps > 0 {
-            self.core.pager.meter().charge_steps(steps)?;
-        }
-        Ok(())
+        self.core.charge_steps(steps)
     }
 
     /// Zero-copy access to `(rowid, local_payload_bytes, encoding)` for the current table
@@ -673,119 +679,40 @@ impl TableCursor {
         res
     }
 
+    /// Binary search on the page at `depth`.
+    #[inline]
+    fn search_page(&self, depth: usize, rowid: i64) -> SqliteResult<RowidPlace> {
+        let mut looks = 0;
+        let place = self.core.pages[depth].search_rowid(rowid, &mut looks);
+        self.charge_steps(looks)?;
+        place
+    }
+
+    /// Binary search on the leaf the cursor is on.
+    fn move_on_leaf(&mut self, rowid: i64) -> SqliteResult<Option<i32>> {
+        let d = self.core.depth();
+        let place = self.search_page(d, rowid)?;
+        self.core.idx[d] = place.cell;
+        self.core.moved();
+        Ok(Some(place.order as i32))
+    }
+
     fn move_to_inner(&mut self, rowid: i64) -> SqliteResult<Option<i32>> {
-        let noop = self.core.noop_meter;
-        // Same-leaf and next-leaf locality fast path: avoids `Arc::clone` and root re-descent
-        // when seeking ascending rowids from secondary index scans (`WHERE grp = 7`).
+        // Rowids that come from an index are often near each other: look on the same leaf and on
+        // the next one before going down from the root.
         if self.core.valid && !self.core.pages.is_empty() {
             let d = self.core.depth();
-            if self.core.pages[d].is_leaf && self.core.pages[d].n_cell > 0 {
-                let (first_k, last_k) = {
-                    let page = &self.core.pages[d];
-                    (page.rowid_at(0)?, page.rowid_at(page.n_cell - 1)?)
-                };
-                if rowid >= first_k && rowid <= last_k {
+            let page = &self.core.pages[d];
+            if page.is_leaf && page.n_cell > 0 {
+                let first = page.rowid_at(0)?;
+                let last = page.rowid_at(page.n_cell - 1)?;
+                if rowid >= first && rowid <= last {
                     self.core.moves = 0;
                     self.core.dir = 0;
-                    let page = &self.core.pages[d];
-                    let mut lwr: isize = 0;
-                    let mut upr: isize = page.n_cell as isize - 1;
-                    let mut idx: isize = upr >> 1;
-                    let c: i32;
-                    loop {
-                        if !noop {
-                            self.core.pager.meter().charge_steps(1)?;
-                        }
-                        let k = page.rowid_at(idx as usize)?;
-                        if k < rowid {
-                            lwr = idx + 1;
-                            if lwr > upr {
-                                c = -1;
-                                break;
-                            }
-                        } else if k > rowid {
-                            upr = idx - 1;
-                            if lwr > upr {
-                                c = 1;
-                                break;
-                            }
-                        } else {
-                            self.core.idx[d] = idx as usize;
-                            self.core.moved();
-                            return Ok(Some(0));
-                        }
-                        idx = (lwr + upr) >> 1;
-                    }
-                    self.core.idx[d] = idx as usize;
-                    self.core.moved();
-                    return Ok(Some(c));
+                    return self.move_on_leaf(rowid);
                 }
-                // Next-leaf sibling check: if `rowid > last_k` and parent has a next child slot
-                // whose upper bound covers `rowid`, step directly to that sibling leaf!
-                if rowid > last_k && d >= 1 {
-                    let p_idx = self.core.idx[d - 1];
-                    let parent = &self.core.pages[d - 1];
-                    if !parent.is_leaf && p_idx < parent.n_cell {
-                        let next_slot = p_idx + 1;
-                        let fits_next = if next_slot < parent.n_cell {
-                            rowid <= parent.rowid_at(next_slot)?
-                        } else {
-                            // `next_slot == parent.n_cell` is `right_child` of `parent`: only valid
-                            // if all ancestors above `d - 1` have no smaller upper bound (i.e.
-                            // `d == 1`, where `parent` IS root).
-                            d == 1
-                        };
-                        if fits_next {
-                            let child_pgno = if next_slot < parent.n_cell {
-                                parent.child_at(next_slot)?
-                            } else {
-                                parent.right_child
-                            };
-                            if !noop {
-                                self.core.pager.meter().charge_steps(1)?;
-                            }
-                            let child_page =
-                                self.core.pager.get_btree_page(child_pgno, "b-tree child")?;
-                            if child_page.is_table && child_page.is_leaf && child_page.n_cell > 0 {
-                                self.core.moves = 0;
-                                self.core.dir = 0;
-                                self.core.idx[d - 1] = next_slot;
-                                self.core.pages[d] = child_page;
-                                let page = &self.core.pages[d];
-                                let mut lwr: isize = 0;
-                                let mut upr: isize = page.n_cell as isize - 1;
-                                let mut idx: isize = upr >> 1;
-                                let c: i32;
-                                loop {
-                                    if !noop {
-                                        self.core.pager.meter().charge_steps(1)?;
-                                    }
-                                    let k = page.rowid_at(idx as usize)?;
-                                    if k < rowid {
-                                        lwr = idx + 1;
-                                        if lwr > upr {
-                                            c = -1;
-                                            break;
-                                        }
-                                    } else if k > rowid {
-                                        upr = idx - 1;
-                                        if lwr > upr {
-                                            c = 1;
-                                            break;
-                                        }
-                                    } else {
-                                        self.core.idx[d] = idx as usize;
-                                        self.core.moved();
-                                        return Ok(Some(0));
-                                    }
-                                    idx = (lwr + upr) >> 1;
-                                }
-                                self.core.idx[d] = idx as usize;
-                                self.core.moved();
-                                return Ok(Some(c));
-                            }
-                        }
-                    }
+                if rowid > last && self.step_to_next_leaf(d, rowid)? {
+                    return self.move_on_leaf(rowid);
                 }
             }
         }
@@ -794,49 +721,47 @@ impl TableCursor {
         }
         loop {
             let d = self.core.depth();
-            let page = self.core.pages[d].clone();
-            let mut lwr: isize = 0;
-            let mut upr: isize = page.n_cell as isize - 1;
-            let mut idx: isize = upr >> 1;
-            let c: i32;
-            loop {
-                if !noop {
-                    self.core.pager.meter().charge_steps(1)?;
-                }
-                let k = page.rowid_at(idx as usize)?;
-                if k < rowid {
-                    lwr = idx + 1;
-                    if lwr > upr {
-                        c = -1;
-                        break;
-                    }
-                } else if k > rowid {
-                    upr = idx - 1;
-                    if lwr > upr {
-                        c = 1;
-                        break;
-                    }
-                } else {
-                    self.core.idx[d] = idx as usize;
-                    if !page.is_leaf {
-                        lwr = idx;
-                        c = 0;
-                        break;
-                    }
-                    self.core.moved();
-                    return Ok(Some(0));
-                }
-                idx = (lwr + upr) >> 1;
+            if self.core.pages[d].is_leaf {
+                return self.move_on_leaf(rowid);
             }
-            if page.is_leaf {
-                self.core.idx[d] = idx as usize;
-                self.core.moved();
-                return Ok(Some(c));
-            }
-            self.core.idx[d] = lwr as usize;
-            let child = page.child_at(lwr as usize)?;
+            let place = self.search_page(d, rowid)?;
+            self.core.idx[d] = place.not_before;
+            let child = self.core.pages[d].child_at(place.not_before)?;
             self.core.move_to_child(child)?;
         }
+    }
+
+    /// Put the leaf after the one at depth `d` in its place, if that is where `rowid` belongs.
+    fn step_to_next_leaf(&mut self, d: usize, rowid: i64) -> SqliteResult<bool> {
+        let Some(above) = d.checked_sub(1) else {
+            return Ok(false);
+        };
+        let parent = &self.core.pages[above];
+        let next = self.core.idx[above] + 1;
+        if parent.is_leaf || next > parent.n_cell {
+            return Ok(false);
+        }
+        let fits = if next < parent.n_cell {
+            rowid <= parent.rowid_at(next)?
+        } else {
+            // The last child of the root has no upper bound; other last children may have one
+            // higher up.
+            above == 0
+        };
+        if !fits {
+            return Ok(false);
+        }
+        let child = parent.child_at(next)?;
+        self.charge_steps(1)?;
+        let page = self.core.pager.get_btree_page(child, "b-tree child")?;
+        if !page.is_table || !page.is_leaf || page.n_cell == 0 {
+            return Ok(false);
+        }
+        self.core.moves = 0;
+        self.core.dir = 0;
+        self.core.idx[above] = next;
+        self.core.pages[d] = page;
+        Ok(true)
     }
 }
 
@@ -920,13 +845,21 @@ impl IndexCursor {
 
     /// Compare the current entry with `key`: negative if it sorts before it.
     pub(crate) fn compare_current(&mut self, key: &mut dyn RecordKey) -> SqliteResult<i32> {
-        let size = self.core.current_cell()?.payload_size as usize;
-        let (buf, start) = self
-            .core
-            .record()?
-            .payload_for_compare(COMPARE_PAD, false, false)?;
+        let cell = self.core.current_cell()?;
+        let size = cell.payload_size as usize;
+        let page = self.core.current_page();
         key.clear_corrupt();
-        let c = key.compare_record(&buf, start, size);
+        let c = if size == cell.local_size
+            && cell.payload_offset + size <= page.usable_size.min(page.data.len())
+        {
+            key.compare_record(&page.data, cell.payload_offset, size)
+        } else {
+            let (buf, start) = self
+                .core
+                .record()?
+                .payload_for_compare(COMPARE_PAD, false, false)?;
+            key.compare_record(&buf, start, size)
+        };
         if key.is_corrupt() {
             return Err(SqliteError::corrupt("corrupt index record"));
         }
@@ -961,10 +894,10 @@ impl IndexCursor {
             let mut upr: isize = page.n_cell as isize - 1;
             let mut idx: isize = upr >> 1;
             let mut c: i32;
+            // Looks that are not charged yet.
+            let mut looks = 0;
             loop {
-                if !self.core.noop_meter {
-                    self.core.pager.meter().charge_steps(1)?;
-                }
+                looks += 1;
                 let pc = page.cell_offset(idx as usize) + ptr;
                 if pc >= end {
                     return Err(SqliteError::corrupt(format!(
@@ -989,6 +922,7 @@ impl IndexCursor {
                     let n = ((n0 & 0x7f) << 7) + usize::from(data[pc + 1]);
                     c = key.compare_record(data, pc + 2, n);
                 } else {
+                    self.core.charge_steps(std::mem::take(&mut looks))?;
                     let cell = page.parse_cell(idx as usize)?;
                     self.core.cell_valid = false;
                     let n_cell = cell.payload_size;
@@ -1024,6 +958,7 @@ impl IndexCursor {
                             page.pgno
                         )));
                     }
+                    self.core.charge_steps(looks)?;
                     self.core.idx[d] = idx as usize;
                     self.core.moved();
                     return Ok(Some(0));
@@ -1033,6 +968,7 @@ impl IndexCursor {
                 }
                 idx = (lwr + upr) >> 1;
             }
+            self.core.charge_steps(looks)?;
             if page.is_leaf {
                 self.core.idx[d] = idx as usize;
                 self.core.moved();

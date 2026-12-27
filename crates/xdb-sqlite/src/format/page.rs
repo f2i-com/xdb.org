@@ -1,5 +1,6 @@
 //! B-tree page decoding (`fileformat2 §1.6`; `btree.c:1193-2248`).
 
+use std::cmp::Ordering;
 use std::sync::Arc;
 
 use super::db_header::DatabaseInfo;
@@ -98,6 +99,16 @@ pub fn read_u16_be(b: &[u8], off: usize) -> u16 {
 #[inline]
 pub fn read_u32_be(b: &[u8], off: usize) -> u32 {
     u32::from_be_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+/// Where [`BtreePage::search_rowid`] ended.
+pub(crate) struct RowidPlace {
+    /// The last cell looked at.
+    pub cell: usize,
+    /// How its rowid compares with the one searched for.
+    pub order: Ordering,
+    /// The first cell whose rowid is not less.
+    pub not_before: usize,
 }
 
 /// Immutable parsed view over one SQLite B-tree page.
@@ -337,12 +348,14 @@ impl BtreePage {
     }
 
     /// Rowid of cell `i` of a table page (`sqlite3BtreeTableMoveto:5922`).
+    #[inline]
     pub fn rowid_at(&self, i: usize) -> SqliteResult<i64> {
         let data = &self.data;
         let end = self.usable_size;
         let mut p = if self.is_leaf {
             let mut pos = self.cell_offset(i);
             let mut steps = 0usize;
+            // The size of the payload is passed over.
             loop {
                 if pos >= end {
                     return Err(SqliteError::corrupt(format!(
@@ -369,6 +382,30 @@ impl BtreePage {
         Ok(val)
     }
 
+    /// Binary search for `rowid` among the cells of a table page, which has at least one.
+    /// Adds the number of cells looked at to `looks`.
+    pub(crate) fn search_rowid(&self, rowid: i64, looks: &mut u64) -> SqliteResult<RowidPlace> {
+        let (mut from, mut to) = (0usize, self.n_cell);
+        loop {
+            let cell = (from + to - 1) / 2;
+            *looks += 1;
+            let order = self.rowid_at(cell)?.cmp(&rowid);
+            match order {
+                Ordering::Less => from = cell + 1,
+                Ordering::Equal => from = cell,
+                Ordering::Greater => to = cell,
+            }
+            if order == Ordering::Equal || from >= to {
+                return Ok(RowidPlace {
+                    cell,
+                    order,
+                    not_before: from,
+                });
+            }
+        }
+    }
+
+    #[cold]
     fn past_buffer(&self, i: usize) -> SqliteError {
         SqliteError::corrupt(format!(
             "page {}: cell {i} runs past the end of the page",

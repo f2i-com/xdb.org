@@ -1,6 +1,7 @@
 //! Metered LRU page cache over a [`PageSource`] with memoized [`BtreePage`] views.
 
 use std::collections::{HashMap, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, Mutex};
 
 use xdb_core::{Meter, NoopMeter};
@@ -26,12 +27,32 @@ struct CacheEntry {
     tick: u64,
 }
 
+/// Page numbers are small and close to each other, so multiplying them spreads them well.
+#[derive(Debug, Default)]
+struct PageNumberHasher(u64);
+
+impl Hasher for PageNumberHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u32(u32::from(b));
+        }
+    }
+
+    fn write_u32(&mut self, n: u32) {
+        self.0 = (self.0 ^ u64::from(n)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
 #[derive(Debug)]
 struct PagerInner {
     source: Box<dyn PageSource>,
     capacity: usize,
     stats: PagerStats,
-    cache: HashMap<u32, CacheEntry>,
+    cache: HashMap<u32, CacheEntry, BuildHasherDefault<PageNumberHasher>>,
     /// Approximate-LRU eviction queue storing `(pgno, inserted_tick)`.
     lru: VecDeque<(u32, u64)>,
     tick: u64,
@@ -76,7 +97,7 @@ impl Pager {
                 source,
                 capacity,
                 stats: PagerStats::default(),
-                cache: HashMap::new(),
+                cache: HashMap::default(),
                 lru: VecDeque::new(),
                 tick: 0,
                 meter,
