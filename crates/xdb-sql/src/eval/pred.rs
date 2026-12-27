@@ -11,16 +11,18 @@ use xdb_core::value::{
     real_literal_value, Collation, CompareOp, OperandCollation,
 };
 use xdb_core::{Affinity, SqlValue};
-use xdb_parser::{BinaryOp, ColumnRef, Expr, LikeOperator, NumberLiteral, SelectStmt, UnaryOp};
+use xdb_parser::{
+    expr_children, BinaryOp, ColumnRef, Expr, LikeOperator, NumberLiteral, SelectStmt, UnaryOp,
+};
 
 use super::{
-    build_1col_lookup_from_vals, is_valid_schema_name, EvalEnv, EvalScope, ExprCollation,
+    build_1col_lookup_from_vals, expr_collation_ref, is_valid_schema_name, EvalEnv, EvalScope, ExprCollation,
     InLookupIndex, RowExpr, ScopeColumn, SortedInLookup,
 };
 use crate::catalog::QueryOptions;
 use crate::errors::{SqlError, SqlResult};
 use crate::functions::{
-    like_values, CompareInfo, GLOB_INFO, LIKE_CASE_SENSITIVE_INFO, LIKE_INFO,
+    LikePattern, GLOB_INFO, LIKE_CASE_SENSITIVE_INFO, LIKE_INFO,
 };
 
 /// A `WHERE` condition prepared for testing many rows.
@@ -77,9 +79,7 @@ enum CompiledRowPredKind<'ast, 'env> {
     ColLike {
         col: usize,
         not: bool,
-        pattern: SqlValue,
-        escape: Option<SqlValue>,
-        info: CompareInfo,
+        pattern: Box<LikePattern>,
     },
     ColInSelect {
         col: usize,
@@ -276,7 +276,7 @@ pub(crate) fn find_column(
     found
 }
 
-/// The value of a literal or parameter.
+/// The value of a literal, a parameter or an operation on those. It has no affinity or collation.
 fn constant(expr: &Expr, env: &EvalEnv<'_>) -> Option<SqlValue> {
     let number = |n: &NumberLiteral, negative| {
         if n.is_float {
@@ -305,8 +305,19 @@ fn constant(expr: &Expr, env: &EvalEnv<'_>) -> Option<SqlValue> {
             Expr::Number(n) => number(n, true),
             _ => None,
         },
+        Expr::Binary { .. } | Expr::Function(_) => {
+            // Without scopes a column's name would pass for text.
+            let computable = !mentions_column(expr) && expr_collation_ref(expr, &[]).name.is_none();
+            computable
+                .then(|| RowExpr::detached(expr, &[], env).into_constant())
+                .flatten()
+        }
         _ => None,
     }
+}
+
+fn mentions_column(expr: &Expr) -> bool {
+    matches!(expr, Expr::Column(_)) || expr_children(expr).into_iter().any(mentions_column)
 }
 
 /// Does `expr` depend on nothing but its row (and the connection)?
@@ -567,15 +578,7 @@ impl<'ast, 'env> CompiledRowPredKind<'ast, 'env> {
                 col,
                 not,
                 pattern,
-                escape,
-                info,
-            } => K::ColLike {
-                col,
-                not,
-                pattern,
-                escape,
-                info,
-            },
+            } => K::ColLike { col, not, pattern },
             K::Other {
                 expr,
                 shape,
@@ -677,16 +680,9 @@ impl<'ast, 'env> CompiledRowPredKind<'ast, 'env> {
                 col,
                 not,
                 pattern,
-                escape,
-                info,
             } => {
                 let v = &values[*col];
-                Ok(
-                    match like_values(pattern, v, escape.as_ref(), &env.fn_ctx, *info)? {
-                        SqlValue::Int(i) => (i != 0) != *not,
-                        _ => false,
-                    },
-                )
+                Ok(pattern.matches(v, &env.fn_ctx)?.is_some_and(|m| m != *not))
             }
             CompiledRowPredKind::Other {
                 expr,
@@ -1247,9 +1243,7 @@ impl<'env> Compiler<'_, '_, 'env> {
                 Ok(Some(CompiledRowPredKind::ColLike {
                     col,
                     not: *not,
-                    pattern,
-                    escape,
-                    info,
+                    pattern: Box::new(LikePattern::new(pattern, escape, info)),
                 }))
             }
             Expr::InSelect {

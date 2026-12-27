@@ -841,6 +841,25 @@ impl IndexCursor {
         })
     }
 
+    /// Place of the current entry on its leaf page and the number of entries there. `None` if it
+    /// is not on a leaf.
+    pub(crate) fn place_on_leaf(&self) -> Option<(usize, usize)> {
+        if !self.core.is_valid() {
+            return None;
+        }
+        let page = self.core.current_page();
+        page.is_leaf
+            .then(|| (self.core.idx[self.core.depth()], page.n_cell))
+    }
+
+    /// Move to another entry on the same leaf page.
+    pub(crate) fn move_on_leaf(&mut self, place: usize) {
+        debug_assert!(self.place_on_leaf().is_some_and(|(_, n)| place < n));
+        self.core.moved();
+        let d = self.core.depth();
+        self.core.idx[d] = place;
+    }
+
     #[inline]
     pub fn is_valid(&self) -> bool {
         self.core.is_valid()

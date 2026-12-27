@@ -84,6 +84,7 @@ pub(super) fn hint_rank(hint: &TableScanHint) -> u8 {
         TableScanHint::Empty
         | TableScanHint::RowidIn { .. }
         | TableScanHint::IndexEq { .. }
+        | TableScanHint::IndexEqRange { .. }
         | TableScanHint::IndexIn { .. }
         | TableScanHint::Union { .. } => 0,
         TableScanHint::RowidRange {
@@ -298,12 +299,13 @@ impl SeekTarget<'_> {
         })
     }
 
-    /// Longest equality prefix over any index; a fully matched unique index wins.
+    /// Longest equality prefix over any index; a fully matched unique index wins, and among equals
+    /// one whose next column is bounded.
     fn index_eq_choice<'t, 'q>(
         &self,
         terms: &'t [Term<'q>],
     ) -> Option<(&IndexMeta, Vec<(&'t SeekVal<'q>, Affinity)>)> {
-        let mut best: Option<(bool, &IndexMeta, Vec<_>)> = None;
+        let mut best: Option<((bool, usize, bool), &IndexMeta, Vec<_>)> = None;
         for idx in self.indexes() {
             let mut prefix = Vec::new();
             for (kpos, key_col) in idx.key_columns.iter().enumerate() {
@@ -323,25 +325,76 @@ impl SeekTarget<'_> {
                 continue;
             }
             let unique_hit = idx.unique && prefix.len() == idx.key_columns.len();
-            if best
-                .as_ref()
-                .is_none_or(|(u, _, p)| (unique_hit, prefix.len()) > (*u, p.len()))
-            {
-                best = Some((unique_hit, idx, prefix));
+            let rank = (
+                unique_hit,
+                prefix.len(),
+                self.bounds_key(idx, prefix.len(), terms),
+            );
+            if best.as_ref().is_none_or(|(r, _, _)| rank > *r) {
+                best = Some((rank, idx, prefix));
             }
         }
         best.map(|(_, idx, prefix)| (idx, prefix))
     }
 
-    fn index_eq_hint(&self, terms: &[Term<'_>]) -> Option<TableScanHint> {
+    fn index_eq_hint(&self, terms: &[Term<'_>], env: &EvalEnv<'_>) -> Option<TableScanHint> {
         let (idx, prefix) = self.index_eq_choice(terms)?;
-        Some(TableScanHint::IndexEq {
-            index_name: idx.name.clone(),
-            values: prefix
-                .into_iter()
-                .map(|(v, aff)| coerce_seek_value(v.value.clone(), aff))
-                .collect(),
+        let index_name = idx.name.clone();
+        let values: Vec<SqlValue> = prefix
+            .into_iter()
+            .map(|(v, aff)| coerce_seek_value(v.value.clone(), aff))
+            .collect();
+        Some(match self.key_range(idx, values.len(), terms, env) {
+            Some((low, high)) => TableScanHint::IndexEqRange {
+                index_name,
+                values,
+                low,
+                high,
+            },
+            None => TableScanHint::IndexEq { index_name, values },
         })
+    }
+
+    /// Is there a bound on key column `kpos` of the index?
+    fn bounds_key(&self, idx: &IndexMeta, kpos: usize, terms: &[Term<'_>]) -> bool {
+        let Some(&Some(cid)) = idx.key_columns.get(kpos) else {
+            return false;
+        };
+        terms.iter().any(|t| match &t.kind {
+            TermKind::Range(_, v) => {
+                t.col == SeekCol::Column(cid) && self.index_accepts(idx, kpos, cid, v).is_some()
+            }
+            _ => false,
+        })
+    }
+
+    /// Bounds on key column `kpos` of an index, if there are any.
+    fn key_range(
+        &self,
+        idx: &IndexMeta,
+        kpos: usize,
+        terms: &[Term<'_>],
+        env: &EvalEnv<'_>,
+    ) -> Option<(Bound, Bound)> {
+        let cid = (*idx.key_columns.get(kpos)?)?;
+        let coll = env.lookup_collation(&idx.key_collations[kpos]).ok()?;
+        let mut low = Bound::Unbounded;
+        let mut high = Bound::Unbounded;
+        let mut found = false;
+        for t in terms {
+            let TermKind::Range(op, v) = &t.kind else {
+                continue;
+            };
+            if t.col != SeekCol::Column(cid) {
+                continue;
+            }
+            if let Some(aff) = self.index_accepts(idx, kpos, cid, v) {
+                let cv = coerce_seek_value(v.value.clone(), aff);
+                narrow_bounds(&mut low, &mut high, *op, cv, Some(coll));
+                found = true;
+            }
+        }
+        found.then_some((low, high))
     }
 
     fn rowid_range_hint(&self, terms: &[Term<'_>]) -> Option<TableScanHint> {
@@ -365,29 +418,12 @@ impl SeekTarget<'_> {
     fn index_range_hint(&self, terms: &[Term<'_>], env: &EvalEnv<'_>) -> Option<TableScanHint> {
         let mut best: Option<TableScanHint> = None;
         for idx in self.indexes() {
-            let Some(cid) = idx.key_columns[0] else {
+            let Some((low, high)) = self.key_range(idx, 0, terms, env) else {
                 continue;
             };
-            let Ok(coll) = env.lookup_collation(&idx.key_collations[0]) else {
-                continue;
-            };
-            let mut low = Bound::Unbounded;
-            let mut high = Bound::Unbounded;
-            for t in terms {
-                let TermKind::Range(op, v) = &t.kind else {
-                    continue;
-                };
-                if t.col != SeekCol::Column(cid) {
-                    continue;
-                }
-                if let Some(aff) = self.index_accepts(idx, 0, cid, v) {
-                    let cv = coerce_seek_value(v.value.clone(), aff);
-                    narrow_bounds(&mut low, &mut high, *op, cv, Some(coll));
-                }
-            }
             let bounded = |b: &Bound| !matches!(b, Bound::Unbounded);
             let both = bounded(&low) && bounded(&high);
-            if both || (best.is_none() && (bounded(&low) || bounded(&high))) {
+            if both || best.is_none() {
                 best = Some(TableScanHint::IndexRange {
                     index_name: idx.name.clone(),
                     low,
@@ -519,6 +555,63 @@ impl QueryExec<'_> {
             outer_scopes,
             |target, conjs| self.best_scan_hint(target, conjs, outer_scopes, env),
         )
+    }
+
+    /// An index lookup that selects the rows of `where_expr` and no others, if there is one.
+    pub(super) fn exact_scan_hint(
+        &self,
+        schema: Option<&str>,
+        tmeta: &TableMeta,
+        alias: &str,
+        where_expr: &Expr,
+        env: &EvalEnv<'_>,
+    ) -> Option<TableScanHint> {
+        self.with_seek_target(schema, tmeta, alias, where_expr, true, &[], |target, conjs| {
+            let mut wanted = 0;
+            for (conj, _) in conjs {
+                wanted += match conj {
+                    Expr::Binary { .. } => 1,
+                    Expr::Between { .. } => 2,
+                    _ => return None,
+                };
+            }
+            let terms = self.collect_seek_terms(target, conjs, &[], env)?;
+            if terms.len() != wanted {
+                return None;
+            }
+            // Every term has to be part of the key.
+            let is_eq = |t: &&Term<'_>| matches!(t.kind, TermKind::Eq(_));
+            let n = terms.iter().filter(is_eq).count();
+            let idx = if n > 0 {
+                let (idx, prefix) = target.index_eq_choice(&terms)?;
+                // An index may have a column twice, and then use one term for both.
+                let keys = idx.key_columns.get(..n)?;
+                let repeats = (1..n).any(|i| keys[..i].contains(&keys[i]));
+                (prefix.len() == n && !repeats).then_some(idx)?
+            } else {
+                let accepts = |idx: &&IndexMeta| target.bounds_key(idx, 0, &terms);
+                target.indexes().find(accepts)?
+            };
+            let in_range = |t: &Term<'_>| match (&t.kind, idx.key_columns.get(n)) {
+                (TermKind::Eq(_), _) => true,
+                (TermKind::Range(_, v), Some(&Some(cid))) => {
+                    t.col == SeekCol::Column(cid) && target.index_accepts(idx, n, cid, v).is_some()
+                }
+                _ => false,
+            };
+            if !terms.iter().all(in_range) {
+                return None;
+            }
+            if n > 0 {
+                return target.index_eq_hint(&terms, env);
+            }
+            let (low, high) = target.key_range(idx, 0, &terms, env)?;
+            Some(TableScanHint::IndexRange {
+                index_name: idx.name.clone(),
+                low,
+                high,
+            })
+        })
     }
 
     /// The hint [`Self::extract_scan_hint`] would give for every run of a correlated subquery, if
@@ -687,7 +780,7 @@ impl QueryExec<'_> {
                 }
             }
         }
-        if let Some(h) = target.index_eq_hint(&terms) {
+        if let Some(h) = target.index_eq_hint(&terms, env) {
             return h;
         }
         for t in &terms {

@@ -193,7 +193,9 @@ impl JoinRun<'_, '_, '_, '_> {
         };
         match hint {
             TableScanHint::RowidIn { values } => Ok(values.len() <= FEW_ROWS),
-            TableScanHint::IndexEq { .. } if t.tmeta.has_rowid => {
+            TableScanHint::IndexEq { .. } | TableScanHint::IndexEqRange { .. }
+                if t.tmeta.has_rowid =>
+            {
                 let mut found = 0;
                 self.exec.catalog.visit_table(
                     t.ft.schema.as_ref().map(|s| s.name.as_str()),

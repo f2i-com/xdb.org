@@ -401,3 +401,217 @@ pub fn like_values(
     }
     Ok(SqlValue::Int(i64::from(res?)))
 }
+
+/// A pattern to match with many strings.
+pub(crate) struct LikePattern {
+    pattern: SqlValue,
+    escape: Option<SqlValue>,
+    info: CompareInfo,
+    texts: Option<Texts>,
+}
+
+/// A pattern of nothing but literal text and "match all": `abc`, `abc%`, `%abc%` and so on.
+struct Texts {
+    /// The text before, between and after the wildcards, in lower case if case does not matter.
+    /// A single one is all of the pattern.
+    parts: Vec<Vec<u8>>,
+    no_case: bool,
+    is_ascii: bool,
+}
+
+impl LikePattern {
+    pub(crate) fn new(pattern: SqlValue, escape: Option<SqlValue>, info: CompareInfo) -> Self {
+        Self {
+            texts: Texts::of(&pattern, escape.as_ref(), info),
+            pattern,
+            escape,
+            info,
+        }
+    }
+
+    /// [`like_values`] as a truth value: `None` is NULL.
+    pub(crate) fn matches(
+        &self,
+        string: &SqlValue,
+        ctx: &FunctionContext<'_>,
+    ) -> SqlResult<Option<bool>> {
+        if let Some(texts) = &self.texts {
+            let Some(bytes) = text_bytes_of(string) else {
+                return Ok(None);
+            };
+            let len = texts.parts.iter().map(Vec::len).sum::<usize>();
+            if len <= ctx.limits.max_like_pattern_length {
+                let bytes = &bytes[..c_str_len(&bytes)];
+                // Bytes of invalid text may stand for characters that they are not equal to.
+                if texts.is_ascii || std::str::from_utf8(bytes).is_ok() {
+                    ctx.charge_steps((len + bytes.len()) as u64 / 16 + 1)?;
+                    return texts.matches(bytes, ctx).map(Some);
+                }
+            }
+        }
+        let escape = self.escape.as_ref();
+        Ok(match like_values(&self.pattern, string, escape, ctx, self.info)? {
+            SqlValue::Int(i) => Some(i != 0),
+            _ => None,
+        })
+    }
+}
+
+impl Texts {
+    fn of(pattern: &SqlValue, escape: Option<&SqlValue>, info: CompareInfo) -> Option<Self> {
+        let bytes = text_bytes_of(pattern)?;
+        let pattern = std::str::from_utf8(&bytes[..c_str_len(&bytes)]).ok()?;
+        let escape = match escape {
+            None => None,
+            Some(e) => {
+                let bytes = text_bytes_of(e)?;
+                let mut chars = std::str::from_utf8(&bytes).ok()?.chars();
+                let c = chars.next().filter(|c| *c != '\0')?;
+                if chars.next().is_some() {
+                    return None;
+                }
+                Some(c)
+            }
+        };
+        let mut parts = vec![Vec::new()];
+        let mut chars = pattern.chars();
+        while let Some(c) = chars.next() {
+            let code = u32::from(c);
+            let literal = if Some(c) == escape {
+                chars.next()?
+            } else if code == info.match_all {
+                parts.push(Vec::new());
+                continue;
+            } else if code == info.match_one || code == info.match_set {
+                return None;
+            } else {
+                c
+            };
+            // These three count as equal.
+            if matches!(literal, '\u{fffd}'..='\u{ffff}') {
+                return None;
+            }
+            let part = parts.last_mut()?;
+            part.extend_from_slice(literal.encode_utf8(&mut [0; 4]).as_bytes());
+        }
+        if info.no_case {
+            parts.iter_mut().for_each(|p| p.make_ascii_lowercase());
+        }
+        let last = parts.len() - 1;
+        let mut i = 0;
+        parts.retain(|p| {
+            i += 1;
+            i == 1 || i == last + 1 || !p.is_empty()
+        });
+        Some(Self {
+            is_ascii: parts.iter().all(|p| p.is_ascii()),
+            no_case: info.no_case,
+            parts,
+        })
+    }
+
+    fn equal(&self, text: &[u8], part: &[u8]) -> bool {
+        if self.no_case {
+            text.len() == part.len()
+                && text.iter().zip(part).all(|(t, p)| t.to_ascii_lowercase() == *p)
+        } else {
+            text == part
+        }
+    }
+
+    fn matches(&self, text: &[u8], ctx: &FunctionContext<'_>) -> SqlResult<bool> {
+        let [first, middle @ .., last] = self.parts.as_slice() else {
+            return Ok(self.equal(text, &self.parts[0]));
+        };
+        if text.len() < first.len() + last.len()
+            || !self.equal(&text[..first.len()], first)
+            || !self.equal(&text[text.len() - last.len()..], last)
+        {
+            return Ok(false);
+        }
+        let mut rest = &text[first.len()..text.len() - last.len()];
+        for part in middle {
+            let Some(at) = self.find(rest, part, ctx)? else {
+                return Ok(false);
+            };
+            rest = &rest[at + part.len()..];
+        }
+        Ok(true)
+    }
+
+    /// Where `part`, which is not empty, first occurs in `text`.
+    fn find(
+        &self,
+        text: &[u8],
+        part: &[u8],
+        ctx: &FunctionContext<'_>,
+    ) -> SqlResult<Option<usize>> {
+        let lower = part[0];
+        let upper = if self.no_case {
+            lower.to_ascii_uppercase()
+        } else {
+            lower
+        };
+        let mut compared = 0;
+        let mut from = 0;
+        while text.len() - from >= part.len() {
+            let starts = &text[from..=text.len() - part.len()];
+            let Some(i) = starts.iter().position(|&b| b == lower || b == upper) else {
+                return Ok(None);
+            };
+            from += i;
+            if self.equal(&text[from..from + part.len()], part) {
+                return Ok(Some(from));
+            }
+            from += 1;
+            compared += part.len();
+            if compared >= 1024 {
+                ctx.charge_steps(compared as u64 / 64)?;
+                compared = 0;
+            }
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A prepared pattern gives the results of the general matcher.
+    #[test]
+    fn prepared_patterns_match_the_same_strings() {
+        let ctx = FunctionContext::new(None, 0);
+        // Pieces of patterns and strings, among them wildcards, case, NUL and invalid UTF-8.
+        let pieces: [&[u8]; 16] = [
+            b"a", b"A", b"b", b"ab", b"%", b"%", b"*", b"_", b"!", b"[", b"\xc3\xa9", b"\xc3\x89",
+            b"\xc3", b"\xe0\x83\xa9", b"\0", b"\xef\xbf\xbd",
+        ];
+        let mut state = 1u64;
+        let mut next = |n: usize| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (state >> 33) as usize % n
+        };
+        let mut prepared = 0;
+        for _ in 0..60_000 {
+            let mut text = |max: usize, kinds: usize| {
+                let n = next(max);
+                let bytes: Vec<u8> = (0..n).flat_map(|_| pieces[next(kinds)]).copied().collect();
+                SqlValue::Text(bytes.into())
+            };
+            let (pattern, string) = (text(6, 16), text(8, 16));
+            let escape = [None, None, Some("!"), Some("%"), Some("a")][next(5)];
+            let info = [LIKE_INFO, LIKE_CASE_SENSITIVE_INFO, GLOB_INFO][next(3)];
+            let escape = escape.filter(|_| info != GLOB_INFO).map(SqlValue::text);
+            let expected = match like_values(&pattern, &string, escape.as_ref(), &ctx, info) {
+                Ok(SqlValue::Int(i)) => Some(i != 0),
+                other => panic!("{other:?}"),
+            };
+            let like = LikePattern::new(pattern.clone(), escape.clone(), info);
+            prepared += u32::from(like.texts.is_some());
+            let got = like.matches(&string, &ctx).unwrap();
+            assert_eq!(got, expected, "{pattern:?} {string:?} {escape:?} {info:?}");
+        }
+        assert!(prepared > 10_000);
+    }
+}

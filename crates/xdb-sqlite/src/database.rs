@@ -1595,6 +1595,45 @@ impl IndexEntryCursor {
         Ok(key.eq_seen)
     }
 
+    /// Compare the current entry with `key`: negative if the entry is less.
+    pub(crate) fn compare(&mut self, key: &mut crate::access::SearchKey) -> SqliteResult<i32> {
+        self.check_open()?;
+        self.cur.compare_current(key)
+    }
+
+    /// Count the entries from the current one on that `within` accepts, which must reject all
+    /// entries after the first one it rejects. Most of them are not looked at.
+    pub(crate) fn count_while(
+        &mut self,
+        mut within: impl FnMut(&mut Self) -> SqliteResult<bool>,
+    ) -> SqliteResult<u64> {
+        self.check_open()?;
+        let mut count = 0;
+        while self.valid && within(self)? {
+            if let Some((here, on_page)) = self.cur.place_on_leaf().filter(|(i, n)| i + 1 < *n) {
+                let last = on_page - 1;
+                self.cur.move_on_leaf(last);
+                if !within(self)? {
+                    let (mut inside, mut outside) = (here, last);
+                    while outside - inside > 1 {
+                        let middle = inside.midpoint(outside);
+                        self.cur.move_on_leaf(middle);
+                        if within(self)? {
+                            inside = middle;
+                        } else {
+                            outside = middle;
+                        }
+                    }
+                    return Ok(count + (outside - here) as u64);
+                }
+                count += (last - here) as u64;
+            }
+            count += 1;
+            self.valid = self.cur.next()?;
+        }
+        Ok(count)
+    }
+
     /// Decode the `i`-th column of the current index entry (record order).
     pub fn value(&mut self, i: usize) -> SqliteResult<SqlValue> {
         self.check_open()?;

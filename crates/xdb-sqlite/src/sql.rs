@@ -398,6 +398,15 @@ impl<'a> SqliteSqlCatalog<'a> {
                     )));
                 }
             }
+            TableScanHint::IndexEqRange { .. } if has_rowid => {
+                let done = self.walk_eq_range(reader, hint, &stored_cids, meter, &mut |rid, row| {
+                    row.read_into(&mut buf, &stored_cids)?;
+                    visit(Some(rid), &buf)
+                })?;
+                if done {
+                    return Ok(());
+                }
+            }
             TableScanHint::IndexEq { index_name, values } if has_rowid => {
                 if let Some(mut lookup) =
                     IndexLookup::new(self, reader, index_name, values.len(), &stored_cids)?
@@ -452,6 +461,7 @@ impl<'a> SqliteSqlCatalog<'a> {
                 }
             }
             TableScanHint::IndexEq { .. }
+            | TableScanHint::IndexEqRange { .. }
             | TableScanHint::IndexIn { .. }
             | TableScanHint::IndexRange { .. }
                 if !has_rowid =>
@@ -476,6 +486,24 @@ impl<'a> SqliteSqlCatalog<'a> {
                 if let Some(rows) =
                     self.try_index_eq_scan(reader, index_name, values, stored_cids, sparse, meter)?
                 {
+                    return Ok(rows);
+                }
+            }
+            TableScanHint::IndexEqRange { .. } if has_rowid => {
+                let mut rows = Vec::new();
+                let mut mem = ScanMemGuard::new(meter);
+                let done = self.walk_eq_range(reader, hint, stored_cids, meter, &mut |rid, row| {
+                    let values = row.read(sparse)?;
+                    if meter.is_some() {
+                        mem.reserve(estimate_vals_bytes(&values))?;
+                    }
+                    rows.push(ScannedRow {
+                        rowid: Some(rid),
+                        values,
+                    });
+                    Ok(true)
+                })?;
+                if done {
                     return Ok(rows);
                 }
             }
@@ -2622,6 +2650,19 @@ impl SqlCatalog for SqliteSqlCatalog<'_> {
             row.read_into(&mut buf, &cids)?;
             visit(Some(rowid), &buf)
         })
+    }
+
+    fn count_hinted_rows(
+        &self,
+        schema: Option<&str>,
+        _name: &str,
+        hint: &TableScanHint,
+        meter: Option<&dyn Meter>,
+    ) -> SqlResult<Option<u64>> {
+        if !Self::check_schema(schema) {
+            return Ok(None);
+        }
+        self.count_in_index(hint, meter)
     }
 
     fn count_table_rows(

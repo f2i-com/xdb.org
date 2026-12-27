@@ -58,6 +58,10 @@ impl SqliteSqlCatalog<'_> {
         let by_rowid = order.column.is_none() || order.column == info.ipk_column;
         // An indexed range never includes NULL, which sorts below every other value.
         let above_null = Bound::Excluded(SqlValue::Null);
+        let above = |low| match low {
+            &Bound::Unbounded => &above_null,
+            low => low,
+        };
         let (index_name, prefix, low, high) = match hint {
             TableScanHint::FullScan if by_rowid => {
                 self.walk_rowids(reader, (i64::MIN, i64::MAX), order.desc, stored_cids, meter, on_row)?;
@@ -97,13 +101,13 @@ impl SqliteSqlCatalog<'_> {
                 index_name,
                 low,
                 high,
-            } => {
-                let low = match low {
-                    Bound::Unbounded => &above_null,
-                    b => b,
-                };
-                (index_name, &[] as &[SqlValue], low, high)
-            }
+            } => (index_name, &[] as &[SqlValue], above(low), high),
+            TableScanHint::IndexEqRange {
+                index_name,
+                values,
+                low,
+                high,
+            } => (index_name, values.as_slice(), above(low), high),
             TableScanHint::IndexOrder { index_name, .. } => {
                 (index_name, &[] as &[SqlValue], &Bound::Unbounded, &Bound::Unbounded)
             }
@@ -227,6 +231,127 @@ impl SqliteSqlCatalog<'_> {
             .map_err(map_sqlite_err)?;
         }
         Ok(true)
+    }
+
+    /// Number of index entries `hint` selects, which is the number of rows. `None` if the index
+    /// cannot be used for it.
+    pub(crate) fn count_in_index(
+        &self,
+        hint: &TableScanHint,
+        meter: Option<&dyn Meter>,
+    ) -> SqlResult<Option<u64>> {
+        let unbounded = Bound::Unbounded;
+        let (index_name, prefix, low, high) = match hint {
+            TableScanHint::IndexEq { index_name, values } => {
+                (index_name, values.as_slice(), &unbounded, &unbounded)
+            }
+            TableScanHint::IndexRange {
+                index_name,
+                low,
+                high,
+            } => (index_name, &[] as &[SqlValue], low, high),
+            TableScanHint::IndexEqRange {
+                index_name,
+                values,
+                low,
+                high,
+            } => (index_name, values.as_slice(), low, high),
+            _ => return Ok(None),
+        };
+        let Ok(index) = self.db.index(index_name) else {
+            return Ok(None);
+        };
+        let info = index.info();
+        let n = prefix.len();
+        let has_range = !matches!(hint, TableScanHint::IndexEq { .. });
+        if info.without_rowid_primary_key
+            || info.partial
+            || n + usize::from(has_range) > info.key_count
+        {
+            return Ok(None);
+        }
+        let Ok(key_info) = index.key_info(Some(&self.options.collations)) else {
+            return Ok(None);
+        };
+        // `NULL` is in no range.
+        let above_null = Bound::Excluded(SqlValue::Null);
+        let low = match low {
+            Bound::Unbounded if has_range => &above_null,
+            low => low,
+        };
+        let desc = has_range && info.columns[n].desc;
+        let (first, last) = if desc { (high, low) } else { (low, high) };
+        let mut start = prefix.to_vec();
+        if let Bound::Included(v) | Bound::Excluded(v) = first {
+            start.push(v.clone());
+        }
+        // The last value decides how entries that start with the key compare to it.
+        let (op, rc) = match first {
+            Bound::Excluded(_) => (SeekOp::Gt, -1),
+            _ => (SeekOp::Ge, 1),
+        };
+        let Ok(mut search) = SearchKey::new(key_info.clone(), &start, rc) else {
+            return Ok(None);
+        };
+        let mut entries = index.cursor().map_err(map_sqlite_err)?;
+        let found = if start.is_empty() {
+            entries.next()
+        } else {
+            entries.seek_key(&mut search, op)
+        };
+        if !found.map_err(map_sqlite_err)? {
+            return Ok(Some(0));
+        }
+
+        // Entries up to the end of the range compare as less than this key, or as equal to it.
+        let mut end = prefix.to_vec();
+        if let Bound::Included(v) | Bound::Excluded(v) = last {
+            end.push(v.clone());
+        }
+        let ending = if matches!(last, Bound::Excluded(_)) { 1 } else { -1 };
+        let Ok(mut end_key) = SearchKey::new(key_info, &end, ending) else {
+            return Ok(None);
+        };
+        let count = entries
+            .count_while(|entry| Ok(end.is_empty() || entry.compare(&mut end_key)? < 0))
+            .map_err(map_sqlite_err)?;
+        if let Some(m) = meter {
+            m.charge_steps(1 + count / 64)?;
+        }
+        Ok(Some(count))
+    }
+
+    /// Visit the rows of an [`TableScanHint::IndexEqRange`] in index order. Returns `false`,
+    /// having visited nothing, if the index cannot be used for it.
+    pub(crate) fn walk_eq_range(
+        &self,
+        reader: &TableReader,
+        hint: &TableScanHint,
+        stored_cids: &[usize],
+        meter: Option<&dyn Meter>,
+        on_row: &mut OnRow<'_>,
+    ) -> SqlResult<bool> {
+        let TableScanHint::IndexEqRange {
+            index_name, values, ..
+        } = hint
+        else {
+            return Ok(false);
+        };
+        let Ok(index) = self.db.index(index_name) else {
+            return Ok(false);
+        };
+        let Some(next) = index.info().columns.get(values.len()) else {
+            return Ok(false);
+        };
+        let Ok(column) = usize::try_from(next.cid) else {
+            return Ok(false);
+        };
+        let order = RowOrder {
+            column: Some(column),
+            collation: &next.collation,
+            desc: next.desc,
+        };
+        self.walk_in_order(reader, hint, &order, stored_cids, meter, on_row)
     }
 
     fn walk_rowids(

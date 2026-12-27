@@ -804,12 +804,12 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
             let values = source.iter().map(|r| &r[self.scope.slot(there)]);
             let is_rowid = t.tmeta.has_rowid
                 && (col >= t.tmeta.columns.len() || t.tmeta.ipk_column == Some(col));
-            let (hint, n) = if is_rowid {
+            let (hint, n, found) = if is_rowid {
                 let mut ids: Vec<i64> = values.filter_map(rowid_equal_to).collect();
                 ids.sort_unstable();
                 ids.dedup();
                 let n = ids.len();
-                (TableScanHint::RowidIn { values: ids }, n)
+                (TableScanHint::RowidIn { values: ids }, n, n)
             } else {
                 if col >= t.tmeta.columns.len()
                     || !index_affinity_ok(edge.aff, t.tmeta.columns[col].affinity)
@@ -841,15 +841,29 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
                         values: vals,
                     },
                     n,
+                    n.saturating_mul(self.rows_per_key(leaf, from, idx)),
                 )
             };
+            // Each row found takes a lookup of its own, about as slow as the seek.
             if seek_list_is_cheaper(n, t.estimated_rows)
+                && (n <= 1 || seek_list_is_cheaper(found, t.estimated_rows))
                 && best.as_ref().is_none_or(|(_, prev)| n < *prev)
             {
                 best = Some((hint, n));
             }
         }
         best
+    }
+
+    /// How many rows of `leaf` to expect for each value of an indexed column that is joined to
+    /// table `from`: the usual foreign key has one value for each row there.
+    fn rows_per_key(&self, leaf: usize, from: usize, index: &IndexMeta) -> usize {
+        let rows = |l: usize| self.tables[l].as_ref().and_then(|t| t.estimated_rows);
+        match (rows(leaf), rows(from)) {
+            _ if index.unique && index.key_columns.len() == 1 => 1,
+            (Some(here), Some(there)) => (here / there.max(1)).clamp(1, 1 << 20) as usize,
+            _ => 1,
+        }
     }
 
     fn read_leaf(&mut self, leaf: usize, hint: &TableScanHint) -> SqlResult<()> {

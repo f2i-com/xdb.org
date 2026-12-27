@@ -24,8 +24,8 @@ enum Probe<'a> {
     Prefix(&'a [SqlValue]),
     /// First key column equal to any of these values.
     AnyOf(&'a [SqlValue]),
-    /// First key column within bounds.
-    Range(&'a Bound, &'a Bound),
+    /// Leading key columns equal to these values and the one after them within bounds.
+    Range(&'a [SqlValue], &'a Bound, &'a Bound),
 }
 
 /// Row plus its primary key (left empty unless the caller has to merge several scans).
@@ -106,7 +106,13 @@ impl SqliteSqlCatalog<'_> {
                 index_name,
                 low,
                 high,
-            } => (index_name, Probe::Range(low, high)),
+            } => (index_name, Probe::Range(&[], low, high)),
+            TableScanHint::IndexEqRange {
+                index_name,
+                values,
+                low,
+                high,
+            } => (index_name, Probe::Range(values, low, high)),
             _ => return Ok(None),
         };
         let info = reader.info();
@@ -160,19 +166,49 @@ impl SqliteSqlCatalog<'_> {
             KeyCursor::Index(Box::new(r.cursor().map_err(map_sqlite_err)?))
         };
 
+        // Where a secondary index has each of the wanted columns, if it has them all: then the
+        // entries are enough.
+        let covered: Option<Vec<usize>> = stored_cids
+            .iter()
+            .map(|&cid| {
+                idx.columns
+                    .iter()
+                    .position(|c| usize::try_from(c.cid) == Ok(cid))
+            })
+            .collect::<Option<_>>()
+            .filter(|_| !is_pk);
         let pk_real = real_key_columns(reader, pk);
         let mut mem = ScanMemGuard::new(meter);
         let mut out: Vec<KeyedRow> = Vec::new();
         let mut emit = |cur: &mut KeyCursor| -> SqlResult<()> {
             let mut pk_vals = Vec::new();
-            if want_keys || !is_pk {
+            if want_keys || (!is_pk && covered.is_none()) {
                 for &slot in &pk_slots {
                     pk_vals.push(cur.key(slot).map_err(map_sqlite_err)?);
                 }
             }
-            let row_cur = match cur {
-                KeyCursor::Table(c, _) => c,
-                KeyCursor::Index(_) => {
+            let row_cur = match (cur, &covered) {
+                (KeyCursor::Table(c, _), _) => c,
+                (KeyCursor::Index(entry), Some(places)) => {
+                    let mut values = match sparse {
+                        Some((width, _)) => vec![SqlValue::Null; width],
+                        None => vec![SqlValue::Null; places.len()],
+                    };
+                    for (i, (&place, &cid)) in places.iter().zip(stored_cids).enumerate() {
+                        let at = if sparse.is_some() { cid } else { i };
+                        values[at] = entry.value(place).map_err(map_sqlite_err)?;
+                    }
+                    if meter.is_some() {
+                        mem.reserve(estimate_vals_bytes(&values))?;
+                    }
+                    let row = ScannedRow {
+                        rowid: None,
+                        values,
+                    };
+                    out.push((pk_vals, row));
+                    return Ok(());
+                }
+                (KeyCursor::Index(_), None) => {
                     let mut key =
                         SearchKey::new(pk_info.clone(), &pk_vals, 1).map_err(map_sqlite_err)?;
                     if !rows_cur
@@ -234,8 +270,10 @@ impl SqliteSqlCatalog<'_> {
                     }
                 }
             }
-            Probe::Range(low, high) => {
-                if !visit_range(&mut cur, &key_info, low, high, meter, &mut emit)? {
+            Probe::Range(prefix, low, high) => {
+                if prefix.len() >= idx.key_count
+                    || !visit_range(&mut cur, &key_info, prefix, low, high, meter, &mut emit)?
+                {
                     return Ok(None);
                 }
             }
@@ -345,34 +383,46 @@ fn visit_prefix(
     Ok(true)
 }
 
-/// Visit entries whose first column lies within the bounds; `NULL` never does.
+/// Visit entries whose leading columns equal `prefix` and whose next one lies within the bounds;
+/// `NULL` never does.
 fn visit_range(
     cur: &mut KeyCursor,
     info: &KeyInfo,
+    prefix: &[SqlValue],
     low: &Bound,
     high: &Bound,
     meter: Option<&dyn Meter>,
     emit: &mut dyn FnMut(&mut KeyCursor) -> SqlResult<()>,
 ) -> SqlResult<bool> {
-    let desc = info.desc.first().copied().unwrap_or(false);
+    let n = prefix.len();
+    let desc = info.desc.get(n).copied().unwrap_or(false);
     let (start, stop) = if desc { (high, low) } else { (low, high) };
-    let mut valid = match start {
-        Bound::Unbounded => cur.next().map_err(map_sqlite_err)?,
-        Bound::Included(v) | Bound::Excluded(v) => {
-            let (rc, op) = if matches!(start, Bound::Included(_)) {
-                (1, SeekOp::Ge)
-            } else {
-                (-1, SeekOp::Gt)
-            };
-            let Ok(mut key) = SearchKey::new(info.clone(), std::slice::from_ref(v), rc) else {
-                return Ok(false);
-            };
-            cur.seek(&mut key, op).map_err(map_sqlite_err)?
-        }
+    let mut start_key = prefix.to_vec();
+    if let Bound::Included(v) | Bound::Excluded(v) = start {
+        start_key.push(v.clone());
+    }
+    let mut valid = if start_key.is_empty() {
+        cur.next().map_err(map_sqlite_err)?
+    } else {
+        let (rc, op) = if matches!(start, Bound::Excluded(_)) {
+            (-1, SeekOp::Gt)
+        } else {
+            (1, SeekOp::Ge)
+        };
+        let Ok(mut key) = SearchKey::new(info.clone(), &start_key, rc) else {
+            return Ok(false);
+        };
+        cur.seek(&mut key, op).map_err(map_sqlite_err)?
     };
     while valid {
         charge(meter)?;
-        let k0 = cur.key(0).map_err(map_sqlite_err)?;
+        for (k, want) in prefix.iter().enumerate() {
+            let got = cur.key(k).map_err(map_sqlite_err)?;
+            if compare_key(info, k, &got, want) != Ordering::Equal {
+                return Ok(true);
+            }
+        }
+        let k0 = cur.key(n).map_err(map_sqlite_err)?;
         if k0.is_null() {
             // `NULL` sorts first, so in a descending index nothing after it can match.
             if desc {
@@ -380,7 +430,7 @@ fn visit_range(
             }
         } else {
             let past = |v: &SqlValue| {
-                let o = compare_key(info, 0, &k0, v);
+                let o = compare_key(info, n, &k0, v);
                 if desc {
                     o.reverse()
                 } else {

@@ -108,6 +108,14 @@ pub enum TableScanHint {
         low: Bound,
         high: Bound,
     },
+    /// Equality with the leading key values of an index and a range of the key column after them.
+    /// Like [`Self::IndexRange`], it never includes `NULL`.
+    IndexEqRange {
+        index_name: String,
+        values: Vec<SqlValue>,
+        low: Bound,
+        high: Bound,
+    },
     /// Secondary index IN lookup on the leading key column (`col IN (?, ?, ...)`).
     IndexIn {
         index_name: String,
@@ -263,6 +271,18 @@ pub trait SqlCatalog {
         _visit: &mut dyn FnMut(Option<i64>, &[SqlValue]) -> SqlResult<bool>,
     ) -> SqlResult<bool> {
         Ok(false)
+    }
+
+    /// Number of rows of an `IndexEq`, `IndexRange` or `IndexEqRange`. `None` if storage would
+    /// have to visit them for that.
+    fn count_hinted_rows(
+        &self,
+        _schema: Option<&str>,
+        _name: &str,
+        _hint: &TableScanHint,
+        _meter: Option<&dyn Meter>,
+    ) -> SqlResult<Option<u64>> {
+        Ok(None)
     }
 
     /// Optional fast path for `SELECT count(*) FROM table` without decoding row payloads.

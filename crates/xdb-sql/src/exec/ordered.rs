@@ -135,6 +135,11 @@ pub(super) fn hint_in_order(
         TableScanHint::IndexRange { index_name, .. } => named(index_name)
             .is_some_and(|ix| sorts(ix, 0))
             .then(|| hint.clone()),
+        TableScanHint::IndexEqRange {
+            index_name, values, ..
+        } => named(index_name)
+            .is_some_and(|ix| sorts(ix, values.len()))
+            .then(|| hint.clone()),
         TableScanHint::IndexEq { index_name, values }
         | TableScanHint::IndexIn { index_name, values } => {
             let n = values.len();

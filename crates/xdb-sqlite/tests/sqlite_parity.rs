@@ -2798,6 +2798,361 @@ fn on_may_mention_tables_joined_later() {
     check(&setup, &cases, None);
 }
 
+/// Equality with the first columns of an index and a range on the next one, read or only counted.
+#[test]
+fn index_ranges_after_equal_keys_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE p(id INTEGER PRIMARY KEY, st TEXT COLLATE NOCASE, n INT, r REAL, u)"#,
+        r#"CREATE INDEX p_st_n ON p(st, n)"#,
+        r#"CREATE INDEX p_n_r ON p(n, r DESC)"#,
+        r#"CREATE INDEX p_u ON p(u, st COLLATE BINARY, n)"#,
+        r#"CREATE INDEX p_some ON p(r) WHERE n > 3"#,
+        r#"CREATE TABLE w(a INT, b TEXT, c REAL, d, PRIMARY KEY(a, b)) WITHOUT ROWID"#,
+        r#"CREATE INDEX w_c ON w(c, d)"#,
+        r#"CREATE INDEX w_b ON w(b, c DESC)"#,
+        r#"CREATE INDEX w_twice ON w(d, d DESC, a)"#,
+        r#"WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 900) INSERT INTO p SELECT i, CASE i % 5 WHEN 0 THEN 'new' WHEN 1 THEN 'New' WHEN 2 THEN NULL ELSE 'old' END, nullif(i * 7 % 23, 4), i % 11 / 2.0, CASE i % 4 WHEN 0 THEN i % 3 WHEN 1 THEN 't' || (i % 3) WHEN 2 THEN NULL ELSE x'61' END FROM c"#,
+        r#"INSERT INTO w SELECT id % 40, 'b' || (id % 27), r, n FROM p WHERE id < 300 GROUP BY id % 40, id % 27"#,
+    ];
+    let cases = [
+        (r#"SELECT count(*) FROM p WHERE st = 'NEW'"#, r#"360"#),
+        (
+            r#"SELECT count(*) FROM p WHERE st = 'new' AND n < 9"#,
+            r#"125"#,
+        ),
+        (
+            r#"SELECT count(*) FROM p WHERE st = 'new' AND n BETWEEN 3 AND 9"#,
+            r#"94"#,
+        ),
+        (
+            r#"SELECT count(*) FROM p WHERE st = 'new' AND n > 3 AND n <= 3.5"#,
+            r#"0"#,
+        ),
+        (
+            r#"SELECT count(*) FROM p WHERE st = 'new' AND n > 22"#,
+            r#"0"#,
+        ),
+        (r#"SELECT count(*) FROM p WHERE n = 5 AND r > 1"#, r#"30"#),
+        (
+            r#"SELECT count(*) FROM p WHERE n = 5 AND r >= 1.5 AND r < 4"#,
+            r#"19"#,
+        ),
+        (r#"SELECT count(*) FROM p WHERE n = 5 AND r < NULL"#, r#"0"#),
+        (r#"SELECT count(*) FROM p WHERE n < 6"#, r#"195"#),
+        (r#"SELECT count(*) FROM p WHERE n >= '6'"#, r#"666"#),
+        (r#"SELECT count(*) FROM p WHERE n < 'x'"#, r#"861"#),
+        (r#"SELECT count(*) FROM p WHERE 7 >= n AND n > 2"#, r#"157"#),
+        (r#"SELECT count(*) FROM p WHERE u = 1"#, r#"75"#),
+        (r#"SELECT count(*) FROM p WHERE u > 1"#, r#"525"#),
+        (r#"SELECT count(*) FROM p WHERE u < x'61'"#, r#"450"#),
+        (
+            r#"SELECT count(*) FROM p WHERE u = 't1' AND st = 'new'"#,
+            r#"30"#,
+        ),
+        (
+            r#"SELECT count(*) FROM p WHERE u = 't1' AND st = 'new' COLLATE BINARY AND n > 4"#,
+            r#"12"#,
+        ),
+        (r#"SELECT count(*) FROM p WHERE r > 2 AND n > 3"#, r#"387"#),
+        (
+            r#"SELECT count(*) FROM p WHERE st = 'new' AND n < 9 AND r > 2"#,
+            r#"67"#,
+        ),
+        (
+            r#"SELECT count(*) FROM p WHERE st = 'new' AND st = 'old'"#,
+            r#"0"#,
+        ),
+        (r#"SELECT count(*) FROM w WHERE d = 5 AND a = 3"#, r#"0"#),
+        (r#"SELECT count(*) FROM w WHERE d = 5 AND d IS 6"#, r#"0"#),
+        (r#"SELECT count(*) FROM w WHERE d = 5 AND d > 6"#, r#"0"#),
+        (
+            r#"SELECT id, n FROM p WHERE st = 'new' AND n < 3 ORDER BY id LIMIT 12"#,
+            r#"10,1; 20,2; 46,0; 56,1; 66,2; 115,0; 125,1; 135,2; 161,0; 171,1; 181,2; 230,0"#,
+        ),
+        (
+            r#"SELECT id, n, st FROM p WHERE st = 'new' AND n > 8 ORDER BY n DESC, id LIMIT 6"#,
+            r#"36,22,'New'; 105,22,'new'; 151,22,'New'; 220,22,'new'; 266,22,'New'; 335,22,'new'"#,
+        ),
+        (
+            r#"SELECT id, r FROM p WHERE n = 5 AND r < 3 ORDER BY r, id LIMIT 6 OFFSET 3"#,
+            r#"188,0.5; 441,0.5; 694,0.5; 211,1.0; 464,1.0; 717,1.0"#,
+        ),
+        (
+            r#"SELECT min(r), max(r), count(r) FROM p WHERE n = 5 AND r > 0.5"#,
+            r#"1.0,5.0,33"#,
+        ),
+        (
+            r#"SELECT p.id, q.id FROM p JOIN p q ON q.st = p.st AND q.n > 21 WHERE p.id < 5 ORDER BY 1, 2"#,
+            r#"1,36; 1,105; 1,151; 1,220; 1,266; 1,335; 1,381; 1,450; 1,496; 1,565; 1,611; 1,680; 1,726; 1,795; 1,841; 3,13; 3,59; 3,128; 3,174; 3,243; 3,289; 3,358; 3,404; 3,473; 3,519; 3,588; 3,634; 3,703; 3,749; 3,818; 3,864; 4,13; 4,59; 4,128; 4,174; 4,243; 4,289; 4,358; 4,404; 4,473; 4,519; 4,588; 4,634; 4,703; 4,749; 4,818; 4,864"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(*) FROM p q WHERE q.st = p.st AND q.n < 4) FROM p WHERE id < 8 ORDER BY id"#,
+            r#"1,63; 2,0; 3,63; 4,63; 5,63; 6,63; 7,0"#,
+        ),
+        (
+            r#"SELECT a, b, c, typeof(c) FROM w WHERE c = 2 ORDER BY a, b"#,
+            r#"1,'b0',2.0,'real'; 2,'b13',2.0,'real'; 4,'b4',2.0,'real'; 5,'b17',2.0,'real'; 6,'b3',2.0,'real'; 8,'b21',2.0,'real'; 9,'b7',2.0,'real'; 10,'b20',2.0,'real'; 12,'b11',2.0,'real'; 13,'b24',2.0,'real'; 15,'b15',2.0,'real'; 16,'b1',2.0,'real'; 17,'b14',2.0,'real'; 19,'b5',2.0,'real'; 20,'b18',2.0,'real'; 23,'b22',2.0,'real'; 24,'b8',2.0,'real'; 26,'b26',2.0,'real'; 27,'b12',2.0,'real'; 28,'b25',2.0,'real'; 30,'b16',2.0,'real'; 31,'b2',2.0,'real'; 34,'b6',2.0,'real'; 35,'b19',2.0,'real'; 37,'b10',2.0,'real'; 38,'b23',2.0,'real'; 39,'b9',2.0,'real'"#,
+        ),
+        (
+            r#"SELECT a, b FROM w WHERE b = 'b3' ORDER BY a"#,
+            r#"3,'b3'; 4,'b3'; 5,'b3'; 6,'b3'; 17,'b3'; 18,'b3'; 19,'b3'; 30,'b3'; 31,'b3'; 32,'b3'; 33,'b3'"#,
+        ),
+        (
+            r#"SELECT a, c FROM w WHERE b = 'b3' AND c > 1 ORDER BY a"#,
+            r#"3,1.5; 4,3.5; 6,2.0; 18,3.0; 19,5.0; 30,4.0; 32,2.5; 33,4.5"#,
+        ),
+        (
+            r#"SELECT a, d FROM w WHERE b = 'b3' AND c BETWEEN 1 AND 3 ORDER BY a"#,
+            r#"3,21; 6,20; 17,8; 18,0; 32,10"#,
+        ),
+        (r#"SELECT count(*) FROM w WHERE b = 'b3' AND c < 3"#, r#"6"#),
+        (
+            r#"SELECT count(*), max(d) FROM w WHERE c = 2 AND d > 5"#,
+            r#"20,22"#,
+        ),
+        (
+            r#"SELECT count(*) FROM w WHERE a = 3 AND b >= 'b2'"#,
+            r#"2"#,
+        ),
+        (
+            r#"UPDATE p SET n = 30, r = r + 1 WHERE st = 'new' AND n > 15"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT count(*), sum(r) FROM p WHERE n = 30"#,
+            r#"0,NULL"#,
+        ),
+        (
+            r#"UPDATE p SET n = n + 1 WHERE st = 'new' AND n >= 5 AND n < 12"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT count(*), sum(n) FROM p WHERE st = 'new' AND n < 13"#,
+            r#"187,1152"#,
+        ),
+        (r#"DELETE FROM p WHERE st = 'old' AND n > 2"#, r#""#),
+        (
+            r#"SELECT count(*), sum(id) FROM p WHERE st = 'old'"#,
+            r#"360,162360"#,
+        ),
+        (r#"DELETE FROM w WHERE b = 'b3' AND c > 1"#, r#""#),
+        (r#"SELECT count(*), sum(a) FROM w"#, r#"299,5650"#),
+        (r#"PRAGMA integrity_check"#, r#"'ok'"#),
+    ];
+    check(&setup, &cases, None);
+}
+
+/// `LIKE` and `GLOB` patterns and expressions without columns, which are worked out once per query.
+#[test]
+fn patterns_and_constant_expressions_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE t(id INTEGER PRIMARY KEY, x, y TEXT)"#,
+        r#"INSERT INTO t(x, y) VALUES('abc','%'),('ABC','a%'),('a%c','_b_'),('a_c','a\%c'),('',''),(NULL,NULL),(12.5,'1%'),(120,'%2%'),(x'616263','ab'),('Äbc','ä%'),('xabcabcx','%abc%x'),('a[b','a[[]b'),('ab' || char(10) || 'c','a%c'),('aXbXc','a%b%c')"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT id FROM t WHERE x LIKE 'abc' ORDER BY id"#,
+            r#"1; 2; 9"#,
+        ),
+        (
+            r#"SELECT id FROM t WHERE x LIKE 'a%' ORDER BY id"#,
+            r#"1; 2; 3; 4; 9; 12; 13; 14"#,
+        ),
+        (
+            r#"SELECT id FROM t WHERE x LIKE '%c' ORDER BY id"#,
+            r#"1; 2; 3; 4; 9; 10; 13; 14"#,
+        ),
+        (
+            r#"SELECT id FROM t WHERE x LIKE '%B%' ORDER BY id"#,
+            r#"1; 2; 9; 10; 11; 12; 13; 14"#,
+        ),
+        (
+            r#"SELECT id FROM t WHERE x LIKE '%' ORDER BY id"#,
+            r#"1; 2; 3; 4; 5; 7; 8; 9; 10; 11; 12; 13; 14"#,
+        ),
+        (
+            r#"SELECT id FROM t WHERE x NOT LIKE '%b%' ORDER BY id"#,
+            r#"3; 4; 5; 7; 8"#,
+        ),
+        (
+            r#"SELECT id FROM t WHERE x LIKE '_b_' ORDER BY id"#,
+            r#"1; 2; 9; 10"#,
+        ),
+        (
+            r#"SELECT id FROM t WHERE x LIKE '%_b%c' ORDER BY id"#,
+            r#"1; 2; 9; 10; 13; 14"#,
+        ),
+        (r#"SELECT id FROM t WHERE x LIKE '' ORDER BY id"#, r#"5"#),
+        (
+            r#"SELECT id FROM t WHERE x LIKE 'a\%c' ESCAPE '\' ORDER BY id"#,
+            r#"3"#,
+        ),
+        (
+            r#"SELECT id FROM t WHERE x LIKE '%\_%' ESCAPE '\' ORDER BY id"#,
+            r#"4"#,
+        ),
+        (
+            r#"SELECT id FROM t WHERE x LIKE 'ab' ESCAPE 'xy'"#,
+            r#"error: ESCAPE expression must be a single character"#,
+        ),
+        (r#"SELECT id FROM t WHERE x LIKE NULL"#, r#""#),
+        (
+            r#"SELECT id FROM t WHERE x LIKE '1%' ORDER BY id"#,
+            r#"7; 8"#,
+        ),
+        (
+            r#"SELECT id FROM t WHERE x LIKE '%abc%x' ORDER BY id"#,
+            r#"11"#,
+        ),
+        (r#"SELECT id FROM t WHERE x LIKE 'ä%' ORDER BY id"#, r#""#),
+        (
+            r#"SELECT id FROM t WHERE x LIKE '_bc' ORDER BY id"#,
+            r#"1; 2; 9; 10"#,
+        ),
+        (
+            r#"SELECT id FROM t WHERE x GLOB 'a*' ORDER BY id"#,
+            r#"1; 3; 4; 9; 12; 13; 14"#,
+        ),
+        (
+            r#"SELECT id FROM t WHERE x GLOB '*[bB]*' ORDER BY id"#,
+            r#"1; 2; 9; 10; 11; 12; 13; 14"#,
+        ),
+        (
+            r#"SELECT id FROM t WHERE x GLOB 'a[[]b' ORDER BY id"#,
+            r#"12"#,
+        ),
+        (
+            r#"SELECT id FROM t WHERE x GLOB '?b[a-c]' ORDER BY id"#,
+            r#"1; 9; 10"#,
+        ),
+        (
+            r#"SELECT id FROM t WHERE x NOT GLOB '*c' ORDER BY id"#,
+            r#"2; 5; 7; 8; 11; 12"#,
+        ),
+        (
+            r#"SELECT id FROM t WHERE x GLOB '*a*c*' ORDER BY id"#,
+            r#"1; 3; 4; 9; 11; 13; 14"#,
+        ),
+        (
+            r#"SELECT id, x LIKE y, y LIKE x, x GLOB y FROM t ORDER BY id"#,
+            r#"1,1,0,0; 2,1,0,0; 3,0,0,0; 4,0,0,0; 5,1,1,1; 6,NULL,NULL,NULL; 7,1,0,0; 8,1,0,0; 9,0,0,0; 10,0,0,0; 11,1,0,0; 12,0,0,1; 13,1,0,0; 14,1,0,0"#,
+        ),
+        (
+            r#"SELECT id, x LIKE 'a' || '%', x LIKE lower('ABC') FROM t ORDER BY id"#,
+            r#"1,1,1; 2,1,1; 3,1,0; 4,1,0; 5,0,0; 6,NULL,NULL; 7,0,0; 8,0,0; 9,1,1; 10,0,0; 11,0,0; 12,1,0; 13,1,0; 14,1,0"#,
+        ),
+        (
+            r#"SELECT id FROM t WHERE id > 2 + 3 * 2 - 1 ORDER BY id"#,
+            r#"8; 9; 10; 11; 12; 13; 14"#,
+        ),
+        (
+            r#"SELECT id FROM t WHERE id = abs(-4) OR id = length('abc') ORDER BY id"#,
+            r#"3; 4"#,
+        ),
+        (
+            r#"SELECT id FROM t WHERE x = lower('A') || upper('bc') || '' ORDER BY id"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT id FROM t WHERE x = 'AB' || 'C' ORDER BY id"#,
+            r#"2"#,
+        ),
+        (
+            r#"SELECT id, coalesce(NULL, 2) + id, round(2.5) || y FROM t WHERE id < 4 ORDER BY id"#,
+            r#"1,3,'3.0%'; 2,4,'3.0a%'; 3,5,'3.0_b_'"#,
+        ),
+        (
+            r#"SELECT id FROM t WHERE id < 3 AND abs(-9223372036854775807 - 1) > 0"#,
+            r#"error: integer overflow"#,
+        ),
+        (
+            r#"SELECT count(*) FROM t WHERE id / 0 IS NULL AND 1 / 0 IS NULL"#,
+            r#"14"#,
+        ),
+        (
+            r#"SELECT id, CASE WHEN id > 100 THEN abs(-9223372036854775807 - 1) ELSE id END FROM t WHERE id < 3 ORDER BY id"#,
+            r#"1,1; 2,2"#,
+        ),
+        (
+            r#"SELECT id FROM t WHERE x COLLATE NOCASE = 'a' || 'BC' ORDER BY id"#,
+            r#"1; 2"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
+/// `LIMIT 0` only asks for the columns: names are checked, but nothing is computed.
+#[test]
+fn limit_zero_runs_nothing() {
+    let setup = [
+        r#"CREATE TABLE t(a INT, b TEXT)"#,
+        r#"INSERT INTO t VALUES(1,'x'),(2,'y')"#,
+    ];
+    let cases = [
+        (r#"SELECT a, b FROM t LIMIT 0"#, r#""#),
+        (r#"SELECT json('x') LIMIT 0"#, r#""#),
+        (r#"SELECT a FROM t LIMIT 0 OFFSET 'x'"#, r#""#),
+        (
+            r#"SELECT a FROM t UNION SELECT json(b) FROM t LIMIT 0"#,
+            r#""#,
+        ),
+        (r#"SELECT sum(a) FROM t WHERE json(b) LIMIT 0"#, r#""#),
+        (r#"SELECT a FROM t GROUP BY json(b) LIMIT 0"#, r#""#),
+        (
+            r#"SELECT row_number() OVER () FROM t WHERE json(b) LIMIT 0"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT count(*), quote(max(a)) FROM (SELECT a FROM t WHERE json(b) LIMIT 0)"#,
+            r#"0,'NULL'"#,
+        ),
+        (
+            r#"SELECT a, (SELECT json(b) LIMIT 0), EXISTS (SELECT json(t.b) LIMIT 0) FROM t ORDER BY a"#,
+            r#"1,NULL,0; 2,NULL,0"#,
+        ),
+        (
+            r#"WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c) SELECT i FROM c LIMIT 0"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT nope FROM t LIMIT 0"#,
+            r#"error: no such column: nope"#,
+        ),
+        (
+            r#"SELECT a FROM nope LIMIT 0"#,
+            r#"error: no such table: nope"#,
+        ),
+        (
+            r#"SELECT a FROM t ORDER BY nope LIMIT 0"#,
+            r#"error: no such column: nope"#,
+        ),
+        (
+            r#"SELECT a FROM t LIMIT 0 OFFSET nope"#,
+            r#"error: no such column: nope"#,
+        ),
+        (
+            r#"SELECT a FROM t UNION SELECT a, b FROM t LIMIT 0"#,
+            r#"error: SELECTs to the left and right of UNION do not have the same number of result columns"#,
+        ),
+        (
+            r#"SELECT sum(a, b) FROM t LIMIT 0"#,
+            r#"error: wrong number of arguments to function sum()"#,
+        ),
+        (
+            r#"SELECT a FROM t LIMIT NULL"#,
+            r#"error: datatype mismatch"#,
+        ),
+        (r#"SELECT a FROM t LIMIT -1"#, r#"1; 2"#),
+        (
+            r#"SELECT json(b) FROM t LIMIT 1"#,
+            r#"error: malformed JSON"#,
+        ),
+        (r#"INSERT INTO t SELECT a, json(b) FROM t LIMIT 0"#, r#""#),
+        (r#"SELECT count(*) FROM t"#, r#"2"#),
+    ];
+    check(&setup, &cases, None);
+}
+
 /// Steps charged by `sql` on a database of 2,000 users and 6,000 posts.
 fn steps_for(sql: &str) -> u64 {
     let meter = Arc::new(BudgetMeter::new(ResourceLimits::default()));
@@ -2957,11 +3312,18 @@ fn rows_can_grow_on_pages_with_many_holes() {
         }
         let left = 900 - holes;
         assert_eq!(
-            run(&mut conn, "SELECT count(*), sum(v = 'abcde'), sum(v = 'abc') FROM t"),
+            run(
+                &mut conn,
+                "SELECT count(*), sum(v = 'abcde'), sum(v = 'abc') FROM t"
+            ),
             format!("{left},46,{}", left - 46),
             "{holes} holes"
         );
-        assert_eq!(run(&mut conn, "PRAGMA integrity_check"), "'ok'", "{holes} holes");
+        assert_eq!(
+            run(&mut conn, "PRAGMA integrity_check"),
+            "'ok'",
+            "{holes} holes"
+        );
     }
 }
 

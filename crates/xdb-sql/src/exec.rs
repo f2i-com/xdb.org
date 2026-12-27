@@ -411,11 +411,29 @@ impl<'a> QueryExec<'a> {
                 "RAISE() may only be used within a trigger-program",
             ));
         }
+        if !self.validate_only && self.wants_no_rows(stmt, outer_scopes) {
+            // Only the columns are of interest. SQLite does not even look at `OFFSET`.
+            let mut checker = self.child_with_ctes(self.ctes.clone()).with_validate_only();
+            checker.query_depth = self.query_depth;
+            let (cols, collations, _) = checker.execute_select_stmt_meta(stmt, outer_scopes)?;
+            return Ok((cols, collations, Vec::new()));
+        }
         if let Some(ref with) = stmt.with {
             let child = self.materialize_with(with, outer_scopes)?;
             return child.execute_select_no_with(stmt, outer_scopes, reader_cap);
         }
         self.execute_select_no_with(stmt, outer_scopes, reader_cap)
+    }
+
+    /// Does the statement end with `LIMIT 0`, or with a parameter that is 0?
+    fn wants_no_rows(&self, stmt: &SelectStmt, outer_scopes: &[EvalScope<'_>]) -> bool {
+        stmt.limit.as_ref().is_some_and(|limit| {
+            matches!(*limit.count, Expr::Number(_) | Expr::Variable(_))
+                && matches!(
+                    eval_limit_int(&limit.count, outer_scopes, &self.make_env()),
+                    Ok(0)
+                )
+        })
     }
 
     /// Run the `SELECT` behind a view or `FROM` subquery whose results are called `names` if that
@@ -1711,24 +1729,38 @@ impl<'a> QueryExec<'a> {
                 })
                 .collect()
         });
-        let mut count = 0i64;
-        let has_meter = self.options.meter.is_some();
-        self.catalog.visit_table(
-            schema,
-            &ft.name.name,
-            &hint,
-            needed_indices.as_deref(),
-            self.options.meter.as_deref(),
-            &mut |_rid, vals| {
-                if has_meter {
+        let meter = self.options.meter.as_deref();
+        let counted = match hint {
+            TableScanHint::IndexEq { .. }
+            | TableScanHint::IndexEqRange { .. }
+            | TableScanHint::IndexRange { .. } => {
+                match self.exact_scan_hint(schema, &tmeta, alias, where_expr, env) {
+                    Some(exact) => {
+                        self.catalog
+                            .count_hinted_rows(schema, &ft.name.name, &exact, meter)?
+                    }
+                    None => None,
+                }
+            }
+            _ => None,
+        };
+        let mut count = counted.map_or(0, |n| i64::try_from(n).unwrap_or(i64::MAX));
+        if counted.is_none() {
+            self.catalog.visit_table(
+                schema,
+                &ft.name.name,
+                &hint,
+                needed_indices.as_deref(),
+                meter,
+                &mut |_rid, vals| {
                     self.charge_steps(1)?;
-                }
-                if pred.eval_row(vals, env)? {
-                    count += 1;
-                }
-                Ok(true)
-            },
-        )?;
+                    if pred.eval_row(vals, env)? {
+                        count += 1;
+                    }
+                    Ok(true)
+                },
+            )?;
+        }
         let output_name = match &re.alias {
             Some(a) => a.name.clone(),
             None => derive_column_name(&re.expr, &re.text),
@@ -4088,6 +4120,7 @@ impl<'a> QueryExec<'a> {
         let ordered;
         let hint = match hint {
             TableScanHint::IndexEq { .. }
+            | TableScanHint::IndexEqRange { .. }
             | TableScanHint::IndexIn { .. }
             | TableScanHint::IndexRange { .. }
                 if table_order =>

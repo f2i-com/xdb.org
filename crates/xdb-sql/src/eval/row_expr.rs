@@ -18,7 +18,7 @@ use super::{
 };
 use crate::errors::SqlResult;
 use crate::functions::{
-    common_scalar, like_values, CompareInfo, ScalarFn, GLOB_INFO, LIKE_CASE_SENSITIVE_INFO,
+    common_scalar, like_values, CompareInfo, LikePattern, ScalarFn, GLOB_INFO, LIKE_CASE_SENSITIVE_INFO,
     LIKE_INFO,
 };
 
@@ -78,6 +78,12 @@ enum Node<'ast, 'env> {
         operands: Box<(Self, Self)>,
         escape: Option<Box<Self>>,
     },
+    /// A string and a constant pattern.
+    LikeConst {
+        not: bool,
+        string: Box<Self>,
+        pattern: Box<LikePattern>,
+    },
     /// `CASE` without an operand, and `iif()`.
     Search {
         /// Conditions and results.
@@ -97,6 +103,8 @@ enum Node<'ast, 'env> {
 
 struct Call<'ast, 'env> {
     name: String,
+    /// Registered by the application.
+    is_custom: bool,
     /// `None` to go by the name.
     function: Option<ScalarFn>,
     collation: Option<&'env Collation>,
@@ -209,6 +217,14 @@ impl<'ast, 'env> RowExpr<'ast, 'env> {
             });
         }
         Self(compiler.branch(expr, 0))
+    }
+
+    /// The value, if it does not depend on any row.
+    pub(crate) fn into_constant(self) -> Option<SqlValue> {
+        match self.0.node {
+            Node::Const(v) => Some(v),
+            _ => None,
+        }
     }
 
     pub(crate) fn eval_tagged(
@@ -383,6 +399,15 @@ impl<'env> Node<'_, 'env> {
                     matched
                 })
             }
+            Self::LikeConst {
+                not,
+                string,
+                pattern,
+            } => {
+                let string = string.value(scopes, env)?;
+                let matched = pattern.matches(&string, &env.fn_ctx)?;
+                plain(truth(matched.map(|m| m != *not)))
+            }
             Self::Search { whens, otherwise } => {
                 for (when, then) in whens {
                     if when.is_true(scopes, env)? {
@@ -429,6 +454,19 @@ impl<'env> Node<'_, 'env> {
 }
 
 impl<'env> Call<'_, 'env> {
+    /// Does it give the same result for the same arguments throughout a statement? (`'now'` does.)
+    fn is_repeatable(&self) -> bool {
+        self.function.is_some()
+            || (!self.is_custom
+                && matches!(
+                    self.name.to_ascii_lowercase().as_str(),
+                    "date" | "time" | "datetime" | "julianday" | "unixepoch" | "strftime"
+                        | "timediff" | "round" | "hex" | "unhex" | "char" | "unicode" | "quote"
+                        | "printf" | "format" | "ltrim" | "rtrim" | "concat" | "concat_ws"
+                        | "sign"
+                ))
+    }
+
     fn eval(&self, scopes: &[EvalScope<'_>], env: &EvalEnv<'env>) -> SqlResult<(SqlValue, bool)> {
         if let [arg] = self.args.as_slice() {
             let (v, is_json) = arg.eval(scopes, env)?;
@@ -504,10 +542,32 @@ impl<'e, 'ast, 'env> Compiler<'_, 'e, 'ast, 'env> {
         match compiled {
             Some(node) => {
                 *steps += own;
-                node
+                self.folded(node)
             }
             None => self.interpret(expr, depth),
         }
+    }
+
+    /// Compute an operation on constants now, unless it fails or yields JSON.
+    fn folded(&self, node: Node<'ast, 'env>) -> Node<'ast, 'env> {
+        let constant = |n: &Node<'_, '_>| matches!(n, Node::Const(_));
+        let ready = match &node {
+            Node::Unary(_, operand) | Node::Cast(_, operand) => constant(operand),
+            Node::Binary(_, operands) | Node::Compare(_, _, operands) => {
+                constant(&operands.0) && constant(&operands.1)
+            }
+            Node::Call(call) => call.is_repeatable() && call.args.iter().all(constant),
+            _ => false,
+        };
+        let value = if ready {
+            node.eval(&[], self.env)
+                .ok()
+                .filter(|(_, is_json)| !is_json)
+                .map(|(v, _)| v.into_owned())
+        } else {
+            None
+        };
+        value.map_or(node, Node::Const)
     }
 
     /// `None` if [`eval_expr_tagged`] has to evaluate `expr`, be it to report an error. `depth` is
@@ -582,11 +642,26 @@ impl<'e, 'ast, 'env> Compiler<'_, 'e, 'ast, 'env> {
                     LikeOperator::Glob if escape.is_none() => GLOB_INFO,
                     _ => return None,
                 };
-                Node::Like {
-                    not: *not,
-                    info,
-                    operands: self.pair(left, right, depth, steps),
-                    escape: escape.as_deref().map(|e| self.boxed(e, depth, steps)),
+                let string = self.boxed(left, depth, steps);
+                let pattern = self.node(right, depth, steps);
+                let escape = escape.as_deref().map(|e| self.node(e, depth, steps));
+                match (pattern, escape) {
+                    (Node::Const(pattern), None) => Node::LikeConst {
+                        not: *not,
+                        string,
+                        pattern: Box::new(LikePattern::new(pattern, None, info)),
+                    },
+                    (Node::Const(pattern), Some(Node::Const(escape))) => Node::LikeConst {
+                        not: *not,
+                        string,
+                        pattern: Box::new(LikePattern::new(pattern, Some(escape), info)),
+                    },
+                    (pattern, escape) => Node::Like {
+                        not: *not,
+                        info,
+                        operands: Box::new((*string, pattern)),
+                        escape: escape.map(Box::new),
+                    },
                 }
             }
             Expr::Case {
@@ -803,6 +878,7 @@ impl<'e, 'ast, 'env> Compiler<'_, 'e, 'ast, 'env> {
             .collect();
         Some(Node::Call(Box::new(Call {
             function: if custom { None } else { common_scalar(&name, n) },
+            is_custom: custom,
             // As written, for errors.
             name: f.name.name.clone(),
             collation,
