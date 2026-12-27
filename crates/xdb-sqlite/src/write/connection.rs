@@ -11390,6 +11390,7 @@ impl SqliteConnection {
             Vec::new()
         };
 
+        let mut changed_indexes: Vec<usize> = Vec::new();
         for (old_rowid, mut old_row, mut new_rowid, mut new_row) in updates {
             // Skip pending updates whose original target row was already deleted by an earlier
             // `OR REPLACE` conflict resolution in this same UPDATE statement.
@@ -11497,7 +11498,11 @@ impl SqliteConnection {
             }
 
             // Preserve original pre-`BEFORE`-trigger row for `AFTER UPDATE` `OLD.*`!
-            let orig_old_row = old_row.clone();
+            let orig_old_row = if dml.has_update_triggers {
+                old_row.clone()
+            } else {
+                Vec::new()
+            };
 
             if dml.has_update_triggers {
                 let mut pre_new = new_row.clone();
@@ -11568,23 +11573,37 @@ impl SqliteConnection {
                 }
             }
 
-            // Fast in-place UPDATE path for rowid tables when rowid did NOT change and NO
-            // secondary index entry changed: skips ALL index delete/re-insert & mini-savepoints!
+            // A row that keeps its rowid is overwritten in place, and only the indexes with
+            // other values than before are updated. Rows that violate a UNIQUE constraint take
+            // the general path below.
             if !table.without_rowid && new_rowid == old_rowid {
-                let mut any_index_changed = false;
-                for ix in &table.indexes {
-                    if ix.without_rowid_primary_key {
-                        continue;
-                    }
+                changed_indexes.clear();
+                for (ix_idx, ix) in table.indexes.iter().enumerate() {
                     if index_may_have_changed(table, ix, old_rowid, &old_row, &new_row, &qopts, &dml)? {
-                        any_index_changed = true;
+                        changed_indexes.push(ix_idx);
+                    }
+                }
+                let mut in_place = true;
+                for &ix_idx in &changed_indexes {
+                    if self.unique_index_has_other_row(
+                        table, &dml, ix_idx, new_rowid, &new_row, &qopts,
+                    )? {
+                        in_place = false;
                         break;
                     }
                 }
-                if !any_index_changed {
+                if in_place {
                     let rid = new_rowid.expect("rowid table has rowid");
                     if fk_outgoing {
                         self.fk_check_child_row(table, &old_row, Some(&set_col_mask), -1, &qopts)?;
+                    }
+                    for &ix_idx in &changed_indexes {
+                        self.delete_index_entry(
+                            table, &dml, ix_idx, old_rowid, &old_row, &qopts,
+                        )?;
+                        self.insert_index_entry(
+                            table, &dml, ix_idx, new_rowid, &new_row, &qopts,
+                        )?;
                     }
                     encode_table_record_into(table, &new_row, enc, fmt, &mut self.record_scratch);
                     table_insert(&mut self.pager, table.root_page, rid, &self.record_scratch, true)?;
@@ -13850,56 +13869,140 @@ impl SqliteConnection {
             table_insert(&mut self.pager, table.root_page, rid, &self.record_scratch, true)?;
         }
 
-        for (ix_idx, ix) in table.indexes.iter().enumerate() {
-            if ix.without_rowid_primary_key {
-                continue;
-            }
-            let ki = dml.index_key_infos[ix_idx]
-                .as_ref()
-                .ok_or_else(|| SqliteError::corrupt("missing KeyInfo for secondary index"))?;
-            if !table.without_rowid
-                && ix.definition.where_clause.is_none()
-                && ix.columns.len() == 2
-                && ix.columns[0].cid >= 0
-                && ix.columns[1].cid == -1
-                && !index_needs_expr_scope(ix)
-            {
-                let rid_val = rowid.map_or(SqlValue::Null, SqlValue::Int);
-                let k0 = &row[ix.columns[0].cid as usize];
-                let refs = [k0, &rid_val];
-                encode_record_refs_into(&refs, enc, fmt, &mut self.record_scratch);
-                let stack_vals = [k0.clone(), rid_val];
-                index_insert_with_values(
-                    &mut self.pager,
-                    ix.root_page,
-                    &stack_vals,
-                    &self.record_scratch,
-                    ki,
-                    true,
-                )?;
-                continue;
-            }
-            if let Some(entry_vals) = build_index_entry_values_fast(
-                table,
-                ix,
-                rowid,
-                row,
-                qopts,
-                &dml.index_expr_scope_cols,
-                &dml.index_where_scope_cols,
-            )? {
-                encode_record_with_format_into(&entry_vals, enc, fmt, &mut self.record_scratch);
-                index_insert_with_values(
-                    &mut self.pager,
-                    ix.root_page,
-                    &entry_vals,
-                    &self.record_scratch,
-                    ki,
-                    true,
-                )?;
-            }
+        for ix_idx in 0..table.indexes.len() {
+            self.insert_index_entry(table, dml, ix_idx, rowid, row, qopts)?;
         }
         Ok(())
+    }
+
+    /// Remove the entry of `row` from index number `ix_idx` of `table`, if it has one.
+    fn delete_index_entry(
+        &mut self,
+        table: &TableInfo,
+        dml: &DmlTableState,
+        ix_idx: usize,
+        rowid: Option<i64>,
+        row: &[SqlValue],
+        qopts: &QueryOptions,
+    ) -> SqliteResult<()> {
+        let ix = &table.indexes[ix_idx];
+        if ix.without_rowid_primary_key {
+            return Ok(());
+        }
+        let ki = dml.index_key_infos[ix_idx]
+            .as_ref()
+            .ok_or_else(|| SqliteError::corrupt("missing KeyInfo for secondary index"))?;
+        if is_plain_single_column_index(table, ix) {
+            let stack_vals = [
+                row[ix.columns[0].cid as usize].clone(),
+                rowid.map_or(SqlValue::Null, SqlValue::Int),
+            ];
+            index_delete(&mut self.pager, ix.root_page, &stack_vals, ki)?;
+        } else if let Some(entry_vals) = build_index_entry_values_fast(
+            table,
+            ix,
+            rowid,
+            row,
+            qopts,
+            &dml.index_expr_scope_cols,
+            &dml.index_where_scope_cols,
+        )? {
+            index_delete(&mut self.pager, ix.root_page, &entry_vals, ki)?;
+        }
+        Ok(())
+    }
+
+    /// Add an entry for `row` to index number `ix_idx` of `table`, if it belongs there.
+    fn insert_index_entry(
+        &mut self,
+        table: &TableInfo,
+        dml: &DmlTableState,
+        ix_idx: usize,
+        rowid: Option<i64>,
+        row: &[SqlValue],
+        qopts: &QueryOptions,
+    ) -> SqliteResult<()> {
+        let ix = &table.indexes[ix_idx];
+        if ix.without_rowid_primary_key {
+            return Ok(());
+        }
+        let enc = self.pager.encoding();
+        let fmt = self.pager.schema_format();
+        let ki = dml.index_key_infos[ix_idx]
+            .as_ref()
+            .ok_or_else(|| SqliteError::corrupt("missing KeyInfo for secondary index"))?;
+        if is_plain_single_column_index(table, ix) {
+            let rid_val = rowid.map_or(SqlValue::Null, SqlValue::Int);
+            let k0 = &row[ix.columns[0].cid as usize];
+            let refs = [k0, &rid_val];
+            encode_record_refs_into(&refs, enc, fmt, &mut self.record_scratch);
+            let stack_vals = [k0.clone(), rid_val];
+            index_insert_with_values(
+                &mut self.pager,
+                ix.root_page,
+                &stack_vals,
+                &self.record_scratch,
+                ki,
+                true,
+            )?;
+        } else if let Some(entry_vals) = build_index_entry_values_fast(
+            table,
+            ix,
+            rowid,
+            row,
+            qopts,
+            &dml.index_expr_scope_cols,
+            &dml.index_where_scope_cols,
+        )? {
+            encode_record_with_format_into(&entry_vals, enc, fmt, &mut self.record_scratch);
+            index_insert_with_values(
+                &mut self.pager,
+                ix.root_page,
+                &entry_vals,
+                &self.record_scratch,
+                ki,
+                true,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Whether another row than `rowid` already has the values of `row` in the UNIQUE index
+    /// number `ix_idx` of a rowid table.
+    fn unique_index_has_other_row(
+        &self,
+        table: &TableInfo,
+        dml: &DmlTableState,
+        ix_idx: usize,
+        rowid: Option<i64>,
+        row: &[SqlValue],
+        qopts: &QueryOptions,
+    ) -> SqliteResult<bool> {
+        let ix = &table.indexes[ix_idx];
+        if !ix.unique {
+            return Ok(false);
+        }
+        let Some(entry_vals) = build_index_entry_values_fast(
+            table,
+            ix,
+            rowid,
+            row,
+            qopts,
+            &dml.index_expr_scope_cols,
+            &dml.index_where_scope_cols,
+        )?
+        else {
+            return Ok(false);
+        };
+        let key_prefix = &entry_vals[..ix.key_count];
+        if prefix_has_null(key_prefix) {
+            return Ok(false);
+        }
+        let ki = dml.index_key_infos[ix_idx]
+            .as_ref()
+            .ok_or_else(|| SqliteError::corrupt("missing KeyInfo for secondary index"))?;
+        let hit = index_contains_prefix(&self.pager, ix.root_page, key_prefix, ki)?;
+        Ok(hit.is_some_and(|entry| entry.last().and_then(SqlValue::as_i64) != rowid))
     }
 
     fn delete_row_and_indexes(
@@ -13910,38 +14013,8 @@ impl SqliteConnection {
         row: &[SqlValue],
         qopts: &QueryOptions,
     ) -> SqliteResult<()> {
-        for (ix_idx, ix) in table.indexes.iter().enumerate() {
-            if ix.without_rowid_primary_key {
-                continue;
-            }
-            let ki = dml.index_key_infos[ix_idx]
-                .as_ref()
-                .ok_or_else(|| SqliteError::corrupt("missing KeyInfo for secondary index"))?;
-            if !table.without_rowid
-                && ix.definition.where_clause.is_none()
-                && ix.columns.len() == 2
-                && ix.columns[0].cid >= 0
-                && ix.columns[1].cid == -1
-                && !index_needs_expr_scope(ix)
-            {
-                let stack_vals = [
-                    row[ix.columns[0].cid as usize].clone(),
-                    rowid.map_or(SqlValue::Null, SqlValue::Int),
-                ];
-                index_delete(&mut self.pager, ix.root_page, &stack_vals, ki)?;
-                continue;
-            }
-            if let Some(entry_vals) = build_index_entry_values_fast(
-                table,
-                ix,
-                rowid,
-                row,
-                qopts,
-                &dml.index_expr_scope_cols,
-                &dml.index_where_scope_cols,
-            )? {
-                index_delete(&mut self.pager, ix.root_page, &entry_vals, ki)?;
-            }
+        for ix_idx in 0..table.indexes.len() {
+            self.delete_index_entry(table, dml, ix_idx, rowid, row, qopts)?;
         }
 
         if table.without_rowid {
@@ -18357,6 +18430,17 @@ fn sql_value_exact_eq(a: &SqlValue, b: &SqlValue) -> bool {
         (SqlValue::Blob(x), SqlValue::Blob(y)) => x == y,
         _ => false,
     }
+}
+
+/// An index on one ordinary column of a rowid table, for all rows.
+#[inline]
+fn is_plain_single_column_index(table: &TableInfo, ix: &IndexInfo) -> bool {
+    !table.without_rowid
+        && ix.definition.where_clause.is_none()
+        && ix.columns.len() == 2
+        && ix.columns[0].cid >= 0
+        && ix.columns[1].cid == -1
+        && !index_needs_expr_scope(ix)
 }
 
 fn index_may_have_changed(

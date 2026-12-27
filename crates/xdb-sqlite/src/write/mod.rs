@@ -5,6 +5,7 @@ pub mod btree;
 pub mod connection;
 pub(crate) mod fast_scans;
 pub(crate) mod fk;
+mod leaf_space;
 mod messages;
 mod nesting;
 pub mod pager;

@@ -2207,6 +2207,233 @@ fn expressions_over_rows_match_sqlite() {
     check(&setup, &cases, None);
 }
 
+/// UPDATE writes only the index entries that change; the pages stay in order.
+#[test]
+fn updates_keep_every_index_right() {
+    let setup = [
+        r#"PRAGMA page_size=512"#,
+        r#"PRAGMA foreign_keys=ON"#,
+        r#"CREATE TABLE t(id INTEGER PRIMARY KEY, slug TEXT UNIQUE, a INT, b, note TEXT COLLATE NOCASE)"#,
+        r#"CREATE INDEX t_a ON t(a)"#,
+        r#"CREATE INDEX t_ab ON t(a DESC, b)"#,
+        r#"CREATE INDEX t_len ON t(length(note))"#,
+        r#"CREATE INDEX t_hot ON t(b) WHERE a > 100"#,
+        r#"CREATE UNIQUE INDEX t_note ON t(note, a)"#,
+        r#"INSERT INTO t WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<300) SELECT i, 's'||i, i%50, i*7%90, 'note '||i FROM c"#,
+        r#"CREATE TABLE tree(id INTEGER PRIMARY KEY, code TEXT UNIQUE, parent TEXT REFERENCES tree(code) ON UPDATE CASCADE)"#,
+        r#"INSERT INTO tree VALUES(1,'a',NULL),(2,'b','a'),(3,'c','c'),(4,'d','b')"#,
+        r#"CREATE TABLE log(msg)"#,
+        r#"CREATE TRIGGER tree_u AFTER UPDATE ON tree BEGIN INSERT INTO log VALUES(old.code||'>'||new.code||':'||ifnull(new.parent,'-')); END"#,
+    ];
+    let cases = [
+        (r#"UPDATE t SET a = a + 1"#, r#""#),
+        (
+            r#"SELECT count(*), sum(a), sum(length(note)), sum(b), (SELECT count(*) FROM t WHERE a > 100), (SELECT group_concat(id) FROM (SELECT id FROM t WHERE length(note) = 9 ORDER BY id)) FROM t"#,
+            r#"300,7350,2292,13200,0,NULL"#,
+        ),
+        (r#"PRAGMA integrity_check"#, r#"'ok'"#),
+        (r#"UPDATE t SET a = a * 1000 WHERE id % 3 = 0"#, r#""#),
+        (
+            r#"SELECT count(*), sum(a), sum(length(note)), sum(b), (SELECT count(*) FROM t WHERE a > 100), (SELECT group_concat(id) FROM (SELECT id FROM t WHERE length(note) = 9 ORDER BY id)) FROM t"#,
+            r#"300,7350,2292,13200,0,NULL"#,
+        ),
+        (r#"PRAGMA integrity_check"#, r#"'ok'"#),
+        (
+            r#"UPDATE t SET note = note || substr('....................', 1, id % 20)"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT count(*), sum(a), sum(length(note)), sum(b), (SELECT count(*) FROM t WHERE a > 100), (SELECT group_concat(id) FROM (SELECT id FROM t WHERE length(note) = 9 ORDER BY id)) FROM t"#,
+            r#"300,7350,2292,13200,0,NULL"#,
+        ),
+        (r#"PRAGMA integrity_check"#, r#"'ok'"#),
+        (
+            r#"UPDATE t SET note = upper(note), b = b || 'x' WHERE id BETWEEN 40 AND 90"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT count(*), sum(a), sum(length(note)), sum(b), (SELECT count(*) FROM t WHERE a > 100), (SELECT group_concat(id) FROM (SELECT id FROM t WHERE length(note) = 9 ORDER BY id)) FROM t"#,
+            r#"300,7350,2292,13200,0,NULL"#,
+        ),
+        (r#"PRAGMA integrity_check"#, r#"'ok'"#),
+        (
+            r#"UPDATE t SET note = 'n' || id, a = 7 WHERE id % 2"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT count(*), sum(a), sum(length(note)), sum(b), (SELECT count(*) FROM t WHERE a > 100), (SELECT group_concat(id) FROM (SELECT id FROM t WHERE length(note) = 9 ORDER BY id)) FROM t"#,
+            r#"300,7350,2292,13200,0,NULL"#,
+        ),
+        (r#"PRAGMA integrity_check"#, r#"'ok'"#),
+        (
+            r#"UPDATE t SET slug = 's2' WHERE id = 1"#,
+            r#"error: UNIQUE constraint failed: t.slug"#,
+        ),
+        (
+            r#"SELECT count(*), sum(a), sum(length(note)), sum(b), (SELECT count(*) FROM t WHERE a > 100), (SELECT group_concat(id) FROM (SELECT id FROM t WHERE length(note) = 9 ORDER BY id)) FROM t"#,
+            r#"300,7350,2292,13200,0,NULL"#,
+        ),
+        (r#"PRAGMA integrity_check"#, r#"'ok'"#),
+        (
+            r#"UPDATE OR IGNORE t SET slug = 's' || (id + 1) WHERE id IN (5, 300)"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT count(*), sum(a), sum(length(note)), sum(b), (SELECT count(*) FROM t WHERE a > 100), (SELECT group_concat(id) FROM (SELECT id FROM t WHERE length(note) = 9 ORDER BY id)) FROM t"#,
+            r#"300,7350,2292,13200,0,NULL"#,
+        ),
+        (r#"PRAGMA integrity_check"#, r#"'ok'"#),
+        (r#"UPDATE OR REPLACE t SET slug = 's9' WHERE id = 8"#, r#""#),
+        (
+            r#"SELECT count(*), sum(a), sum(length(note)), sum(b), (SELECT count(*) FROM t WHERE a > 100), (SELECT group_concat(id) FROM (SELECT id FROM t WHERE length(note) = 9 ORDER BY id)) FROM t"#,
+            r#"300,7350,2292,13200,0,NULL"#,
+        ),
+        (r#"PRAGMA integrity_check"#, r#"'ok'"#),
+        (
+            r#"UPDATE t SET slug = lower(slug), b = NULL WHERE a = 7"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT count(*), sum(a), sum(length(note)), sum(b), (SELECT count(*) FROM t WHERE a > 100), (SELECT group_concat(id) FROM (SELECT id FROM t WHERE length(note) = 9 ORDER BY id)) FROM t"#,
+            r#"300,7350,2292,13200,0,NULL"#,
+        ),
+        (r#"PRAGMA integrity_check"#, r#"'ok'"#),
+        (
+            r#"UPDATE t SET b = (SELECT count(*) FROM t AS x WHERE x.a = t.a) WHERE id < 30"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT count(*), sum(a), sum(length(note)), sum(b), (SELECT count(*) FROM t WHERE a > 100), (SELECT group_concat(id) FROM (SELECT id FROM t WHERE length(note) = 9 ORDER BY id)) FROM t"#,
+            r#"300,7350,2292,13200,0,NULL"#,
+        ),
+        (r#"PRAGMA integrity_check"#, r#"'ok'"#),
+        (r#"DELETE FROM t WHERE id % 4 = 1"#, r#""#),
+        (
+            r#"SELECT count(*), sum(a), sum(length(note)), sum(b), (SELECT count(*) FROM t WHERE a > 100), (SELECT group_concat(id) FROM (SELECT id FROM t WHERE length(note) = 9 ORDER BY id)) FROM t"#,
+            r#"300,7350,2292,13200,0,NULL"#,
+        ),
+        (r#"PRAGMA integrity_check"#, r#"'ok'"#),
+        (
+            r#"INSERT INTO t(slug, a, b, note) WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<300) SELECT 'z'||i, i, i, 'again '||i FROM c WHERE i < 120"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT count(*), sum(a), sum(length(note)), sum(b), (SELECT count(*) FROM t WHERE a > 100), (SELECT group_concat(id) FROM (SELECT id FROM t WHERE length(note) = 9 ORDER BY id)) FROM t"#,
+            r#"300,7350,2292,13200,0,NULL"#,
+        ),
+        (r#"PRAGMA integrity_check"#, r#"'ok'"#),
+        (
+            r#"SELECT id, a FROM t INDEXED BY t_a WHERE a BETWEEN 5 AND 9 ORDER BY id"#,
+            r#"5,5; 6,6; 7,7; 8,8; 9,9; 55,5; 56,6; 57,7; 58,8; 59,9; 105,5; 106,6; 107,7; 108,8; 109,9; 155,5; 156,6; 157,7; 158,8; 159,9; 205,5; 206,6; 207,7; 208,8; 209,9; 255,5; 256,6; 257,7; 258,8; 259,9"#,
+        ),
+        (
+            r#"SELECT id, b FROM t INDEXED BY t_hot WHERE a > 100 AND b > 50 ORDER BY id"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT id FROM t INDEXED BY t_ab WHERE a = 7 ORDER BY id LIMIT 20"#,
+            r#"7; 57; 107; 157; 207; 257"#,
+        ),
+        (r#"UPDATE tree SET code = 'x' WHERE id = 1"#, r#""#),
+        (
+            r#"UPDATE tree SET code = 'k', parent = 'k' WHERE id = 3"#,
+            r#""#,
+        ),
+        (
+            r#"UPDATE tree SET parent = 'zz' WHERE id = 4"#,
+            r#"error: FOREIGN KEY constraint failed"#,
+        ),
+        (r#"UPDATE tree SET code = 'x' WHERE id = 2"#, r#""#),
+        (r#"UPDATE tree SET code = upper(code)"#, r#""#),
+        (
+            r#"SELECT * FROM tree"#,
+            r#"1,'a',NULL; 2,'b','a'; 3,'c','c'; 4,'d','b'"#,
+        ),
+        (r#"SELECT msg FROM log ORDER BY msg"#, r#""#),
+        (r#"PRAGMA integrity_check"#, r#"'ok'"#),
+    ];
+    check(&setup, &cases, None);
+}
+
+/// Conditions of subqueries that compare columns with the row of an enclosing query.
+#[test]
+fn conditions_on_the_outer_row_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE o(id INTEGER PRIMARY KEY, a INT, b TEXT COLLATE NOCASE, c)"#,
+        r#"INSERT INTO o VALUES(1,1,'x',1),(2,2,'Y','2'),(3,NULL,'z',3.0),(4,2,NULL,x'31')"#,
+        r#"CREATE TABLE i(k INT, a, b TEXT)"#,
+        r#"INSERT INTO i VALUES(1,1,'X'),(2,'2','y'),(3,3,'z'),(NULL,2,'Y'),(2,2.0,NULL),(1,NULL,'x')"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT id, (SELECT count(*) FROM i WHERE i.k = o.a) FROM o ORDER BY id"#,
+            r#"1,2; 2,2; 3,0; 4,2"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(*) FROM i WHERE o.a = i.a) FROM o ORDER BY id"#,
+            r#"1,1; 2,3; 3,0; 4,3"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(*) FROM i WHERE i.b = o.b) FROM o ORDER BY id"#,
+            r#"1,1; 2,1; 3,1; 4,0"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(*) FROM i WHERE o.b = i.b) FROM o ORDER BY id"#,
+            r#"1,2; 2,2; 3,1; 4,0"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(*) FROM i WHERE i.a = o.c), (SELECT count(*) FROM i WHERE i.b >= o.c) FROM o ORDER BY id"#,
+            r#"1,1,5; 2,1,5; 3,1,5; 4,0,0"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(*) FROM i WHERE a = o.a AND k < o.id) FROM o ORDER BY id"#,
+            r#"1,0; 2,0; 3,0; 4,2"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(*) FROM i WHERE k = id OR b = o.b COLLATE BINARY) FROM o ORDER BY id"#,
+            r#"1,2; 2,3; 3,1; 4,0"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(*) FROM i JOIN o AS p ON p.a = i.k WHERE p.b = o.b AND i.a <> o.id) FROM o ORDER BY id"#,
+            r#"1,0; 2,0; 3,0; 4,0"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(*) FROM i WHERE k IN (SELECT a FROM o AS q WHERE q.id = o.id)) FROM o ORDER BY id"#,
+            r#"1,2; 2,2; 3,0; 4,2"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(*) FROM i WHERE k = o.a AND a IN (SELECT id FROM o)) FROM o ORDER BY id"#,
+            r#"1,1; 2,2; 3,0; 4,2"#,
+        ),
+        (
+            r#"SELECT id, (SELECT (SELECT count(*) FROM i WHERE i.k = p.a AND i.a = o.id) FROM o AS p WHERE p.id = o.a) FROM o ORDER BY id"#,
+            r#"1,1; 2,2; 3,NULL; 4,0"#,
+        ),
+        (
+            r#"SELECT a AS z, (SELECT count(*) FROM i WHERE k = z) FROM o ORDER BY id"#,
+            r#"error: no such column: z"#,
+        ),
+        (
+            r#"UPDATE o SET a = (SELECT count(*) FROM i WHERE i.k = o.a) WHERE id < 4"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT * FROM o WHERE id < 4 ORDER BY id"#,
+            r#"1,1,'x',1; 2,2,'Y','2'; 3,NULL,'z',3.0"#,
+        ),
+        (
+            r#"UPDATE o SET a = 5 WHERE EXISTS (SELECT 1 FROM i WHERE i.b = o.b AND i.k = nope)"#,
+            r#"error: no such column: nope"#,
+        ),
+        (
+            r#"DELETE FROM o WHERE (SELECT count(*) FROM i WHERE i.b = o.b) = 1"#,
+            r#""#,
+        ),
+        (r#"SELECT id FROM o ORDER BY id"#, r#"1; 2; 3; 4"#),
+    ];
+    check(&setup, &cases, None);
+}
+
 /// Queries that an index can answer without the table.
 #[test]
 fn rows_read_from_an_index_match_sqlite() {

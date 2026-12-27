@@ -16,6 +16,10 @@ use crate::format::{
     BtreePageType, PayloadLimits, BTREE_MAX_DEPTH, HEADER_SIZE,
 };
 use crate::format::page::read_u16_be;
+use crate::write::leaf_space::{
+    self, can_free_leaf_region_in_place, find_freeblock_insert_pos, free_leaf_region_in_place,
+    free_leaf_region_in_place_at, Room,
+};
 use crate::write::pager::{init_empty_btree_page, WritePager};
 use crate::write::record::{
     encode_two_int_record_stack, put_varint, put_varint_slice, splice_single_utf8_record_field,
@@ -310,9 +314,8 @@ fn pack_btree_page(
     Ok(())
 }
 
-/// Fast-path in-place cell insertion into an existing B-tree leaf page when the contiguous
-/// unallocated gap between the cell pointer array and the cell content area fits the new cell.
-/// Returns `Ok(true)` if inserted in place, `Ok(false)` if defragmentation or splitting is needed.
+/// Put a cell into the gap between the cell pointers and the cells of a leaf page. The caller
+/// knows that it fits.
 #[inline]
 fn insert_leaf_cell_in_place_unchecked(
     pager: &mut WritePager,
@@ -320,262 +323,45 @@ fn insert_leaf_cell_in_place_unchecked(
     ins_idx: usize,
     new_raw: &[u8],
 ) -> SqliteResult<()> {
-    let hdr = if pgno == 1 { HEADER_SIZE } else { 0 };
-    let ptr_off = hdr + 8;
-    let alloc = cell_storage_len(new_raw);
     let buf = pager.write_page_mut(pgno)?;
-    let n_cell = usize::from(read_u16_be(buf, hdr + 3));
-    let ptr_end = ptr_off + 2 * n_cell;
-    let content_raw = read_u16_be(buf, hdr + 5);
-    let content_start = if content_raw == 0 {
-        65536usize
-    } else {
-        usize::from(content_raw)
-    };
-    let new_pos = content_start - alloc;
-    buf[new_pos..new_pos + new_raw.len()].copy_from_slice(new_raw);
-    if new_raw.len() < alloc {
-        buf[new_pos + new_raw.len()..new_pos + alloc].fill(0);
-    }
-    if ins_idx < n_cell {
-        let shift_start = ptr_off + 2 * ins_idx;
-        buf.copy_within(shift_start..ptr_end, shift_start + 2);
-    }
-    let ptr_u16 = new_pos as u16;
-    buf[ptr_off + 2 * ins_idx..ptr_off + 2 * ins_idx + 2].copy_from_slice(&ptr_u16.to_be_bytes());
-    let next_n_cell = (n_cell + 1) as u16;
-    buf[hdr + 3..hdr + 5].copy_from_slice(&next_n_cell.to_be_bytes());
-    let next_content_raw: u16 = if new_pos == 65536 {
-        0
-    } else {
-        new_pos as u16
-    };
-    buf[hdr + 5..hdr + 7].copy_from_slice(&next_content_raw.to_be_bytes());
+    let pos = leaf_space::take_from_gap(buf, pgno, cell_storage_len(new_raw));
+    leaf_space::place_cell(buf, pgno, ins_idx, pos, new_raw);
     Ok(())
 }
 
+/// Insert a cell into a leaf page if the page has room for it, in the gap, in a freeblock or
+/// after defragmenting the page. `Ok(false)` means that the page has to be split.
 fn try_insert_leaf_cell_in_place(
     pager: &mut WritePager,
     pgno: u32,
     ins_idx: usize,
     new_raw: &[u8],
 ) -> SqliteResult<bool> {
-    let usable = pager.usable_size() as usize;
-    let hdr = if pgno == 1 { HEADER_SIZE } else { 0 };
-    let ptr_off = hdr + 8;
+    let usable = pager.usable_size();
     let alloc = cell_storage_len(new_raw);
 
-    // Check fit on read-only view first so we don't mark page dirty unless it fits (or avoid extra work).
-    {
-        let data = pager.read_page(pgno)?;
-        if hdr + 8 > data.len() {
-            return Ok(false);
-        }
-        let n_cell = usize::from(read_u16_be(data, hdr + 3));
-        if ins_idx > n_cell {
-            return Ok(false);
-        }
-        let ptr_end = ptr_off + 2 * n_cell;
-        let content_raw = read_u16_be(data, hdr + 5);
-        let content_start = if content_raw == 0 {
-            65536usize
-        } else {
-            usize::from(content_raw)
-        };
-        if content_start > usable || ptr_end + 2 + alloc > content_start {
-            return Ok(false);
+    // Look before writing, so that a page without room stays clean.
+    let room = leaf_space::room_for(pager.read_page(pgno)?, pgno, usable as usize, ins_idx, alloc);
+    match room {
+        Room::None => return Ok(false),
+        Room::Gap => {}
+        Room::Scattered => {
+            let limits = pager.payload_limits();
+            let buf = pager.write_page_mut(pgno)?;
+            if let Some(pos) = leaf_space::take_freeblock(buf, pgno, usable as usize, alloc) {
+                leaf_space::place_cell(buf, pgno, ins_idx, pos, new_raw);
+                return Ok(true);
+            }
+            leaf_space::defragment(buf, pgno, usable, limits)?;
         }
     }
-
     insert_leaf_cell_in_place_unchecked(pager, pgno, ins_idx, new_raw)?;
     Ok(true)
 }
 
-/// Read-only check verifying that freeing `[region_start .. region_start + region_len)`
-/// into a leaf page's sorted freeblock list can be done strictly in-place without
-/// violating SQLite's 4-byte minimum separation or freeblock invariants.
-/// On success returns `Some((prev_fb, prev_sz, next_fb))` so the writer doesn't re-walk the list.
-fn find_freeblock_insert_pos(
-    data: &[u8],
-    pgno: u32,
-    usable: usize,
-    region_start: usize,
-    region_len: usize,
-) -> Option<(usize, usize, usize)> {
-    let hdr = if pgno == 1 { HEADER_SIZE } else { 0 };
-    if region_len < 4 || hdr + 8 > usable || usable > data.len() {
-        return None;
-    }
-    let content_raw = read_u16_be(data, hdr + 5);
-    let content_start = if content_raw == 0 {
-        65536usize
-    } else {
-        usize::from(content_raw)
-    };
-    if content_start > usable
-        || region_start < content_start
-        || region_start.saturating_add(region_len) > usable
-    {
-        return None;
-    }
-    let mut fb = usize::from(read_u16_be(data, hdr + 1));
-    let mut prev_fb = 0usize;
-    let mut prev_sz = 0usize;
-    let mut hops = 0usize;
-    while fb != 0 && fb < region_start {
-        hops += 1;
-        if hops > 64 || fb < content_start || fb + 4 > usable {
-            return None;
-        }
-        let next = usize::from(read_u16_be(data, fb));
-        let sz = usize::from(read_u16_be(data, fb + 2));
-        if sz < 4 || fb.saturating_add(sz) > usable {
-            return None;
-        }
-        if next != 0 && next < fb.saturating_add(sz).saturating_add(4) {
-            return None;
-        }
-        prev_fb = fb;
-        prev_sz = sz;
-        fb = next;
-    }
-    if prev_fb != 0 {
-        let prev_end = prev_fb + prev_sz;
-        if prev_end > region_start {
-            return None;
-        }
-        let gap = region_start - prev_end;
-        if gap > 0 && gap < 4 {
-            return None;
-        }
-    }
-    if fb != 0 {
-        if fb < content_start || fb + 4 > usable {
-            return None;
-        }
-        let next_sz = usize::from(read_u16_be(data, fb + 2));
-        if next_sz < 4 || fb.saturating_add(next_sz) > usable {
-            return None;
-        }
-        let region_end = region_start + region_len;
-        if region_end > fb {
-            return None;
-        }
-        let gap = fb - region_end;
-        if gap > 0 && gap < 4 {
-            return None;
-        }
-    }
-    Some((prev_fb, prev_sz, fb))
-}
-
-#[inline]
-fn can_free_leaf_region_in_place(
-    data: &[u8],
-    pgno: u32,
-    usable: usize,
-    region_start: usize,
-    region_len: usize,
-) -> bool {
-    find_freeblock_insert_pos(data, pgno, usable, region_start, region_len).is_some()
-}
-
-/// Insert `[region_start .. region_start + region_len)` at precomputed `(prev_fb, prev_sz, fb)`.
-#[allow(clippy::too_many_arguments)]
-fn free_leaf_region_in_place_at(
-    buf: &mut [u8],
-    pgno: u32,
-    usable: usize,
-    region_start: usize,
-    region_len: usize,
-    prev_fb: usize,
-    prev_sz: usize,
-    fb: usize,
-) {
-    let hdr = if pgno == 1 { HEADER_SIZE } else { 0 };
-    let content_raw = read_u16_be(buf, hdr + 5);
-    let mut content_start = if content_raw == 0 {
-        65536usize
-    } else {
-        usize::from(content_raw)
-    };
-    let mut first_fb = usize::from(read_u16_be(buf, hdr + 1));
-
-    // Zero freed region to avoid stale cell payload leakage.
-    buf[region_start..region_start + region_len].fill(0);
-
-    let (after_next, merged_sz) = if fb != 0 && region_start + region_len == fb {
-        let an = usize::from(read_u16_be(buf, fb));
-        let nsz = usize::from(read_u16_be(buf, fb + 2));
-        buf[fb..fb + 4].fill(0);
-        (an, region_len + nsz)
-    } else {
-        (fb, region_len)
-    };
-
-    if prev_fb != 0 && prev_fb + prev_sz == region_start {
-        let total_sz = prev_sz + merged_sz;
-        buf[prev_fb..prev_fb + 2].copy_from_slice(&(after_next as u16).to_be_bytes());
-        buf[prev_fb + 2..prev_fb + 4].copy_from_slice(&(total_sz as u16).to_be_bytes());
-    } else {
-        buf[region_start..region_start + 2].copy_from_slice(&(after_next as u16).to_be_bytes());
-        buf[region_start + 2..region_start + 4].copy_from_slice(&(merged_sz as u16).to_be_bytes());
-        if prev_fb != 0 {
-            buf[prev_fb..prev_fb + 2].copy_from_slice(&(region_start as u16).to_be_bytes());
-        } else {
-            first_fb = region_start;
-            buf[hdr + 1..hdr + 3].copy_from_slice(&(first_fb as u16).to_be_bytes());
-        }
-    }
-
-    // Reclaim any leading freeblock touching `content_start` directly back into the unallocated gap.
-    while first_fb != 0 && first_fb == content_start && first_fb + 4 <= usable {
-        let next = usize::from(read_u16_be(buf, first_fb));
-        let sz = usize::from(read_u16_be(buf, first_fb + 2));
-        if sz < 4 || content_start.saturating_add(sz) > usable {
-            break;
-        }
-        buf[first_fb..first_fb + 4].fill(0);
-        content_start += sz;
-        first_fb = next;
-    }
-    buf[hdr + 1..hdr + 3].copy_from_slice(&(first_fb as u16).to_be_bytes());
-    let new_content_raw: u16 = if content_start == 65536 {
-        0
-    } else {
-        content_start as u16
-    };
-    buf[hdr + 5..hdr + 7].copy_from_slice(&new_content_raw.to_be_bytes());
-}
-
-/// Insert `[region_start .. region_start + region_len)` into a leaf page's sorted freeblock
-/// chain, coalescing adjacent freeblocks and reclaiming leading freeblocks at `content_start`.
-/// Caller MUST have verified `can_free_leaf_region_in_place` first.
-fn free_leaf_region_in_place(
-    buf: &mut [u8],
-    pgno: u32,
-    usable: usize,
-    region_start: usize,
-    region_len: usize,
-) {
-    let hdr = if pgno == 1 { HEADER_SIZE } else { 0 };
-    let first_fb = usize::from(read_u16_be(buf, hdr + 1));
-    let mut prev_fb = 0usize;
-    let mut prev_sz = 0usize;
-    let mut fb = first_fb;
-    while fb != 0 && fb < region_start {
-        let next = usize::from(read_u16_be(buf, fb));
-        let sz = usize::from(read_u16_be(buf, fb + 2));
-        prev_fb = fb;
-        prev_sz = sz;
-        fb = next;
-    }
-    free_leaf_region_in_place_at(buf, pgno, usable, region_start, region_len, prev_fb, prev_sz, fb);
-}
-
 /// Inspect a single `TableLeaf` cell at `cell_idx` with zero allocations.
 /// Returns `(cell_offset, cell_len, overflow_pgno)`.
-fn inspect_table_leaf_cell(
+pub(super) fn inspect_table_leaf_cell(
     data: &[u8],
     pgno: u32,
     usable: u32,
@@ -622,7 +408,7 @@ fn inspect_table_leaf_cell(
 
 /// Inspect a single `IndexLeaf` cell at `cell_idx` with zero allocations.
 /// Returns `(cell_offset, cell_len, overflow_pgno)`.
-fn inspect_index_leaf_cell(
+pub(super) fn inspect_index_leaf_cell(
     data: &[u8],
     pgno: u32,
     usable: u32,
@@ -724,8 +510,8 @@ fn try_delete_leaf_cell_in_place(
     Ok(true)
 }
 
-/// Fast-path in-place overwrite of `TableLeaf` cell `hit_idx` with `new_raw` (when same size,
-/// smaller, or larger and fitting in the contiguous unallocated gap).
+/// Overwrite `TableLeaf` cell `hit_idx` with `new_raw`, moving it within the page if its size
+/// changes. `Ok(false)` means that the page has no room for it.
 fn try_replace_table_leaf_cell_in_place(
     pager: &mut WritePager,
     pgno: u32,
@@ -746,6 +532,8 @@ fn try_replace_table_leaf_cell_in_place(
         ShrinkFrag(usize),
         ShrinkFreeblock(usize),
         RelocateToGap(usize),
+        /// Delete the cell and insert it again wherever there is room.
+        Reinsert((usize, usize, usize)),
     }
 
     let plan = {
@@ -766,6 +554,13 @@ fn try_replace_table_leaf_cell_in_place(
         if content_start > usable || old_pc < content_start || old_pc + old_alloc > usable {
             return Ok(false);
         }
+        let reinsert = || {
+            let free = leaf_space::free_bytes(data, pgno, usable)?;
+            if n_cell < 2 || free + old_alloc < new_alloc {
+                return None;
+            }
+            find_freeblock_insert_pos(data, pgno, usable, old_pc, old_alloc).map(Plan::Reinsert)
+        };
         if new_alloc == old_alloc {
             Plan::SameSize
         } else if new_alloc < old_alloc {
@@ -773,8 +568,10 @@ fn try_replace_table_leaf_cell_in_place(
             if rem <= 3 {
                 if old_pc == content_start {
                     Plan::ShrinkAtContentStart(rem)
-                } else if usize::from(data[hdr + 7]) + rem <= 60 {
+                } else if usize::from(data[hdr + 7]) + rem <= leaf_space::MAX_FRAGMENTED {
                     Plan::ShrinkFrag(rem)
+                } else if let Some(plan) = reinsert() {
+                    plan
                 } else {
                     return Ok(false);
                 }
@@ -789,11 +586,25 @@ fn try_replace_table_leaf_cell_in_place(
                 && can_free_leaf_region_in_place(data, pgno, usable, old_pc, old_alloc)
             {
                 Plan::RelocateToGap(content_start - new_alloc)
+            } else if let Some(plan) = reinsert() {
+                plan
             } else {
                 return Ok(false);
             }
         }
     };
+
+    if let Plan::Reinsert((prev_fb, prev_sz, next_fb)) = plan {
+        delete_leaf_cell_in_place_at(
+            pager, pgno, hit_idx, old_pc, old_len, prev_fb, prev_sz, next_fb,
+        )?;
+        if !try_insert_leaf_cell_in_place(pager, pgno, hit_idx, new_raw)? {
+            return Err(SqliteError::corrupt(format!(
+                "page {pgno}: free space does not add up"
+            )));
+        }
+        return Ok(true);
+    }
 
     let buf = pager.write_page_mut(pgno)?;
     match plan {
@@ -838,6 +649,7 @@ fn try_replace_table_leaf_cell_in_place(
                 .copy_from_slice(&(new_pc as u16).to_be_bytes());
             free_leaf_region_in_place(buf, pgno, usable, old_pc, old_alloc);
         }
+        Plan::Reinsert(_) => unreachable!("handled above"),
     }
     Ok(true)
 }
@@ -4832,6 +4644,9 @@ pub fn index_insert_two_int_asc(
         } => {
             if fits_in_place {
                 insert_leaf_cell_in_place_unchecked(pager, leaf_pgno, ins_idx, &stack_cell[..clen])?;
+                return Ok(false);
+            }
+            if try_insert_leaf_cell_in_place(pager, leaf_pgno, ins_idx, &stack_cell[..clen])? {
                 return Ok(false);
             }
             let (cells, _) = {
