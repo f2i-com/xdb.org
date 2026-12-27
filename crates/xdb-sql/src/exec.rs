@@ -39,6 +39,7 @@ mod aliases;
 mod compound;
 mod cte;
 mod joins;
+mod ordered;
 mod planner;
 mod probe;
 mod pushdown;
@@ -259,6 +260,15 @@ struct QueryExec<'a> {
     now_julian_ms: i64,
     in_trigger: bool,
     validate_only: bool,
+}
+
+/// See `QueryExec::order_term`.
+struct OrderTerm<'t> {
+    expr: &'t Expr,
+    /// From an explicit `COLLATE`.
+    collation: Option<&'t str>,
+    desc: bool,
+    nulls_first: bool,
 }
 
 impl OrderEvalContext {
@@ -1049,6 +1059,7 @@ impl<'a> QueryExec<'a> {
                             outer_scopes,
                             &env,
                             row_cap,
+                            ordered_cap,
                             self.query_depth,
                         )? {
                             where_enforced = planned.where_enforced;
@@ -3802,7 +3813,8 @@ impl<'a> QueryExec<'a> {
     }
 
     /// Scan a base table applying `WHERE` row by row, so only matching rows are copied and the
-    /// scan can stop at `row_cap`. `None` if `source` is anything else or has no `WHERE`.
+    /// scan can stop at `row_cap`, or once it has the first rows by `ordered_cap`. `None` if
+    /// `source` is anything else, or has no `WHERE` and no useful order.
     #[allow(clippy::too_many_arguments)]
     fn try_filtered_scan(
         &self,
@@ -3814,11 +3826,13 @@ impl<'a> QueryExec<'a> {
         row_cap: Option<usize>,
         ordered_cap: Option<(&SelectCore, &[OrderingTerm], usize)>,
     ) -> SqlResult<Option<Relation>> {
-        let (false, FromSource::Table(ft), Some(where_expr)) =
-            (self.validate_only, source, where_expr)
-        else {
+        let (false, FromSource::Table(ft)) = (self.validate_only, source) else {
             return Ok(None);
         };
+        // The scan itself has the order of a single term, if there is no `WHERE`.
+        if where_expr.is_none() && ordered_cap.is_none_or(|(_, terms, _)| terms.len() < 2) {
+            return Ok(None);
+        }
         let schema = ft.schema.as_ref().map(|n| n.name.as_str());
         if (schema.is_none() && self.ctes.contains_key(&ft.name.name.to_ascii_lowercase()))
             || !is_valid_schema_name(schema)
@@ -3829,37 +3843,38 @@ impl<'a> QueryExec<'a> {
             return Ok(None);
         };
         let alias = ft.alias.as_ref().unwrap_or(&ft.name).name.as_str();
-        Self::validate_table_indexed_by(&tmeta, ft.indexed_by.as_ref(), Some(where_expr), alias)?;
+        Self::validate_table_indexed_by(&tmeta, ft.indexed_by.as_ref(), where_expr, alias)?;
         let needed = Self::needed_column_indices(&tmeta, needed_col_names);
         let (mut rel, slots) = Self::table_relation(&tmeta, alias, needed_col_names);
 
-        let mut compiled = self.row_filter(&rel, where_expr, outer_scopes, env)?;
-        let hint = if ft.not_indexed {
-            TableScanHint::FullScan
-        } else {
-            self.extract_scan_hint(schema, &tmeta, alias, where_expr, true, outer_scopes, env)
+        let mut compiled = match where_expr {
+            Some(e) => self.row_filter(&rel, e, outer_scopes, env)?,
+            None => None,
         };
-        let ordered = match ordered_cap {
-            Some((core, terms, cap)) if ft.indexed_by.is_none() => self
-                .order_by_column(core, terms, &tmeta, alias)
-                .filter(|(order, nulls_first)| {
-                    *nulls_first != order.desc
-                        && matches!(
-                            self.options.collations.find(order.collation),
-                            Some(Collation::Builtin { .. })
-                        )
-                })
-                .map(|(order, _)| (order, cap)),
-            _ => None,
+        let hint = match where_expr {
+            Some(e) if !ft.not_indexed => {
+                self.extract_scan_hint(schema, &tmeta, alias, e, true, outer_scopes, env)
+            }
+            _ => TableScanHint::FullScan,
         };
-        // Rows wanted from the scan at hand.
-        let cap = std::cell::Cell::new(ordered.map_or(row_cap, |(_, k)| Some(k)).unwrap_or(usize::MAX));
-        let mut rows: Vec<Vec<SqlValue>> = Vec::new();
-        if cap.get() == 0 {
+        let first = ordered_cap
+            .filter(|_| ft.indexed_by.is_none())
+            .and_then(|(core, terms, cap)| self.first_rows_of_table(core, terms, cap, &tmeta, alias))
+            .and_then(|first| {
+                let hint = ordered::hint_in_order(&tmeta, &hint, &first.order)?;
+                let by_index = matches!(hint, TableScanHint::IndexOrder { .. });
+                (!(ft.not_indexed && by_index)).then_some((first, hint))
+            });
+        if first.is_none() && where_expr.is_none() {
+            return Ok(None);
+        }
+        if first.as_ref().map_or(row_cap, |(first, _)| Some(first.cap)) == Some(0) {
             return Ok(Some(rel));
         }
+
         let mut with_rowid: Vec<SqlValue> = Vec::new();
-        let mut visit = |rowid: Option<i64>, vals: &[SqlValue]| -> SqlResult<bool> {
+        // The row as a row of `rel`, if `WHERE` accepts it.
+        let mut accept = |rowid: Option<i64>, vals: &[SqlValue]| -> SqlResult<Option<Vec<SqlValue>>> {
             self.charge_steps(1)?;
             let row: &[SqlValue] = if slots == 0 {
                 vals
@@ -3870,29 +3885,63 @@ impl<'a> QueryExec<'a> {
                 with_rowid.extend(std::iter::repeat_n(rid, slots));
                 &with_rowid
             };
-            if self.keep_row(&rel, &mut compiled, where_expr, row, outer_scopes, env)? {
-                rows.push(row.to_vec());
-            }
-            Ok(rows.len() < cap.get())
+            let keep = match where_expr {
+                Some(e) => self.keep_row(&rel, &mut compiled, e, row, outer_scopes, env)?,
+                None => true,
+            };
+            Ok(keep.then(|| row.to_vec()))
         };
         let name = ft.name.name.as_str();
         let meter = self.options.meter.as_deref();
-        let done = match &ordered {
-            Some((order, _)) => self.catalog.visit_table_ordered(
+        let mut rows: Vec<Vec<SqlValue>> = Vec::new();
+        let mut done = false;
+        if let Some((first, hint)) = &first {
+            let mut budget =
+                ordered::walk_budget(hint, self.catalog.estimate_table_rows(schema, name));
+            let mut gave_up = false;
+            let walked = self.catalog.visit_table_ordered(
+                schema,
+                name,
+                hint,
+                &first.order,
+                needed.as_deref(),
+                meter,
+                &mut |rowid, vals| {
+                    if let (Some(last), Some(key)) = (rows.get(first.cap - 1), first.order.column) {
+                        if first.is_past(&vals[key], &last[key]) {
+                            return Ok(false);
+                        }
+                    }
+                    if budget == 0 {
+                        gave_up = true;
+                        return Ok(false);
+                    }
+                    budget -= 1;
+                    rows.extend(accept(rowid, vals)?);
+                    Ok(!first.exact || rows.len() < first.cap)
+                },
+            )?;
+            done = walked && !gave_up;
+            if !done {
+                rows.clear();
+            }
+        }
+        if !done {
+            if where_expr.is_none() {
+                return Ok(None);
+            }
+            let cap = row_cap.unwrap_or(usize::MAX);
+            self.catalog.visit_table(
                 schema,
                 name,
                 &hint,
-                order,
                 needed.as_deref(),
                 meter,
-                &mut visit,
-            )?,
-            None => false,
-        };
-        if !done {
-            cap.set(row_cap.unwrap_or(usize::MAX));
-            self.catalog
-                .visit_table(schema, name, &hint, needed.as_deref(), meter, &mut visit)?;
+                &mut |rowid, vals| {
+                    rows.extend(accept(rowid, vals)?);
+                    Ok(rows.len() < cap)
+                },
+            )?;
         }
         rel.rows = rows;
         Ok(Some(rel))
@@ -4399,6 +4448,7 @@ impl<'a> QueryExec<'a> {
                         outer_scopes,
                         &env,
                         None,
+                        None,
                         depth,
                     )? {
                         return Ok(planned.rel);
@@ -4595,16 +4645,6 @@ impl<'a> QueryExec<'a> {
             star_hidden.push(false);
             using_hidden.push(false);
             source_ids.push(rhs_sid);
-        }
-        if let Some(on_expr) = on {
-            if !checked_on {
-                let mut on_scopes = outer_scopes.to_vec();
-                let mut on_sc = EvalScope::simple(&columns, &[]);
-                on_sc.hidden_unqualified = Some(&using_hidden);
-                on_sc.source_ids = Some(&source_ids);
-                on_scopes.push(on_sc);
-                self.validate_expr_and_subqueries(on_expr, &on_scopes)?;
-            }
         }
         if let Some(on_expr) = on {
             if !checked_on {
@@ -5219,19 +5259,13 @@ impl<'a> QueryExec<'a> {
         })
     }
 
-    /// Resolve a single-term `ORDER BY` to a plain column of `tmeta`, or to its rowid (which an
-    /// `INTEGER PRIMARY KEY` counts as). The second value tells whether `NULL`s come first.
-    fn order_by_column<'t>(
+    /// The expression an `ORDER BY` term stands for: a position or the alias of a result column
+    /// is replaced by that column's expression. `None` for a position that is not simple to find.
+    fn order_term<'t>(
         &self,
         core: &'t SelectCore,
-        terms: &'t [OrderingTerm],
-        tmeta: &'t crate::catalog::TableMeta,
-        alias: &str,
-    ) -> Option<(RowOrder<'t>, bool)> {
-        let [term] = terms else {
-            return None;
-        };
-
+        term: &'t OrderingTerm,
+    ) -> Option<OrderTerm<'t>> {
         // Extract outermost explicit COLLATE override (if any) and validate all stacked collations.
         let mut explicit_coll: Option<&str> = None;
         let mut inner_expr = &term.expr;
@@ -5294,28 +5328,47 @@ impl<'a> QueryExec<'a> {
             resolved_expr = operand;
         }
 
-        let want_desc = term.order == Some(SortOrder::Desc);
+        let desc = term.order == Some(SortOrder::Desc);
         let nulls_first = match term.nulls {
             Some(NullsOrder::First) => true,
             Some(NullsOrder::Last) => false,
-            None => !want_desc,
+            None => !desc,
         };
+        Some(OrderTerm {
+            expr: resolved_expr,
+            collation: explicit_coll,
+            desc,
+            nulls_first,
+        })
+    }
 
-        let (column, collation) = if tmeta.has_rowid
-            && is_rowid_column_ref(resolved_expr, tmeta, alias)
+    /// Resolve a single-term `ORDER BY` to a plain column of `tmeta`, or to its rowid (which an
+    /// `INTEGER PRIMARY KEY` counts as). The second value tells whether `NULL`s come first.
+    fn order_by_column<'t>(
+        &self,
+        core: &'t SelectCore,
+        terms: &'t [OrderingTerm],
+        tmeta: &'t crate::catalog::TableMeta,
+        alias: &str,
+    ) -> Option<(RowOrder<'t>, bool)> {
+        let [term] = terms else {
+            return None;
+        };
+        let term = self.order_term(core, term)?;
+        let (column, collation) = if tmeta.has_rowid && is_rowid_column_ref(term.expr, tmeta, alias)
         {
             (None, "BINARY")
         } else {
-            let cid = match_table_col_ref(resolved_expr, tmeta, alias)?;
+            let cid = match_table_col_ref(term.expr, tmeta, alias)?;
             let own = tmeta.columns[cid].collation.as_str();
-            (Some(cid), explicit_coll.unwrap_or(own))
+            (Some(cid), term.collation.unwrap_or(own))
         };
         let order = RowOrder {
             column,
             collation,
-            desc: want_desc,
+            desc: term.desc,
         };
-        Some((order, nulls_first))
+        Some((order, term.nulls_first))
     }
 
     /// Derive a safe `RowidOrder`, `IndexOrder`, or `TopK` scan hint for single-table queries

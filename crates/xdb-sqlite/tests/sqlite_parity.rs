@@ -2641,6 +2641,163 @@ fn constraint_errors_and_counters_match_sqlite() {
     );
 }
 
+/// `ORDER BY ... LIMIT` over joins and tables, where only the first rows need to be read.
+#[test]
+fn first_rows_of_a_join_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE u(id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE, grp INT)"#,
+        r#"CREATE INDEX u_grp ON u(grp)"#,
+        r#"CREATE TABLE p(id INTEGER PRIMARY KEY, uid INT, st TEXT, at INT, n REAL)"#,
+        r#"CREATE INDEX p_st_at ON p(st, at DESC)"#,
+        r#"CREATE INDEX p_uid_at ON p(uid, at)"#,
+        r#"CREATE INDEX p_at ON p(at)"#,
+        r#"CREATE TABLE tg(pid INT, tag TEXT, PRIMARY KEY(pid, tag)) WITHOUT ROWID"#,
+        r#"CREATE INDEX tg_tag ON tg(tag)"#,
+        r#"WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 90) INSERT INTO u SELECT i, CASE i % 3 WHEN 0 THEN 'n' ELSE 'N' END || (i * 7 % 50), nullif(i % 6, 0) FROM c"#,
+        r#"WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 700) INSERT INTO p SELECT i, nullif(i * 13 % 100, 0), CASE i % 4 WHEN 0 THEN 'draft' WHEN 1 THEN NULL ELSE 'live' END, nullif(i * 37 % 211, 5), i / 8.0 FROM c"#,
+        r#"INSERT INTO tg SELECT id, 't' || (id % 9) FROM p UNION SELECT id, 't' || (id % 4) FROM p WHERE id % 5 > 0"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT p.id, p.at, u.name FROM p JOIN u ON u.id = p.uid WHERE p.st = 'live' ORDER BY p.at DESC, p.id LIMIT 7"#,
+            r#"479,210,'n39'; 690,210,'N40'; 114,209,'N24'; 171,208,'N11'; 382,208,'n12'; 439,207,'N49'; 650,207,'N0'"#,
+        ),
+        (
+            r#"SELECT p.id, p.at, u.name FROM u JOIN p ON u.id = p.uid WHERE p.st = 'live' ORDER BY p.at DESC, u.id DESC, p.id LIMIT 7 OFFSET 5"#,
+            r#"650,207,'N0'; 439,207,'N49'; 74,206,'N34'; 342,205,'N22'; 131,205,'n21'; 399,204,'n9'; 610,204,'n10'"#,
+        ),
+        (
+            r#"SELECT p.id, p.at, u.name, (SELECT count(*) FROM tg WHERE tg.pid = p.id) AS n FROM p LEFT JOIN u ON u.id = p.uid WHERE p.st = 'live' ORDER BY p.at, n DESC, p.id LIMIT 9"#,
+            r#"559,NULL,'N19',2; 211,0,'N1',2; 422,0,'N2',2; 154,1,'N14',2; 519,2,'N29',2; 251,3,'n41',2; 462,3,'n42',2; 194,4,'N4',2; 502,6,'N32',2"#,
+        ),
+        (
+            r#"SELECT p.id, u.id FROM p LEFT JOIN u ON u.id = p.uid WHERE u.id IS NULL ORDER BY p.at, p.id LIMIT 6"#,
+            r#"23,NULL; 46,NULL; 200,NULL; 69,NULL; 223,NULL; 92,NULL"#,
+        ),
+        (
+            r#"SELECT p.id, p.at FROM p JOIN u ON u.id = p.uid WHERE u.grp = 2 ORDER BY p.at DESC, p.id LIMIT 8"#,
+            r#"536,209; 650,207; 74,206; 188,204; 302,202; 416,200; 222,196; 336,194"#,
+        ),
+        (
+            r#"SELECT p.id, p.at FROM p JOIN u ON u.id = p.uid WHERE u.id = 17 ORDER BY p.at DESC LIMIT 4"#,
+            r#"609,167; 409,152; 209,137; 9,122"#,
+        ),
+        (
+            r#"SELECT p.id, tg.tag FROM p JOIN tg ON tg.pid = p.id WHERE tg.tag = 't3' ORDER BY p.id DESC LIMIT 5"#,
+            r#"699,'t3'; 696,'t3'; 691,'t3'; 687,'t3'; 683,'t3'"#,
+        ),
+        (
+            r#"SELECT p.id, tg.tag FROM p JOIN tg ON tg.pid = p.id ORDER BY p.id, tg.tag DESC LIMIT 9 OFFSET 2"#,
+            r#"3,'t3'; 4,'t4'; 4,'t0'; 5,'t5'; 6,'t6'; 6,'t2'; 7,'t7'; 7,'t3'; 8,'t8'"#,
+        ),
+        (
+            r#"SELECT u.id, u.name, p.id FROM u JOIN p ON p.uid = u.id AND p.n > 40 ORDER BY u.id DESC, p.n LIMIT 6"#,
+            r#"90,'n30',330; 90,'n30',430; 90,'n30',530; 90,'n30',630; 89,'N23',353; 89,'N23',453"#,
+        ),
+        (
+            r#"SELECT p.id, u.name FROM p JOIN u ON u.id = p.uid ORDER BY p.at DESC NULLS FIRST, p.id LIMIT 5"#,
+            r#"137,'n17'; 348,'n18'; 559,'N19'; 57,'N37'; 268,'n38'"#,
+        ),
+        (
+            r#"SELECT p.id AS x, u.name FROM p JOIN u ON u.id = p.uid ORDER BY x DESC LIMIT 5"#,
+            r#"699,'n9'; 698,'N18'; 697,'N27'; 696,'n36'; 695,'N45'"#,
+        ),
+        (
+            r#"SELECT p.id, u.name FROM p JOIN u ON u.id = p.uid WHERE EXISTS (SELECT 1 FROM tg WHERE tg.pid = p.id AND tag = 't8') ORDER BY 1 LIMIT 5"#,
+            r#"8,'N28'; 17,'n47'; 26,'N16'; 35,'N35'; 44,'n4'"#,
+        ),
+        (
+            r#"SELECT p.id, u.id FROM p JOIN u ON u.id = p.uid WHERE u.name = 'n7' ORDER BY p.id LIMIT 3"#,
+            r#"27,51; 77,1; 127,51"#,
+        ),
+        (
+            r#"SELECT p.id, u.id FROM p JOIN u ON u.id = p.uid WHERE p.at > 100 AND u.grp IS NULL ORDER BY p.at, p.id LIMIT 6"#,
+            r#"362,6; 248,24; 134,42; 20,60; 596,48; 482,66"#,
+        ),
+        (
+            r#"SELECT a.id, b.id FROM p a JOIN p b ON b.at = a.at AND b.id <> a.id WHERE a.st = 'draft' ORDER BY a.at DESC, a.id, b.id LIMIT 8"#,
+            r#"268,57; 268,479; 268,690; 536,114; 536,325; 228,17; 228,439; 228,650"#,
+        ),
+        (
+            r#"SELECT p.id, u.name FROM p JOIN u ON u.id = p.uid WHERE p.st = 'live' ORDER BY p.at DESC LIMIT 0"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT id, at FROM p WHERE st = 'live' ORDER BY at DESC, id DESC LIMIT 6"#,
+            r#"690,210; 479,210; 114,209; 382,208; 171,208; 650,207"#,
+        ),
+        (
+            r#"SELECT id, at FROM p ORDER BY at, n DESC LIMIT 9 OFFSET 3"#,
+            r#"633,0; 422,0; 211,0; 576,1; 365,1; 154,1; 519,2; 308,2; 97,2"#,
+        ),
+        (
+            r#"SELECT id, at FROM p WHERE n > 60 ORDER BY at DESC, id LIMIT 6"#,
+            r#"690,210; 536,209; 593,208; 650,207; 496,206; 553,205"#,
+        ),
+        (
+            r#"SELECT id, at FROM p WHERE n < 2 ORDER BY at, id LIMIT 20"#,
+            r#"6,11; 12,22; 1,37; 7,48; 13,59; 2,74; 8,85; 14,96; 3,111; 9,122; 15,133; 4,148; 10,159; 5,185; 11,196"#,
+        ),
+        (
+            r#"SELECT id FROM p WHERE id IN (9, 3, 500, 3, 77) ORDER BY id DESC, n LIMIT 3"#,
+            r#"500; 77; 9"#,
+        ),
+        (
+            r#"SELECT id, at, count(*) OVER () FROM p WHERE st = 'live' ORDER BY at DESC, id LIMIT 2"#,
+            r#"479,210,350; 690,210,350"#,
+        ),
+        (
+            r#"SELECT id, at FROM p ORDER BY at, count(*) OVER (ORDER BY id), id LIMIT 3"#,
+            r#"137,NULL; 348,NULL; 559,NULL"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
+/// The `ON` of an inner join is part of `WHERE`.
+#[test]
+fn on_may_mention_tables_joined_later() {
+    let setup = [
+        r#"CREATE TABLE u(id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE, age INT, city TEXT)"#,
+        r#"CREATE INDEX u_name ON u(name)"#,
+        r#"CREATE INDEX u_city_age ON u(city, age)"#,
+        r#"INSERT INTO u VALUES(1,'Ann',30,'Oslo'),(2,'bob',25,'Rome'),(3,'Cat',NULL,'Oslo'),(4,'dan',41,NULL),(5,'ann',30,'Rome')"#,
+        r#"CREATE TABLE p(id INTEGER PRIMARY KEY, uid INT, tag, n REAL)"#,
+        r#"CREATE INDEX p_uid ON p(uid)"#,
+        r#"CREATE INDEX p_tag ON p(tag)"#,
+        r#"INSERT INTO p VALUES(10,1,'a',1.5),(11,1,2,2.0),(12,2,'2',NULL),(13,NULL,2.0,4.0),(14,5,'A',5.0),(15,99,NULL,6.0)"#,
+        r#"CREATE TABLE k(a TEXT, b INT, v, PRIMARY KEY(a, b)) WITHOUT ROWID"#,
+        r#"INSERT INTO k VALUES('x',1,'x1'),('x',2,'x2'),('y',1,'y1'),('z',3,NULL)"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT u.id, p.id, k.v FROM u JOIN p ON p.uid = u.id AND p.id = k.b + 10 JOIN k ON k.a = 'x' ORDER BY 1, 2"#,
+            r#"1,11,'x1'; 2,12,'x2'"#,
+        ),
+        (
+            r#"SELECT u.id, p.id, k.v FROM u JOIN p ON p.uid = u.id AND k.b = 1 LEFT JOIN k ON k.b = u.id ORDER BY 1, 2, 3"#,
+            r#"1,10,'x1'; 1,10,'y1'; 1,11,'x1'; 1,11,'y1'"#,
+        ),
+        (
+            r#"SELECT u.id, p.id FROM u JOIN p ON EXISTS (SELECT 1 FROM k WHERE k.b = q.id) AND p.uid = u.id JOIN u q ON q.id = u.id + 1 ORDER BY 1, 2"#,
+            r#"1,10; 1,11; 2,12"#,
+        ),
+        (
+            r#"SELECT u.id, p.id, q.id FROM u JOIN p ON p.uid = u.id AND (SELECT count(*) FROM k WHERE k.b = q.id) = 1 LEFT JOIN u q ON q.id = u.id + 1 ORDER BY 1, 2"#,
+            r#"1,10,2; 1,11,2; 2,12,3"#,
+        ),
+        (
+            r#"SELECT u.id, (SELECT count(*) FROM p JOIN k ON k.b = id2 JOIN (SELECT 1 AS id2) ON 1 WHERE p.uid = u.id) FROM u ORDER BY 1"#,
+            r#"1,4; 2,2; 3,0; 4,0; 5,2"#,
+        ),
+        (
+            r#"SELECT * FROM u JOIN p ON nope = 1 JOIN k"#,
+            r#"error: no such column: nope"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
 /// Steps charged by `sql` on a database of 2,000 users and 6,000 posts.
 fn steps_for(sql: &str) -> u64 {
     let meter = Arc::new(BudgetMeter::new(ResourceLimits::default()));
@@ -2804,4 +2961,43 @@ fn endless_recursion_ends_in_an_error() {
     assert!(conn
         .query(&format!("{endless} SELECT count(*) FROM c"))
         .is_err());
+}
+
+/// The newest rows of a join are found without joining, or even reading, all of it.
+#[test]
+fn first_rows_of_a_join_do_not_need_the_whole_join() {
+    let meter = Arc::new(BudgetMeter::new(ResourceLimits::default()));
+    let opts = ConnectionOptions {
+        meter: Some(meter.clone()),
+        ..ConnectionOptions::default()
+    };
+    let mut conn = SqliteConnection::open_in_memory(opts).unwrap();
+    for sql in [
+        "CREATE TABLE u(id INTEGER PRIMARY KEY, name TEXT)",
+        "CREATE TABLE p(id INTEGER PRIMARY KEY, uid INT, st TEXT, at INT)",
+        "CREATE INDEX p_st_at ON p(st, at DESC)",
+        "CREATE INDEX p_at ON p(at)",
+        "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 4000) \
+         INSERT INTO u SELECT i, 'name ' || i FROM c",
+        "INSERT INTO p SELECT id, id * 7 % 4000 + 1, iif(id % 4, 'live', 'draft'), id * 37 % 3989 FROM u",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let steps = |sql: &str| {
+        let before = meter.usage().steps;
+        let rows = conn.query(sql).unwrap().rows.len();
+        (rows, meter.usage().steps - before)
+    };
+    for (query, limit) in [
+        ("SELECT p.id, u.name FROM p JOIN u ON u.id = p.uid WHERE p.st = 'live' ORDER BY p.at DESC", "LIMIT 20"),
+        ("SELECT p.id, u.name FROM u JOIN p ON u.id = p.uid WHERE p.st = 'live' ORDER BY p.at DESC, p.id", "LIMIT 20"),
+        ("SELECT p.id, u.name FROM p LEFT JOIN u ON u.id = p.uid ORDER BY p.at", "LIMIT 10 OFFSET 10"),
+        ("SELECT p.id FROM p WHERE st <> 'draft' ORDER BY at DESC, id", "LIMIT 20"),
+        ("SELECT p.id FROM p ORDER BY at DESC, id", "LIMIT 20"),
+    ] {
+        let (all_rows, all) = steps(query);
+        let (rows, few) = steps(&format!("{query} {limit}"));
+        assert!(all_rows >= 3000 && (10..=20).contains(&rows), "{query}: {rows} of {all_rows}");
+        assert!(few * 4 < all, "{query}: {few} steps with {limit}, {all} without");
+    }
 }

@@ -1,0 +1,293 @@
+//! Joins that stop early: `ORDER BY` a column of one table, with a `LIMIT`.
+//!
+//! That table, the driver, is read in order, a batch at a time. Each batch is joined to the other
+//! tables, which are looked up by the values in the batch where an index allows it, until there
+//! are enough rows. The result has the rows that come first; the caller still sorts them.
+
+use super::super::ordered::{hint_in_order, is_rowid, walk_budget, FirstRows};
+use super::*;
+
+/// Rows a lookup by constants may find in a table for that table to be read before the driver.
+const FEW_ROWS: usize = 64;
+/// How much larger each batch is than the one before.
+const BATCH_GROWTH: usize = 4;
+
+/// Work that is the same for each batch.
+struct BatchPlan {
+    driver: usize,
+    order: Vec<usize>,
+    /// Conjuncts that involve a single leaf, by leaf.
+    prefilters: Vec<Vec<usize>>,
+    first_filters: Vec<usize>,
+    steps: Vec<Step>,
+    /// `WHERE` conjuncts that must not run early.
+    last_filters: Vec<usize>,
+    /// Leaves read as a whole. The others are looked up again for each batch.
+    fixed: u64,
+}
+
+impl JoinRun<'_, '_, '_, '_> {
+    /// The joined rows that come first in the order of column `key` of the join, with all of
+    /// `WHERE` applied. `None`, leaving every other way open, if no table can be read in that
+    /// order or if joining everything looks cheaper.
+    pub(super) fn join_in_order(
+        &mut self,
+        key: usize,
+        first: &FirstRows<'_>,
+    ) -> SqlResult<Option<Vec<Vec<SqlValue>>>> {
+        let n = self.leaf_count();
+        let driver = self.scope.leaf_of[key];
+        // A `LEFT JOIN` keeps the order of what is on its left.
+        if self.parts[..=driver].iter().any(|p| p.left_join) {
+            return Ok(None);
+        }
+        if first.cap == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        let Some(hint) = self.driver_hint(driver, &first.order)? else {
+            return Ok(None);
+        };
+        let tables = self.tables;
+        let Some(t) = &tables[driver] else {
+            return Ok(None);
+        };
+        let mut budget = walk_budget(&hint, t.estimated_rows);
+        if first.cap as u64 > budget {
+            return Ok(None);
+        }
+
+        let done_before: Vec<bool> = self.conjs.iter().map(|c| c.done).collect();
+        let fixed_before = self.scanned;
+        let prefilters = (0..n)
+            .map(|l| match fixed_before & bit(l) {
+                0 => self.claim_prefilters(l),
+                _ => Vec::new(),
+            })
+            .collect();
+        let order = self.join_order(driver);
+        let (first_filters, steps) = self.plan_steps(&order);
+        let last_filters = (0..self.conjs.len())
+            .filter(|&ci| !self.conjs[ci].done && self.conjs[ci].on_of.is_none())
+            .collect();
+        let mut plan = BatchPlan {
+            driver,
+            order,
+            prefilters,
+            first_filters,
+            steps,
+            last_filters,
+            fixed: fixed_before,
+        };
+
+        let exec = self.exec;
+        let mut out: Vec<Vec<SqlValue>> = Vec::new();
+        let mut batch = first.cap;
+        let mut tuple = vec![NULL_ROW; n];
+        let mut gave_up = false;
+        let key_slot = self.scope.slot(key);
+        let by_rowid = is_rowid(&t.tmeta, first.order.column);
+        let walked = exec.catalog.visit_table_ordered(
+            t.ft.schema.as_ref().map(|s| s.name.as_str()),
+            &t.ft.name.name,
+            &hint,
+            &first.order,
+            t.needed.as_deref(),
+            exec.options.meter.as_deref(),
+            &mut |rowid, vals| {
+                if let Some(last) = out.get(first.cap - 1) {
+                    // Only rows with the same key as the last one can still matter.
+                    if first.exact || by_rowid || first.is_past(&vals[key_slot], &last[key]) {
+                        return Ok(false);
+                    }
+                }
+                if budget == 0 {
+                    gave_up = true;
+                    return Ok(false);
+                }
+                budget -= 1;
+                exec.charge_steps(1)?;
+                let mut row = Vec::with_capacity(vals.len() + t.synth_rowid_slots);
+                row.extend_from_slice(vals);
+                let rid = rowid.map_or(SqlValue::Null, SqlValue::Int);
+                row.extend(std::iter::repeat_n(rid, t.synth_rowid_slots));
+                tuple[driver] = self.rows[driver].len() as u32;
+                self.rows[driver].push(row);
+                for &ci in &plan.prefilters[driver] {
+                    if !self.eval_conj(ci, &tuple)? {
+                        self.rows[driver].pop();
+                        break;
+                    }
+                }
+                if self.rows[driver].len() >= batch {
+                    self.join_batch(&mut plan, first, &mut out)?;
+                    batch = batch.saturating_mul(BATCH_GROWTH);
+                }
+                Ok(true)
+            },
+        )?;
+        if walked && !gave_up {
+            if !self.rows[driver].is_empty() {
+                self.join_batch(&mut plan, first, &mut out)?;
+            }
+            return Ok(Some(out));
+        }
+        for (c, done) in self.conjs.iter_mut().zip(done_before) {
+            c.done = done;
+        }
+        for l in 0..n {
+            if fixed_before & bit(l) == 0 {
+                self.rows[l] = Vec::new();
+            }
+        }
+        self.scanned = fixed_before;
+        Ok(None)
+    }
+
+    /// How to read `driver` in the given order, or `None` if that is not possible or if the
+    /// other tables narrow it down to a few lookups. Reads the tables that decide this.
+    fn driver_hint(
+        &mut self,
+        driver: usize,
+        order: &RowOrder<'_>,
+    ) -> SqlResult<Option<TableScanHint>> {
+        let tables = self.tables;
+        let Some(t) = &tables[driver] else {
+            return Ok(None);
+        };
+        if t.ft.not_indexed || t.ft.indexed_by.is_some() {
+            return Ok(None);
+        }
+        let own = self.constant_hint(driver);
+        let own_in_order = hint_in_order(&t.tmeta, &own, order);
+        let selective = hint_rank(&own) == 0;
+        if selective && own_in_order.is_none() {
+            return Ok(None);
+        }
+        for l in 0..self.leaf_count() {
+            if self.scanned & bit(l) != 0 || l == driver {
+                continue;
+            }
+            let hint = match &self.tables[l] {
+                Some(_) => self.constant_hint(l),
+                None => TableScanHint::FullScan,
+            };
+            if self.tables[l].is_none() || (hint_rank(&hint) == 0 && self.finds_few(l, &hint)?) {
+                self.read_leaf(l, &hint)?;
+            }
+        }
+        if let Some((narrowed, _)) = self.narrowing_hint(driver) {
+            return Ok(hint_in_order(&t.tmeta, &narrowed, order)
+                .or(own_in_order.filter(|_| selective)));
+        }
+        let narrows_another = |l: usize| self.scanned & bit(l) == 0 && self.narrowing_hint(l).is_some();
+        if !selective && (0..self.leaf_count()).any(narrows_another) {
+            return Ok(None);
+        }
+        Ok(own_in_order)
+    }
+
+    /// Does a lookup by constants find only a few rows?
+    fn finds_few(&self, leaf: usize, hint: &TableScanHint) -> SqlResult<bool> {
+        let Some(t) = &self.tables[leaf] else {
+            return Ok(false);
+        };
+        match hint {
+            TableScanHint::RowidIn { values } => Ok(values.len() <= FEW_ROWS),
+            TableScanHint::IndexEq { .. } if t.tmeta.has_rowid => {
+                let mut found = 0;
+                self.exec.catalog.visit_table(
+                    t.ft.schema.as_ref().map(|s| s.name.as_str()),
+                    &t.ft.name.name,
+                    hint,
+                    Some(&[]),
+                    self.exec.options.meter.as_deref(),
+                    &mut |_, _| {
+                        found += 1;
+                        Ok(found <= FEW_ROWS)
+                    },
+                )?;
+                Ok(found <= FEW_ROWS)
+            }
+            // Finding out would take as long as reading them.
+            _ => Ok(true),
+        }
+    }
+
+    /// Join the rows of the driver read so far to the other tables and forget them.
+    fn join_batch(
+        &mut self,
+        plan: &mut BatchPlan,
+        first: &FirstRows<'_>,
+        out: &mut Vec<Vec<SqlValue>>,
+    ) -> SqlResult<()> {
+        let n = self.leaf_count();
+        let driver = plan.driver;
+        self.compute_keys(driver)?;
+        self.scanned = plan.fixed | bit(driver);
+        let mut fresh = 0u64;
+        for &leaf in &plan.order[1..] {
+            if plan.fixed & bit(leaf) != 0 {
+                continue;
+            }
+            let hint = match self.narrowing_hint(leaf) {
+                Some((hint, _)) => hint,
+                None => {
+                    plan.fixed |= bit(leaf);
+                    self.constant_hint(leaf)
+                }
+            };
+            self.fetch_leaf(leaf, &hint, &plan.prefilters[leaf])?;
+            fresh |= bit(leaf);
+        }
+        for step in &mut plan.steps {
+            let hashable = self.hashable_keys(&step.keys);
+            if fresh & bit(step.leaf) != 0 || hashable != step.hashable {
+                step.table = None;
+            }
+            step.hashable = hashable;
+        }
+
+        let in_from_order = plan.order.iter().enumerate().all(|(i, &l)| i == l);
+        // Rows after the last one needed count if later `ORDER BY` terms may put them first.
+        let want = if first.exact {
+            first.cap - out.len()
+        } else {
+            usize::MAX
+        };
+        let mut tuples = vec![NULL_ROW; self.rows[driver].len() * n];
+        for (i, t) in tuples.chunks_exact_mut(n).enumerate() {
+            t[driver] = i as u32;
+        }
+        let may_stop = in_from_order && plan.last_filters.is_empty();
+        let tuples = self.run_steps(
+            tuples,
+            &plan.first_filters,
+            &mut plan.steps,
+            if may_stop { want } else { usize::MAX },
+        )?;
+        let mut found: Vec<&[u32]> = tuples.chunks_exact(n).collect();
+        if !in_from_order {
+            found.sort_unstable_by_key(|t| (t[driver], *t));
+        }
+        let mut kept: Vec<u32> = Vec::new();
+        for t in found {
+            if kept.len() / n >= want {
+                break;
+            }
+            let mut keep = true;
+            for &ci in &plan.last_filters {
+                self.exec.charge_steps(1)?;
+                if !self.eval_conj(ci, t)? {
+                    keep = false;
+                    break;
+                }
+            }
+            if keep {
+                kept.extend_from_slice(t);
+            }
+        }
+        out.append(&mut self.materialize(&kept, plan.fixed)?);
+        self.rows[driver].clear();
+        Ok(())
+    }
+}

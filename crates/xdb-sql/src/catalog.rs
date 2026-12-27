@@ -249,7 +249,8 @@ pub trait SqlCatalog {
     }
 
     /// Like [`Self::visit_table`], but with rows in `order`, so that the caller may stop at a
-    /// `LIMIT`. Returns `false`, having visited nothing, if storage cannot deliver that order.
+    /// `LIMIT`. An `IndexOrder` hint only names the index to walk from end to end. Returns
+    /// `false`, having visited nothing, if storage cannot deliver that order.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn visit_table_ordered(
         &self,

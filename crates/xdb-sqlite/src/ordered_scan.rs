@@ -70,6 +70,26 @@ impl SqliteSqlCatalog<'_> {
                 self.walk_rowids(reader, span, order.desc, stored_cids, meter, on_row)?;
                 return Ok(true);
             }
+            TableScanHint::RowidIn { values } if by_rowid => {
+                let mut rowids = values.clone();
+                rowids.sort_unstable();
+                rowids.dedup();
+                if order.desc {
+                    rowids.reverse();
+                }
+                let mut rows = reader.cursor_cids(stored_cids).map_err(map_sqlite_err)?;
+                for rowid in rowids {
+                    if let Some(m) = meter {
+                        m.charge_steps(1)?;
+                    }
+                    if rows.seek(rowid).map_err(map_sqlite_err)? == SeekResult::Exact
+                        && !on_row(rowid, &mut rows)?
+                    {
+                        break;
+                    }
+                }
+                return Ok(true);
+            }
             TableScanHint::IndexEq { index_name, values } => {
                 (index_name, values.as_slice(), &Bound::Unbounded, &Bound::Unbounded)
             }
@@ -83,6 +103,9 @@ impl SqliteSqlCatalog<'_> {
                     b => b,
                 };
                 (index_name, &[] as &[SqlValue], low, high)
+            }
+            TableScanHint::IndexOrder { index_name, .. } => {
+                (index_name, &[] as &[SqlValue], &Bound::Unbounded, &Bound::Unbounded)
             }
             _ => return Ok(false),
         };

@@ -13,7 +13,8 @@
 //!    joins can run in any order and be sorted back.
 //!
 //! With a row cap (`LIMIT` without sorting, `EXISTS`) the first table is joined in growing batches
-//! until enough rows have come out.
+//! until enough rows have come out. `ORDER BY ... LIMIT` may do the same with a table that can be
+//! read in that order, see [`in_order`].
 //!
 //! Dropping a table row early is sound because every predicate used for it rejects `NULL`: a row
 //! that fails the predicate cannot reach the result, and neither can the null-extended row that a
@@ -25,17 +26,21 @@ use super::planner::{
     coerce_seek_value, hint_rank, index_affinity_ok, rowid_equal_to, seek_list_is_cheaper,
     sort_dedup_values, SeekCol, SeekTarget, TaggedConj,
 };
+use super::ordered::FirstRows;
 use super::pushdown::{freeze, is_comparison, is_constant, stand_in};
 use super::{
     apply_numeric_affinity, collect_and_conjuncts, compare_op, comparison_affinity,
     comparison_collation_name, estimate_row_bytes, eval_expr, expr_affinity, expr_collation, is_valid_schema_name, join_flag,
-    real_to_exact_i64, Affinity, BinaryOp, BuiltinCollation, Collation, CompareOp, EvalEnv,
-    EvalScope, Expr, FromSource, LikeOperator, MemoryGuard, OperandCollation, QueryExec, Relation, ScopeColumn,
+    real_to_exact_i64, resolve_direct_from_col, Affinity, BinaryOp, BuiltinCollation, Collation, CompareOp, EvalEnv,
+    EvalScope, Expr, FromSource, LikeOperator, MemoryGuard, OperandCollation, OrderingTerm,
+    QueryExec, Relation, RowOrder, ScopeColumn, SelectCore,
     SqlError, SqlResult, SqlValue, TableScanHint, TextEncoding,
 };
 use crate::catalog::{IndexMeta, TableMeta};
 use xdb_core::value::number_to_text;
-use xdb_parser::{ColumnRef, FromTable, JoinOperator, Name};
+use xdb_parser::{expr_children, ColumnRef, FromTable, JoinOperator, Name};
+
+mod in_order;
 
 /// Tuple slot of a table that a `LEFT JOIN` null-extended.
 const NULL_ROW: u32 = u32::MAX;
@@ -432,6 +437,19 @@ fn rejects_null_row(scope: &JoinScope, e: &Expr, upto: usize, leaf: usize) -> bo
             operand, not: true, ..
         } => null_with_leaf(scope, operand, upto, leaf),
         _ => null_with_leaf(scope, e, upto, leaf),
+    }
+}
+
+/// Is a column in `e`, outside of subqueries, found among leaves `0..=all` but not in `0..=upto`?
+fn mentions_later_leaf(scope: &JoinScope, e: &Expr, upto: usize, all: usize) -> bool {
+    match e {
+        Expr::Column(c) => {
+            scope.resolve(c, upto) == Resolved::Outer
+                && matches!(scope.resolve(c, all), Resolved::Col(_))
+        }
+        _ => expr_children(e)
+            .into_iter()
+            .any(|x| mentions_later_leaf(scope, x, upto, all)),
     }
 }
 
@@ -835,6 +853,16 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
     }
 
     fn read_leaf(&mut self, leaf: usize, hint: &TableScanHint) -> SqlResult<()> {
+        let prefilters = self.claim_prefilters(leaf);
+        self.fetch_leaf(leaf, hint, &prefilters)
+    }
+
+    fn fetch_leaf(
+        &mut self,
+        leaf: usize,
+        hint: &TableScanHint,
+        prefilters: &[usize],
+    ) -> SqlResult<()> {
         if let Some(t) = &self.tables[leaf] {
             self.rows[leaf] = self.exec.scan_table_rows(
                 t.ft,
@@ -845,26 +873,37 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
             )?;
         }
         self.scanned |= bit(leaf);
-        self.prefilter(leaf)?;
+        self.prefilter(leaf, prefilters)?;
         self.compute_keys(leaf)
     }
 
-    /// Apply the predicates that involve `leaf` alone.
-    fn prefilter(&mut self, leaf: usize) -> SqlResult<()> {
+    /// Claim the predicates that involve `leaf` alone.
+    fn claim_prefilters(&mut self, leaf: usize) -> Vec<usize> {
+        let null_extended = self.parts[leaf].left_join;
+        let ready: Vec<usize> = (0..self.conjs.len())
+            .filter(|&ci| {
+                let c = &self.conjs[ci];
+                let own_on = c.on_of == Some(leaf) && null_extended;
+                !c.done
+                    && c.pure
+                    && c.edge.is_none()
+                    && c.mask == bit(leaf)
+                    && (own_on || (self.is_filter(c) && !null_extended))
+            })
+            .collect();
+        for &ci in &ready {
+            self.conjs[ci].done = true;
+        }
+        ready
+    }
+
+    /// Keep the rows of `leaf` that pass the given predicates.
+    fn prefilter(&mut self, leaf: usize, conjs: &[usize]) -> SqlResult<()> {
         if self.rows[leaf].len() >= NULL_ROW as usize {
             return Err(SqlError::runtime("too many rows in join"));
         }
-        let null_extended = self.parts[leaf].left_join;
         let mut tuple = vec![NULL_ROW; self.leaf_count()];
-        for ci in 0..self.conjs.len() {
-            let c = &self.conjs[ci];
-            let own_on = c.on_of == Some(leaf) && self.parts[leaf].left_join;
-            if c.done || !c.pure || c.edge.is_some() || c.mask != bit(leaf) {
-                continue;
-            }
-            if !(own_on || (self.is_filter(c) && !null_extended)) {
-                continue;
-            }
+        for &ci in conjs {
             let mut keep = Vec::with_capacity(self.rows[leaf].len());
             for r in 0..self.rows[leaf].len() {
                 self.exec.charge_steps(1)?;
@@ -873,7 +912,6 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
             }
             let mut flags = keep.into_iter();
             self.rows[leaf].retain(|_| flags.next().unwrap_or(true));
-            self.conjs[ci].done = true;
         }
         Ok(())
     }
@@ -889,7 +927,7 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
         let n = self.leaf_count();
         let mut hints: Vec<TableScanHint> = (0..n).map(|l| self.constant_hint(l)).collect();
         for l in 0..n {
-            if self.tables[l].is_none() {
+            if self.tables[l].is_none() && self.scanned & bit(l) == 0 {
                 self.read_leaf(l, &TableScanHint::FullScan)?;
             }
         }
@@ -929,15 +967,16 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
 
     // ── joining ──
 
-    /// Join order: `FROM` order, except that a chain of inner joins skips ahead to a table it has
-    /// an equality with rather than forming a cross product.
-    fn join_order(&self) -> Vec<usize> {
+    /// Join order: `FROM` order after `first`, except that a chain of inner joins skips ahead to a
+    /// table it has an equality with rather than forming a cross product.
+    fn join_order(&self, first: usize) -> Vec<usize> {
         let n = self.leaf_count();
+        let mut order = vec![first];
         if self.parts.iter().any(|p| p.left_join) {
-            return (0..n).collect();
+            order.extend((0..n).filter(|&l| l != first));
+            return order;
         }
-        let mut order = vec![0];
-        let mut joined = bit(0);
+        let mut joined = bit(first);
         while order.len() < n {
             let connected = |l: usize| {
                 self.conjs.iter().any(|c| {
@@ -974,12 +1013,14 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
             .collect()
     }
 
-    /// Claim the `WHERE` conjuncts that become checkable once `joined` is complete.
+    /// Claim the `WHERE` conjuncts that become checkable once `joined` is complete, and those from
+    /// the `ON` of an earlier inner join that had to wait for a table joined later.
     fn claim_filters(&mut self, joined: u64) -> Vec<usize> {
         let ready: Vec<usize> = (0..self.conjs.len())
             .filter(|&ci| {
                 let c = &self.conjs[ci];
-                !c.done && c.pure && c.on_of.is_none() && c.mask & !joined == 0
+                let waited = |j| joined & bit(j) != 0 && self.is_filter(c);
+                !c.done && c.mask & !joined == 0 && c.on_of.map_or(c.pure, waited)
             })
             .collect();
         for &ci in &ready {
@@ -1008,23 +1049,25 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
                 }
                 self.conjs[ci].done = true;
             }
-            let hashable = keys
-                .iter()
-                .copied()
-                .filter(|&(ci, here, there)| self.edge_is_hashable(ci, here, there))
-                .collect();
             joined |= bit(leaf);
             steps.push(Step {
                 leaf,
                 left_join: self.parts[leaf].left_join,
+                hashable: self.hashable_keys(&keys),
                 keys,
-                hashable,
                 residual,
                 table: None,
                 filters: self.claim_filters(joined),
             });
         }
         (first_filters, steps)
+    }
+
+    fn hashable_keys(&self, keys: &[KeyCols]) -> Vec<KeyCols> {
+        keys.iter()
+            .copied()
+            .filter(|&(ci, here, there)| self.edge_is_hashable(ci, here, there))
+            .collect()
     }
 
     fn where_enforced(&self) -> bool {
@@ -1035,13 +1078,12 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
     /// conjunct is left for the caller to apply.
     fn join_all(&mut self, row_cap: Option<usize>) -> SqlResult<Vec<u32>> {
         let n = self.leaf_count();
-        let order = self.join_order();
+        let order = self.join_order(0);
         let in_order = order.iter().enumerate().all(|(i, &l)| i == l);
         let (first_filters, mut steps) = self.plan_steps(&order);
         let cap = row_cap
             .filter(|_| in_order && self.where_enforced())
             .unwrap_or(usize::MAX);
-        let mut mem = self.exec.make_mem_guard();
         let first = order[0];
         let total = self.rows[first].len();
         let mut out: Vec<u32> = Vec::new();
@@ -1053,19 +1095,8 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
             for (i, t) in tuples.chunks_exact_mut(n).enumerate() {
                 t[first] = (start + i) as u32;
             }
-            self.filter_tuples(&mut tuples, &first_filters)?;
-            let last = steps.len() - 1;
-            for (i, step) in steps.iter_mut().enumerate() {
-                // Only the final step may stop early, and only if nothing filters its output.
-                let want = if i == last && step.filters.is_empty() {
-                    cap - out.len() / n
-                } else {
-                    usize::MAX
-                };
-                tuples = self.join_step(step, &tuples, want)?;
-                mem.reserve((tuples.len() as u64).saturating_mul(4))?;
-                self.filter_tuples(&mut tuples, &step.filters)?;
-            }
+            let want = cap - out.len() / n;
+            let tuples = self.run_steps(tuples, &first_filters, &mut steps, want)?;
             if out.is_empty() {
                 out = tuples;
             } else {
@@ -1081,6 +1112,31 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
             out = chunks.concat();
         }
         Ok(out)
+    }
+
+    /// Join the other tables to `tuples`, which hold rows of the first one. At least `want`
+    /// tuples come out, if there are that many.
+    fn run_steps(
+        &mut self,
+        mut tuples: Vec<u32>,
+        first_filters: &[usize],
+        steps: &mut [Step],
+        want: usize,
+    ) -> SqlResult<Vec<u32>> {
+        self.filter_tuples(&mut tuples, first_filters)?;
+        let last = steps.len() - 1;
+        for (i, step) in steps.iter_mut().enumerate() {
+            // Only the final step may stop early, and only if nothing filters its output.
+            let want = if i == last && step.filters.is_empty() {
+                want
+            } else {
+                usize::MAX
+            };
+            tuples = self.join_step(step, &tuples, want)?;
+            self.mem.reserve((tuples.len() as u64).saturating_mul(4))?;
+            self.filter_tuples(&mut tuples, &step.filters)?;
+        }
+        Ok(tuples)
     }
 
     fn filter_tuples(&mut self, tuples: &mut Vec<u32>, filters: &[usize]) -> SqlResult<()> {
@@ -1210,19 +1266,24 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
         e.aff != Affinity::Text || !(has_number(here) && has_number(there))
     }
 
-    /// Build the joined rows, moving each table row into its last use.
-    fn materialize(&mut self, tuples: &[u32]) -> SqlResult<Vec<Vec<SqlValue>>> {
+    /// Build the joined rows, moving each table row into its last use, except for the leaves in
+    /// `keep`: their rows are left as they are.
+    fn materialize(&mut self, tuples: &[u32], keep: u64) -> SqlResult<Vec<Vec<SqlValue>>> {
         let n = self.leaf_count();
-        for key in &self.computed {
+        for key in self.computed.iter().filter(|k| keep & bit(k.leaf) == 0) {
             let width = self.scope.end_of(key.leaf) - self.scope.base[key.leaf];
             for row in &mut self.rows[key.leaf] {
                 row.truncate(width);
             }
         }
-        let mut uses: Vec<Vec<u32>> = self.rows.iter().map(|r| vec![0; r.len()]).collect();
+        let counted = |(leaf, rows): (usize, &Vec<Vec<SqlValue>>)| match keep & bit(leaf) {
+            0 => vec![0; rows.len()],
+            _ => Vec::new(),
+        };
+        let mut uses: Vec<Vec<u32>> = self.rows.iter().enumerate().map(counted).collect();
         for t in tuples.chunks_exact(n) {
             for (leaf, &r) in t.iter().enumerate() {
-                if r != NULL_ROW {
+                if r != NULL_ROW && keep & bit(leaf) == 0 {
                     uses[leaf][r as usize] += 1;
                 }
             }
@@ -1239,6 +1300,11 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
                     continue;
                 }
                 let r = r as usize;
+                if keep & bit(leaf) != 0 {
+                    let width = self.scope.end_of(leaf) - self.scope.base[leaf];
+                    row.extend_from_slice(&self.rows[leaf][r][..width]);
+                    continue;
+                }
                 uses[leaf][r] -= 1;
                 if uses[leaf][r] == 0 {
                     row.append(&mut self.rows[leaf][r]);
@@ -1256,7 +1322,8 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
 }
 
 impl QueryExec<'_> {
-    /// Plan and run a join, or return `None` to leave it to the general join code.
+    /// Plan and run a join, or return `None` to leave it to the general join code. When only
+    /// validating, this checks the `ON` clauses and returns no rows.
     ///
     /// `names_complete` is false when `source` is only part of the `FROM` clause; names it does
     /// not define are then left alone instead of being treated as outer-query columns.
@@ -1270,9 +1337,10 @@ impl QueryExec<'_> {
         outer_scopes: &[EvalScope<'_>],
         env: &EvalEnv<'_>,
         row_cap: Option<usize>,
+        ordered_cap: Option<(&SelectCore, &[OrderingTerm], usize)>,
         depth: usize,
     ) -> SqlResult<Option<PlannedJoin>> {
-        if self.validate_only || !matches!(source, FromSource::Join { .. }) {
+        if !matches!(source, FromSource::Join { .. }) {
             return Ok(None);
         }
         let mut parts = Vec::new();
@@ -1295,7 +1363,7 @@ impl QueryExec<'_> {
         }
         let filters: Vec<Option<Expr>> = (0..n)
             .map(|leaf| {
-                known[leaf].is_none().then(|| {
+                (known[leaf].is_none() && !self.validate_only).then(|| {
                     self.leaf_filter(&parts, leaf, &known, where_expr, names_complete, outer_scopes, env)
                 })?
             })
@@ -1383,8 +1451,16 @@ impl QueryExec<'_> {
         let clauses = parts
             .iter()
             .enumerate()
-            .filter_map(|(j, p)| p.on.map(|e| (Some(j), j, e)))
-            .chain(where_expr.map(|e| (None, n - 1, e)));
+            .filter_map(|(j, p)| {
+                p.on.map(|e| {
+                    let wide = !p.left_join
+                        && names_complete
+                        && self.on_needs_later_tables(&scope, e, j, outer_scopes);
+                    (Some(j), if wide { n - 1 } else { j }, e)
+                })
+            })
+            .chain(where_expr.map(|e| (None, n - 1, e)))
+            .collect::<Vec<_>>();
         for (on_of, upto, clause) in clauses {
             let mut exprs = Vec::new();
             collect_and_conjuncts(clause, &mut exprs);
@@ -1437,19 +1513,28 @@ impl QueryExec<'_> {
             }
             // Report bad names now: a join without candidate rows never evaluates its `ON`, and a
             // `WHERE` that cannot be resolved must not cost a full join first.
-            if !simple && (on_of.is_some() || names_complete) {
-                let end = scope.end_of(upto);
-                let mut scopes = outer_scopes.to_vec();
-                let mut sc = EvalScope::simple(&scope.columns[..end], &[]);
-                sc.hidden_unqualified = Some(&scope.using_hidden[..end]);
-                sc.source_ids = Some(&scope.source_ids[..end]);
-                scopes.push(sc);
-                self.validate_expr_and_subqueries(clause, &scopes)?;
+            if !simple && (on_of.is_some() || (names_complete && !self.validate_only)) {
+                self.validate_on_leaves(&scope, clause, upto, outer_scopes)?;
             }
+        }
+
+        if self.validate_only {
+            return Ok(Some(PlannedJoin {
+                rel: Relation {
+                    columns: scope.columns,
+                    star_hidden: scope.star_hidden,
+                    using_hidden: scope.using_hidden,
+                    source_ids: scope.source_ids,
+                    rows: Vec::new(),
+                },
+                where_enforced: false,
+            }));
         }
 
         simplify_left_joins(&scope, &mut parts, &conjs);
 
+        let first_rows = ordered_cap
+            .and_then(|(core, terms, cap)| self.first_rows_of_join(core, terms, cap, &scope, &tables));
         let (out_rows, where_enforced) = {
             let mut run = JoinRun {
                 exec: self,
@@ -1465,9 +1550,17 @@ impl QueryExec<'_> {
                 scratch: vec![SqlValue::Null; scope.width()],
                 mem: self.make_mem_guard(),
             };
-            run.read_all()?;
-            let tuples = run.join_all(row_cap)?;
-            (run.materialize(&tuples)?, run.where_enforced())
+            let rows_in_order = match &first_rows {
+                Some((key, first)) => run.join_in_order(*key, first)?,
+                None => None,
+            };
+            if let Some(rows) = rows_in_order {
+                (rows, true)
+            } else {
+                run.read_all()?;
+                let tuples = run.join_all(row_cap)?;
+                (run.materialize(&tuples, 0)?, run.where_enforced())
+            }
         };
         Ok(Some(PlannedJoin {
             rel: Relation {
@@ -1479,6 +1572,84 @@ impl QueryExec<'_> {
             },
             where_enforced,
         }))
+    }
+
+    /// Check the names in `clause` against leaves `0..=upto`.
+    fn validate_on_leaves(
+        &self,
+        scope: &JoinScope,
+        clause: &Expr,
+        upto: usize,
+        outer_scopes: &[EvalScope<'_>],
+    ) -> SqlResult<()> {
+        let end = scope.end_of(upto);
+        let mut scopes = outer_scopes.to_vec();
+        let mut sc = EvalScope::simple(&scope.columns[..end], &[]);
+        sc.hidden_unqualified = Some(&scope.using_hidden[..end]);
+        sc.source_ids = Some(&scope.source_ids[..end]);
+        scopes.push(sc);
+        self.validate_expr_and_subqueries(clause, &scopes)
+    }
+
+    /// The `ON` of an inner join counts as part of `WHERE`, so it may mention tables that are
+    /// joined later. Does the `ON` of leaf `j` do that?
+    fn on_needs_later_tables(
+        &self,
+        scope: &JoinScope,
+        on: &Expr,
+        j: usize,
+        outer_scopes: &[EvalScope<'_>],
+    ) -> bool {
+        let all = scope.base.len() - 2;
+        let mut facts = ExprFacts {
+            refs: Vec::new(),
+            resolved: true,
+            pure: true,
+            simple: true,
+        };
+        if j < all {
+            walk_facts(self, scope, on, j, &mut facts);
+        }
+        // Not simple: a name was not found, or there may be one in a subquery.
+        !facts.simple
+            && (mentions_later_leaf(scope, on, j, all)
+                || (self.validate_on_leaves(scope, on, j, outer_scopes).is_err()
+                    && self.validate_on_leaves(scope, on, all, outer_scopes).is_ok()))
+    }
+
+    /// The first `cap` rows by `terms`, as rows of the join in the order of a column of one of its
+    /// tables. Returns that column too.
+    fn first_rows_of_join<'t>(
+        &'t self,
+        core: &'t SelectCore,
+        terms: &'t [OrderingTerm],
+        cap: usize,
+        scope: &'t JoinScope,
+        tables: &[Option<TableLeaf<'_>>],
+    ) -> Option<(usize, FirstRows<'t>)> {
+        let (first, rest) = terms.split_first()?;
+        let term = self.order_term(core, first)?;
+        let Expr::Column(c) = term.expr else {
+            return None;
+        };
+        let key =
+            resolve_direct_from_col(c, &scope.columns, &scope.using_hidden, &scope.source_ids)?;
+        let leaf = scope.leaf_of[key];
+        let table = tables[leaf].as_ref()?;
+        let column = Some(key - scope.base[leaf]).filter(|&i| i < table.tmeta.columns.len());
+        let own = scope.columns[key].collation.as_str();
+        let collation = term.collation.filter(|_| column.is_some()).unwrap_or(own);
+        let first = FirstRows {
+            order: RowOrder {
+                column,
+                collation,
+                desc: term.desc,
+            },
+            collation: self.scan_order_collation(terms, collation, term.desc, term.nulls_first)?,
+            cap,
+            exact: rest.is_empty(),
+        };
+        Some((key, first))
     }
 
     /// Metadata of a base table; `None` if the name is a CTE, view or table-valued function.
