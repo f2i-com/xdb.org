@@ -11,6 +11,7 @@ mod nesting;
 pub mod pager;
 pub mod record;
 mod rename;
+mod schema_functions;
 pub mod seed;
 pub(crate) mod trigger;
 

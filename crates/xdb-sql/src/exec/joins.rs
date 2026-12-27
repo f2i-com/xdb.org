@@ -26,12 +26,13 @@ use super::planner::{
     coerce_seek_value, hint_rank, index_affinity_ok, rowid_equal_to, seek_list_is_cheaper,
     sort_dedup_values, SeekCol, SeekTarget, TaggedConj,
 };
+use super::hashing::{finish, hash_text, hash_value};
 use super::ordered::FirstRows;
 use super::pushdown::{freeze, is_comparison, is_constant, stand_in};
 use super::{
     apply_numeric_affinity, collect_and_conjuncts, compare_op, comparison_affinity,
     comparison_collation_name, estimate_row_bytes, eval_expr, expr_affinity, expr_collation, is_valid_schema_name, join_flag,
-    real_to_exact_i64, resolve_direct_from_col, Affinity, BinaryOp, BuiltinCollation, Collation, CompareOp, EvalEnv,
+    resolve_direct_from_col, Affinity, BinaryOp, BuiltinCollation, Collation, CompareOp, EvalEnv,
     EvalScope, Expr, FromSource, LikeOperator, MemoryGuard, OperandCollation, OrderingTerm,
     QueryExec, Relation, RowOrder, ScopeColumn, SelectCore,
     SqlError, SqlResult, SqlValue, TableScanHint, TextEncoding,
@@ -479,75 +480,25 @@ fn simplify_left_joins(scope: &JoinScope, parts: &mut [JoinPart<'_>], conjs: &[C
 
 // ───────────────────────────── hashing ─────────────────────────────
 
-fn mix(h: u64, w: u64) -> u64 {
-    (h.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95)
-}
-
-fn finish(mut h: u64) -> u64 {
-    h ^= h >> 33;
-    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
-    h ^ (h >> 33)
-}
-
-fn hash_bytes(mut h: u64, bytes: impl ExactSizeIterator<Item = u8>) -> u64 {
-    h = mix(h, bytes.len() as u64);
-    let mut word = 0u64;
-    let mut n = 0u32;
-    for b in bytes {
-        word = (word << 8) | u64::from(b);
-        n += 1;
-        if n == 8 {
-            h = mix(h, word);
-            word = 0;
-            n = 0;
-        }
-    }
-    mix(h, word)
-}
-
-fn hash_text(h: u64, b: &[u8], kind: BuiltinCollation) -> u64 {
-    match kind {
-        BuiltinCollation::Binary => hash_bytes(h, b.iter().copied()),
-        BuiltinCollation::Nocase => {
-            // Text comparison under NOCASE stops at a NUL byte, so nothing after one may count.
-            let end = b.iter().position(|&x| x == 0).unwrap_or(b.len());
-            hash_bytes(h, b[..end].iter().map(u8::to_ascii_lowercase))
-        }
-        BuiltinCollation::Rtrim => {
-            let end = b.iter().rposition(|&x| x != b' ').map_or(0, |p| p + 1);
-            hash_bytes(h, b[..end].iter().copied())
-        }
-    }
-}
-
 impl Edge<'_> {
     /// Hash such that any two values equal under this comparison collide. `None` for `NULL`,
     /// which equals nothing.
     fn hash(&self, h: u64, v: &SqlValue) -> Option<u64> {
         let kind = self.hash_kind.unwrap_or(BuiltinCollation::Binary);
-        let hash_num = |v: &SqlValue| match v {
-            SqlValue::Int(i) => mix(h, *i as u64),
-            SqlValue::Real(r) => match real_to_exact_i64(*r) {
-                Some(i) => mix(h, i as u64),
-                None => mix(h ^ 1, r.to_bits()),
-            },
-            _ => h,
-        };
         Some(match v {
             SqlValue::Null => return None,
             SqlValue::Int(_) | SqlValue::Real(_) if self.aff == Affinity::Text => {
-                hash_text(h ^ 2, number_to_text(v)?.as_bytes(), kind)
+                hash_text(h, number_to_text(v)?.as_bytes(), kind)
             }
-            SqlValue::Int(_) | SqlValue::Real(_) => hash_num(v),
             SqlValue::Text(b) => {
                 if self.aff >= Affinity::Numeric {
                     if let Some(num) = apply_numeric_affinity(b, false) {
-                        return Some(hash_num(&num));
+                        return Some(hash_value(h, &num, kind));
                     }
                 }
-                hash_text(h ^ 2, b, kind)
+                hash_value(h, v, kind)
             }
-            SqlValue::Blob(b) => hash_bytes(h ^ 3, b.iter().copied()),
+            _ => hash_value(h, v, kind),
         })
     }
 

@@ -3346,6 +3346,477 @@ fn altered_schemas_match_sqlite() {
     check(&setup, &cases, None);
 }
 
+/// Groups and aggregates over rows that are not collected first.
+#[test]
+fn groups_and_aggregates_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b TEXT, c, k TEXT COLLATE NOCASE, e TEXT COLLATE RTRIM, f REAL, g INT)"#,
+        r#"CREATE TABLE u(id INTEGER PRIMARY KEY, a INT)"#,
+        r#"CREATE TABLE none(id INTEGER PRIMARY KEY, a INT, b TEXT, g INT)"#,
+        r#"INSERT INTO t VALUES (1, 3, 'ab', 1, 'x', 'p', 0.5, 1), (2, NULL, 'AB', 1.0, 'X', 'p  ', 7.25, 1), (3, 5, 'cd', '1', 'y', 'q', NULL, 2), (4, 3, NULL, x'31', NULL, NULL, -2, 2), (5, 3, 'ab', NULL, 'Y', ' p', 9, 3), (6, 8, 'a', 'Ab', 'x', 'q ', 9, 3), (7, 1, 'Cd', 'aB', 'z', '', 0, 3), (8, 5, 'cd', 1, 'Z', 'p', 0.5, 2)"#,
+        r#"INSERT INTO u VALUES (1, 10), (2, NULL), (3, 5), (4, 2)"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT count(*), count(b), count(DISTINCT b), count(DISTINCT k), count(DISTINCT c) FROM t"#,
+            r#"8,7,5,3,5"#,
+        ),
+        (
+            r#"SELECT sum(a), total(a), avg(a), sum(DISTINCT a), sum(a) FILTER (WHERE g > 1), avg(a) FILTER (WHERE g > 1) FROM t"#,
+            r#"28,28.0,4.0,17,25,4.166666666666667"#,
+        ),
+        (
+            r#"SELECT min(k), max(k), min(e), hex(max(DISTINCT c)), min(a) FILTER (WHERE 0) FROM t"#,
+            r#"'x','z','','31',NULL"#,
+        ),
+        (r#"SELECT sum(a), sum(b) FROM none"#, r#"NULL,NULL"#),
+        (r#"SELECT count(*), max(a), id FROM none"#, r#"0,NULL,NULL"#),
+        (r#"SELECT g, count(*) FROM none GROUP BY g"#, r#""#),
+        (r#"SELECT max(f), id, b FROM t"#, r#"9.0,5,'ab'"#),
+        (r#"SELECT min(f), id, b FROM t"#, r#"-2.0,4,NULL"#),
+        (
+            r#"SELECT g, max(f), id FROM t GROUP BY g ORDER BY g"#,
+            r#"1,7.25,2; 2,0.5,8; 3,9.0,5"#,
+        ),
+        (
+            r#"SELECT g, min(f), id, count(*) FROM t WHERE id > 4 GROUP BY g ORDER BY g"#,
+            r#"2,0.5,8,1; 3,0.0,7,3"#,
+        ),
+        (
+            r#"SELECT k, count(*) FROM t GROUP BY k ORDER BY min(id)"#,
+            r#"'x',3; 'y',2; NULL,1; 'z',2"#,
+        ),
+        (
+            r#"SELECT e, count(*) FROM t GROUP BY e ORDER BY min(id)"#,
+            r#"'p',3; 'q',2; NULL,1; ' p',1; '',1"#,
+        ),
+        (
+            r#"SELECT b, count(*) FROM t GROUP BY b COLLATE NOCASE ORDER BY min(id)"#,
+            r#"'ab',3; 'cd',3; NULL,1; 'a',1"#,
+        ),
+        (
+            r#"SELECT hex(c), typeof(c), count(*) FROM t GROUP BY c ORDER BY min(id)"#,
+            r#"'31','integer',3; '31','text',1; '31','blob',1; '','null',1; '4162','text',1; '6142','text',1"#,
+        ),
+        (
+            r#"SELECT substr(b, 1, 1) AS s, g % 2, count(*), sum(a) FROM t GROUP BY s, 2 ORDER BY min(id)"#,
+            r#"'a',1,3,14; 'A',1,1,NULL; 'c',0,2,10; NULL,0,1,3; 'C',1,1,1"#,
+        ),
+        (
+            r#"SELECT upper(b) AS s, count(*) FROM t GROUP BY 1 COLLATE BINARY HAVING count(*) > 1 ORDER BY s"#,
+            r#"'AB',3; 'CD',3"#,
+        ),
+        (
+            r#"SELECT coalesce(a, f) AS v, max(id), g FROM t GROUP BY v, g HAVING max(id) > 3 ORDER BY max(id)"#,
+            r#"3,4,2; 3,5,3; 8,6,3; 1,7,3; 5,8,2"#,
+        ),
+        (
+            r#"SELECT g, group_concat(DISTINCT k), group_concat(b, g), json_group_array(DISTINCT a) FROM t GROUP BY g ORDER BY g"#,
+            r#"1,'x','ab1AB','[3,null]'; 2,'y,Z','cd2cd','[5,3]'; 3,'Y,x,z','ab3a3Cd','[3,8,1]'"#,
+        ),
+        (
+            r#"SELECT g + 1, sum(a) + sum(f), sum(a) * 2, sum(a) FROM t GROUP BY g + 1 ORDER BY 1"#,
+            r#"2,10.75,6,3; 3,11.5,26,13; 4,30.0,24,12"#,
+        ),
+        (
+            r#"SELECT rowid % 2, count(*), max(rowid) FROM t GROUP BY 1 ORDER BY 1"#,
+            r#"0,4,8; 1,4,7"#,
+        ),
+        (
+            r#"SELECT u.id, (SELECT count(*) FROM t WHERE t.g = u.id), (SELECT sum(t.a + u.id) FROM t WHERE t.g < u.id), (SELECT max(b) FROM t WHERE t.g = u.id GROUP BY k ORDER BY 1 LIMIT 1) FROM u ORDER BY u.id"#,
+            r#"1,2,NULL,'ab'; 2,3,5,NULL; 3,3,28,'Cd'; 4,0,56,NULL"#,
+        ),
+        (
+            r#"SELECT u.id, sum(t.a), sum(u.a), count(DISTINCT t.k) FROM u LEFT JOIN t ON t.g = u.id GROUP BY u.id ORDER BY u.id"#,
+            r#"1,3,20,1; 2,13,NULL,2; 3,12,15,3; 4,NULL,2,0"#,
+        ),
+        (
+            r#"SELECT g, n FROM (SELECT g, count(*) AS n FROM t GROUP BY g) WHERE n > 2 ORDER BY g"#,
+            r#"2,3; 3,3"#,
+        ),
+        (
+            r#"SELECT count(*) = count(DISTINCT r) FROM (SELECT random() AS r, count(*) FROM t GROUP BY r)"#,
+            r#"1"#,
+        ),
+        (
+            r#"SELECT sum(9223372036854775807) FROM t"#,
+            r#"error: integer overflow"#,
+        ),
+        (
+            r#"SELECT sum(DISTINCT a, b) FROM t"#,
+            r#"error: wrong number of arguments to function sum()"#,
+        ),
+        (
+            r#"SELECT count(DISTINCT *) FROM t"#,
+            r#"error: near "*": syntax error"#,
+        ),
+        (
+            r#"SELECT sum(nope) FROM none"#,
+            r#"error: no such column: nope"#,
+        ),
+        (
+            r#"SELECT count(*) FROM none GROUP BY nope"#,
+            r#"error: no such column: nope"#,
+        ),
+        (
+            r#"SELECT count(*) FROM t GROUP BY 3"#,
+            r#"error: 1st GROUP BY term out of range - should be between 1 and 1"#,
+        ),
+        (
+            r#"SELECT count(*) AS n FROM t GROUP BY n"#,
+            r#"error: aggregate functions are not allowed in the GROUP BY clause"#,
+        ),
+        (
+            r#"SELECT DISTINCT count(*) FROM t GROUP BY g ORDER BY 1"#,
+            r#"2; 3"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
+/// Result names in the aggregates and windows of `HAVING` and `ORDER BY`, and which functions are refused where.
+#[test]
+fn aliases_in_aggregates_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE t(x INT,b TEXT,g INT)"#,
+        r#"INSERT INTO t VALUES(1,'a',1),(2,'A',1),(2,'b',2),(5,NULL,2)"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT g, x * 2 AS y FROM t GROUP BY g HAVING sum(y) > 6"#,
+            r#"2,4"#,
+        ),
+        (
+            r#"SELECT g, x * 2 AS y FROM t GROUP BY g HAVING count(*) FILTER (WHERE y > 3) > 1"#,
+            r#"2,4"#,
+        ),
+        (
+            r#"SELECT g, x * 2 AS y FROM t GROUP BY g ORDER BY max(y) DESC"#,
+            r#"2,10; 1,4"#,
+        ),
+        (
+            r#"SELECT g, x * 2 AS y, sum(x * 2) FROM t GROUP BY g ORDER BY sum(y) DESC, g"#,
+            r#"2,4,14; 1,2,6"#,
+        ),
+        (
+            r#"SELECT g AS x, sum(x) FROM t GROUP BY g HAVING sum(x) > 3 ORDER BY sum(x)"#,
+            r#"2,7"#,
+        ),
+        (
+            r#"SELECT g, x AS y FROM t GROUP BY g HAVING group_concat(y ORDER BY y DESC) <> '' ORDER BY g"#,
+            r#"1,1; 2,2"#,
+        ),
+        (
+            r#"SELECT count(*), x + 0 AS y FROM t WHERE x = 1 HAVING sum(y) > 0"#,
+            r#"1,1"#,
+        ),
+        (
+            r#"SELECT g, sum(x) AS y FROM t GROUP BY g HAVING sum(y) > 1"#,
+            r#"error: misuse of aliased aggregate y"#,
+        ),
+        (
+            r#"SELECT g, rank() OVER () AS y FROM t GROUP BY g ORDER BY sum(y)"#,
+            r#"error: misuse of aliased window function y"#,
+        ),
+        (
+            r#"SELECT g, x * 2 AS y FROM t GROUP BY g HAVING sum(t.y) > 6"#,
+            r#"error: no such column: t.y"#,
+        ),
+        (
+            r#"SELECT g, b || '!' AS y FROM t WHERE y <> 'a!' GROUP BY g HAVING count(DISTINCT y) > 0 ORDER BY min(y)"#,
+            r#"1,'A!'; 2,'b!'"#,
+        ),
+        (
+            r#"SELECT 1 FROM t GROUP BY count(*)"#,
+            r#"error: aggregate functions are not allowed in the GROUP BY clause"#,
+        ),
+        (
+            r#"SELECT 1 FROM t GROUP BY 1+max(x)"#,
+            r#"error: aggregate functions are not allowed in the GROUP BY clause"#,
+        ),
+        (
+            r#"SELECT 1 FROM t GROUP BY row_number() OVER ()"#,
+            r#"error: misuse of window function row_number()"#,
+        ),
+        (
+            r#"SELECT row_number() OVER () FROM t GROUP BY 1"#,
+            r#"error: misuse of window function row_number()"#,
+        ),
+        (
+            r#"SELECT x FROM t WHERE sum(x)>1"#,
+            r#"error: misuse of aggregate function sum()"#,
+        ),
+        (
+            r#"SELECT x FROM t WHERE row_number() OVER ()>1"#,
+            r#"error: misuse of window function row_number()"#,
+        ),
+        (
+            r#"SELECT x FROM t WHERE sum(x) OVER ()>1"#,
+            r#"error: misuse of window function sum()"#,
+        ),
+        (
+            r#"SELECT sum(row_number() OVER ()) FROM t"#,
+            r#"error: misuse of window function row_number()"#,
+        ),
+        (
+            r#"SELECT sum(sum(x)) FROM t"#,
+            r#"error: misuse of aggregate function sum()"#,
+        ),
+        (
+            r#"SELECT sum(x) FILTER (WHERE max(x)>1) FROM t"#,
+            r#"error: misuse of aggregate function max()"#,
+        ),
+        (
+            r#"SELECT sum(x) FILTER (WHERE rank() OVER ()>1) FROM t"#,
+            r#"error: misuse of window function rank()"#,
+        ),
+        (
+            r#"SELECT group_concat(x ORDER BY sum(x)) FROM t"#,
+            r#"error: misuse of aggregate function sum()"#,
+        ),
+        (
+            r#"SELECT g,sum(x) FROM t GROUP BY g HAVING row_number() OVER ()>1"#,
+            r#"error: misuse of window function row_number()"#,
+        ),
+        (
+            r#"SELECT x FROM t LIMIT sum(1)"#,
+            r#"error: misuse of aggregate function sum()"#,
+        ),
+        (
+            r#"SELECT * FROM t a JOIN t b ON sum(a.x)=1"#,
+            r#"error: misuse of aggregate function sum()"#,
+        ),
+        (
+            r#"SELECT * FROM t a JOIN t b ON rank() OVER ()=1"#,
+            r#"error: misuse of window function rank()"#,
+        ),
+        (
+            r#"SELECT x FROM t ORDER BY count(*)"#,
+            r#"error: misuse of aggregate: count()"#,
+        ),
+        (
+            r#"SELECT x FROM t ORDER BY 1+sum(x)"#,
+            r#"error: misuse of aggregate: sum()"#,
+        ),
+        (
+            r#"SELECT rank() OVER () AS c FROM t GROUP BY c"#,
+            r#"error: misuse of aliased window function c"#,
+        ),
+        (
+            r#"SELECT rank() OVER () AS c FROM t WHERE c>1"#,
+            r#"error: misuse of aliased window function c"#,
+        ),
+        (
+            r#"UPDATE t SET x=sum(x)"#,
+            r#"error: misuse of aggregate function sum()"#,
+        ),
+        (
+            r#"UPDATE t SET x=1 WHERE sum(x)>1"#,
+            r#"error: misuse of aggregate function sum()"#,
+        ),
+        (
+            r#"UPDATE t SET x=rank() OVER ()"#,
+            r#"error: misuse of window function rank()"#,
+        ),
+        (
+            r#"DELETE FROM t WHERE count(*)>1"#,
+            r#"error: misuse of aggregate function count()"#,
+        ),
+        (
+            r#"INSERT INTO t(x) VALUES(rank() OVER ())"#,
+            r#"error: misuse of window function rank()"#,
+        ),
+        (r#"SELECT sum(x) OVER (ORDER BY sum(x)) FROM t"#, r#"1"#),
+        (
+            r#"SELECT sum(x) OVER (ORDER BY rank() OVER ()) FROM t"#,
+            r#"error: misuse of window function rank()"#,
+        ),
+        (
+            r#"SELECT sum(rank() OVER ()) OVER () FROM t"#,
+            r#"error: misuse of window function rank()"#,
+        ),
+        (
+            r#"SELECT x+1 AS y,sum(g) OVER (ORDER BY y) FROM t"#,
+            r#"error: no such column: y"#,
+        ),
+        (
+            r#"SELECT x+1 AS y FROM t ORDER BY sum(y) OVER (ORDER BY y DESC)"#,
+            r#"6; 3; 3; 2"#,
+        ),
+        (
+            r#"SELECT x+1 AS y FROM t ORDER BY row_number() OVER (ORDER BY y DESC)"#,
+            r#"6; 3; 3; 2"#,
+        ),
+        (
+            r#"SELECT g,x+1 AS y FROM t GROUP BY g HAVING EXISTS(SELECT 1 FROM t s WHERE s.x=y)"#,
+            r#"1,2"#,
+        ),
+        (
+            r#"SELECT x+1 AS y,g FROM t ORDER BY rank() OVER (PARTITION BY g ORDER BY y),y"#,
+            r#"2,1; 3,2; 3,1; 6,2"#,
+        ),
+        (
+            r#"SELECT x+1 AS y,g FROM t ORDER BY sum(g) FILTER (WHERE y>2) OVER (ORDER BY g),y"#,
+            r#"2,1; 3,1; 3,2; 6,2"#,
+        ),
+        (r#"SELECT sum(1)"#, r#"1"#),
+        (
+            r#"SELECT (SELECT 1 WHERE sum(1)>0)"#,
+            r#"error: misuse of aggregate function sum()"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
+/// Functions in `CHECK` constraints, generated columns and indexes are checked when they are defined.
+#[test]
+fn functions_in_schemas_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE t(x INT, b TEXT, g INT)"#,
+        r#"CREATE TABLE d6(a, b AS (strftime('%Y', a)))"#,
+    ];
+    let cases = [
+        (
+            r#"CREATE TABLE a1(a CHECK(sum(a)>1))"#,
+            r#"error: misuse of aggregate function sum() -> 2"#,
+        ),
+        (
+            r#"CREATE TABLE a2(a CHECK(rank() OVER ()>1))"#,
+            r#"error: misuse of window function rank() -> 2"#,
+        ),
+        (
+            r#"CREATE TABLE a3(a CHECK(max(a)>1))"#,
+            r#"error: misuse of aggregate function max() -> 2"#,
+        ),
+        (r#"CREATE TABLE a4(a CHECK(max(a,1)>1))"#, r#"-> 3"#),
+        (
+            r#"CREATE TABLE a5(a, b AS (sum(a)))"#,
+            r#"error: misuse of aggregate function sum() -> 2"#,
+        ),
+        (
+            r#"CREATE TABLE a6(a, b AS (rank() OVER ()))"#,
+            r#"error: misuse of window function rank() -> 2"#,
+        ),
+        (
+            r#"CREATE TABLE a7(a CHECK(nope(a)))"#,
+            r#"error: no such function: nope -> 2"#,
+        ),
+        (
+            r#"CREATE TABLE a8(a CHECK(lower(a,1)))"#,
+            r#"error: wrong number of arguments to function lower() -> 2"#,
+        ),
+        (
+            r#"CREATE TABLE a9(a, b AS (nope(a)))"#,
+            r#"error: no such function: nope -> 2"#,
+        ),
+        (
+            r#"CREATE TABLE b1(a CHECK((SELECT 1)))"#,
+            r#"error: subqueries prohibited in CHECK constraints -> 2"#,
+        ),
+        (
+            r#"CREATE TABLE b2(a CHECK(zz>1))"#,
+            r#"error: no such column: zz -> 2"#,
+        ),
+        (r#"CREATE TABLE b3(a CHECK(random()>1))"#, r#"-> 3"#),
+        (
+            r#"CREATE TABLE b4(a, b AS (random()))"#,
+            r#"error: non-deterministic functions prohibited in generated columns -> 2"#,
+        ),
+        (
+            r#"CREATE TABLE b5(a CHECK(?1>1))"#,
+            r#"error: parameters prohibited in CHECK constraints -> 2"#,
+        ),
+        (
+            r#"CREATE INDEX i1 ON t(nope(x))"#,
+            r#"error: no such function: nope -> 2"#,
+        ),
+        (
+            r#"CREATE INDEX i2 ON t(x) WHERE sum(x)>1"#,
+            r#"error: misuse of aggregate function sum() -> 2"#,
+        ),
+        (
+            r#"CREATE INDEX i3 ON t(x) WHERE nope(x)"#,
+            r#"error: no such function: nope -> 2"#,
+        ),
+        (
+            r#"CREATE INDEX i4 ON t(rank() OVER ())"#,
+            r#"error: misuse of window function rank() -> 2"#,
+        ),
+        (
+            r#"ALTER TABLE t ADD COLUMN c CHECK(sum(c)>1)"#,
+            r#"error: error in table t after add column: misuse of aggregate function sum() -> 2"#,
+        ),
+        (
+            r#"ALTER TABLE t ADD COLUMN c2 CHECK(zz>1)"#,
+            r#"error: error in table t after add column: no such column: zz -> 2"#,
+        ),
+        (r#"ALTER TABLE t ADD COLUMN c4 AS (nope(x))"#, r#"-> 2"#),
+        (
+            r#"ALTER TABLE t ADD COLUMN c5 AS (random())"#,
+            r#"error: error in table t after add column: non-deterministic functions prohibited in generated columns -> 2"#,
+        ),
+        (
+            r#"ALTER TABLE t ADD COLUMN c7 AS (max(x))"#,
+            r#"error: error in table t after add column: misuse of aggregate function max() -> 2"#,
+        ),
+        (
+            r#"CREATE TABLE d1(a CHECK(count(*)>1))"#,
+            r#"error: misuse of aggregate function count() -> 2"#,
+        ),
+        (r#"CREATE TABLE d3(a, b AS (date('now')))"#, r#"-> 3"#),
+        (
+            r#"CREATE TABLE d4(a, b AS (current_date))"#,
+            r#"error: non-deterministic functions prohibited in generated columns -> 2"#,
+        ),
+        (
+            r#"CREATE TABLE d5(a, b DEFAULT current_date, c CHECK(date('now')>c))"#,
+            r#"-> 3"#,
+        ),
+        (
+            r#"CREATE TABLE d7(a, b AS (sqlite_version()))"#,
+            r#"error: non-deterministic functions prohibited in generated columns -> 2"#,
+        ),
+        (r#"CREATE TABLE d8(a, b DEFAULT (nope(1)))"#, r#"-> 3"#),
+        (r#"CREATE TABLE d9(a, b DEFAULT (random()))"#, r#"-> 3"#),
+        (
+            r#"CREATE INDEX j1 ON d6(random())"#,
+            r#"error: non-deterministic functions prohibited in index expressions -> 2"#,
+        ),
+        (r#"CREATE INDEX j2 ON d6(date(a))"#, r#"-> 3"#),
+        (
+            r#"CREATE INDEX j3 ON d6(sum(a))"#,
+            r#"error: misuse of aggregate function sum() -> 2"#,
+        ),
+        (
+            r#"CREATE INDEX j4 ON d6(a) WHERE random()>1"#,
+            r#"error: non-deterministic functions prohibited in partial index WHERE clauses -> 2"#,
+        ),
+        (
+            r#"CREATE INDEX j5 ON d6(lower(a,1))"#,
+            r#"error: wrong number of arguments to function lower() -> 2"#,
+        ),
+        (
+            r#"CREATE INDEX j6 ON d6(current_time)"#,
+            r#"error: non-deterministic functions prohibited in index expressions -> 2"#,
+        ),
+        (
+            r#"CREATE TABLE e1(a CHECK(rank()))"#,
+            r#"error: misuse of window function rank() -> 2"#,
+        ),
+        (r#"CREATE TABLE e2(a CHECK(json_valid(a)))"#, r#"-> 3"#),
+        (
+            r#"CREATE TABLE e3(a CHECK(iif(a,1,2)), b CHECK(likely(b)), c AS (coalesce(a,b)), d AS (printf('%d',a)), e AS (a->>'$.x'), f AS (a LIKE 'x%'), g AS (a GLOB 'x*'))"#,
+            r#"-> 3"#,
+        ),
+        (r#"CREATE TABLE e5(a CHECK(a MATCH 'x'))"#, r#"-> 3"#),
+    ];
+    check(
+        &setup,
+        &cases,
+        Some(r#"SELECT count(*) FROM sqlite_schema"#),
+    );
+}
+
 /// Steps charged by `sql` on a database of 2,000 users and 6,000 posts.
 fn steps_for(sql: &str) -> u64 {
     let meter = Arc::new(BudgetMeter::new(ResourceLimits::default()));
@@ -3691,4 +4162,55 @@ fn first_rows_of_a_join_do_not_need_the_whole_join() {
         assert!(all_rows >= 3000 && (10..=20).contains(&rows), "{query}: {rows} of {all_rows}");
         assert!(few * 4 < all, "{query}: {few} steps with {limit}, {all} without");
     }
+}
+
+/// Aggregates keep their results and one row for each group, not the table.
+#[test]
+fn aggregates_do_not_collect_rows() {
+    let opts = |max_memory| {
+        let limits = ResourceLimits {
+            max_memory_bytes: max_memory,
+            ..ResourceLimits::default()
+        };
+        ConnectionOptions {
+            meter: Some(Arc::new(BudgetMeter::new(limits))),
+            ..ConnectionOptions::default()
+        }
+    };
+    let mut conn = SqliteConnection::open_in_memory(opts(None)).unwrap();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, g INT, b TEXT)")
+        .unwrap();
+    let rows = "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 3000)";
+    conn.execute(&format!(
+        "INSERT INTO t {rows} SELECT i, i % 5, printf('%0500d', i) FROM c"
+    ))
+    .unwrap();
+    let file = conn.to_bytes();
+
+    // Enough for the file and the pages read from it, but not for the 1.5 MB of texts as well.
+    let limit = opts(Some(2 * file.len() as u64 + 100_000));
+    let conn = SqliteConnection::open_from_owned_bytes(file, None, None, limit).unwrap();
+    for (sql, expected) in [
+        (
+            "SELECT sum(length(b)), count(b), max(b) > '1' FROM t",
+            "1500000|3000|0",
+        ),
+        (
+            "SELECT g, max(id), length(max(b)) FROM t GROUP BY g ORDER BY g LIMIT 1",
+            "0|3000|500",
+        ),
+        (
+            "SELECT g + 1, count(DISTINCT length(b)) FROM t WHERE b > '' GROUP BY 1 LIMIT 1",
+            "2|1",
+        ),
+        ("SELECT count(*) FROM t HAVING min(b) < max(b)", "3000"),
+    ] {
+        let rows = conn
+            .query(sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .rows;
+        let row: Vec<String> = rows[0].iter().map(render_value).collect();
+        assert_eq!(row.join("|"), expected, "{sql}");
+    }
+    assert!(conn.query("SELECT DISTINCT b FROM t").is_err());
 }

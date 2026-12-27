@@ -45,6 +45,12 @@ pub struct ScopeColumn {
     pub is_rowid_alias: bool,
 }
 
+impl ScopeColumn {
+    pub(crate) fn is_named(&self, name: &str) -> bool {
+        self.name.eq_ignore_ascii_case(name)
+    }
+}
+
 /// Maximum recursive expression evaluation depth to prevent host stack overflow.
 const MAX_EVAL_DEPTH: u32 = 1000;
 
@@ -1508,7 +1514,7 @@ pub fn eval_expr_tagged(
                 .is_aggregate(&f.name.name, f.args.len(), f.star)
             {
                 return Err(SqlError::runtime(format!(
-                    "misuse of aggregate: {}()",
+                    "misuse of aggregate function {}()",
                     f.name.name
                 )));
             }
@@ -3546,6 +3552,32 @@ pub fn collect_aggregates<'a>(
 }
 
 /// Collect all window function calls (`f.over.is_some()`) inside `expr`.
+/// Report the first aggregate or window function in `expr`, where neither may be used.
+pub fn reject_aggregates_and_windows(expr: &Expr, options: &QueryOptions) -> SqlResult<()> {
+    let mut found = Vec::new();
+    collect_aggregates(expr, options, &mut found);
+    if let Some(f) = found.first() {
+        return Err(SqlError::runtime(format!(
+            "misuse of aggregate function {}()",
+            f.name.name
+        )));
+    }
+    reject_windows(expr)
+}
+
+/// Report the first window function in `expr`, where none may be used.
+pub(crate) fn reject_windows(expr: &Expr) -> SqlResult<()> {
+    let mut found = Vec::new();
+    collect_windows(expr, &mut found);
+    match found.first() {
+        Some(f) => Err(SqlError::runtime(format!(
+            "misuse of window function {}()",
+            f.name.name
+        ))),
+        None => Ok(()),
+    }
+}
+
 pub fn collect_windows<'a>(expr: &'a Expr, out: &mut Vec<&'a xdb_parser::FunctionExpr>) {
     match expr {
         Expr::Function(f) => {

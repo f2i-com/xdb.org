@@ -158,7 +158,7 @@ impl<'a> QueryExec<'a> {
             || (schema.is_none() && self.ctes.contains_key(&ft.name.name.to_ascii_lowercase()))
             || !is_valid_schema_name(schema)
             || !is_row_local(condition, self.options)
-            || self.expand_where_aliases(core, outer_scopes)?.is_some()
+            || self.expand_aliases(core, None, outer_scopes)?.is_some()
         {
             return Ok(None);
         }

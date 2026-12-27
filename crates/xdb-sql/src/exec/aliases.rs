@@ -1,37 +1,53 @@
-//! `SELECT` aliases used in `WHERE` (`SELECT price * qty AS total ... WHERE total > 100`).
+//! `SELECT` aliases used in `WHERE` (`SELECT price * qty AS total ... WHERE total > 100`) or by the
+//! aggregates of `HAVING` and `ORDER BY` (`... HAVING sum(total) > 100`).
 //!
-//! SQLite resolves an unqualified name in `WHERE` to a table column first, then to a result
-//! alias, and only then to an enclosing query. Replacing alias references with the expression
-//! they stand for gives every later stage (index selection included) a plain predicate.
+//! SQLite resolves an unqualified name there to a table column first, then to a result alias, and
+//! only then to an enclosing query. Replacing alias references with the expression they stand for
+//! gives every later stage (index selection included) a plain expression.
 
 use super::{
-    collect_aggregates, expr_contains_window, Expr, EvalScope, QueryExec, ResultColumn,
-    SelectCore, SqlError, SqlResult,
+    collect_aggregates, expr_contains_window, EvalScope, Expr, FunctionExpr, OrderingTerm,
+    QueryExec, QueryOptions, ResultColumn, SelectCore, SqlError, SqlResult,
 };
-use xdb_parser::ColumnRef;
+use xdb_parser::{expr_children, ColumnRef, WindowRef};
 
 /// Visit every column reference outside nested subqueries, replacing it if `f` returns something.
-pub(super) fn rewrite_columns(expr: &mut Expr, f: &mut dyn FnMut(&ColumnRef) -> SqlResult<Option<Expr>>) -> SqlResult<()> {
-    match expr {
-        Expr::Column(c) => {
-            if let Some(new) = f(c)? {
-                *expr = new;
-            }
+pub(super) fn rewrite_columns(
+    expr: &mut Expr,
+    f: &mut dyn FnMut(&ColumnRef) -> SqlResult<Option<Expr>>,
+) -> SqlResult<()> {
+    rewrite(expr, &mut |e| {
+        let Expr::Column(c) = e else {
+            return Ok(false);
+        };
+        if let Some(new) = f(c)? {
+            *e = new;
         }
+        Ok(true)
+    })
+}
+
+/// Visit every part outside nested subqueries. `f` says whether it is done with a part, whose own
+/// parts are visited otherwise.
+fn rewrite(expr: &mut Expr, f: &mut dyn FnMut(&mut Expr) -> SqlResult<bool>) -> SqlResult<()> {
+    if f(expr)? {
+        return Ok(());
+    }
+    match expr {
         Expr::Unary { operand, .. }
         | Expr::IsNull { operand, .. }
         | Expr::Cast { operand, .. }
         | Expr::Collate { operand, .. }
-        | Expr::InSelect { operand, .. } => rewrite_columns(operand, f)?,
+        | Expr::InSelect { operand, .. } => rewrite(operand, f)?,
         Expr::InTable { operand, args, .. } => {
-            rewrite_columns(operand, f)?;
+            rewrite(operand, f)?;
             for a in args.iter_mut().flatten() {
-                rewrite_columns(a, f)?;
+                rewrite(a, f)?;
             }
         }
         Expr::Binary { left, right, .. } => {
-            rewrite_columns(left, f)?;
-            rewrite_columns(right, f)?;
+            rewrite(left, f)?;
+            rewrite(right, f)?;
         }
         Expr::Like {
             left,
@@ -39,23 +55,23 @@ pub(super) fn rewrite_columns(expr: &mut Expr, f: &mut dyn FnMut(&ColumnRef) -> 
             escape,
             ..
         } => {
-            rewrite_columns(left, f)?;
-            rewrite_columns(right, f)?;
+            rewrite(left, f)?;
+            rewrite(right, f)?;
             if let Some(e) = escape {
-                rewrite_columns(e, f)?;
+                rewrite(e, f)?;
             }
         }
         Expr::Between {
             operand, low, high, ..
         } => {
             for e in [operand, low, high] {
-                rewrite_columns(e, f)?;
+                rewrite(e, f)?;
             }
         }
         Expr::InList { operand, items, .. } => {
-            rewrite_columns(operand, f)?;
+            rewrite(operand, f)?;
             for e in items {
-                rewrite_columns(e, f)?;
+                rewrite(e, f)?;
             }
         }
         Expr::Case {
@@ -65,21 +81,28 @@ pub(super) fn rewrite_columns(expr: &mut Expr, f: &mut dyn FnMut(&ColumnRef) -> 
             ..
         } => {
             for e in operand.iter_mut().chain(else_expr) {
-                rewrite_columns(e, f)?;
+                rewrite(e, f)?;
             }
             for w in whens {
-                rewrite_columns(&mut w.when, f)?;
-                rewrite_columns(&mut w.then, f)?;
+                rewrite(&mut w.when, f)?;
+                rewrite(&mut w.then, f)?;
             }
         }
         Expr::Vector { items, .. } => {
             for e in items {
-                rewrite_columns(e, f)?;
+                rewrite(e, f)?;
             }
         }
         Expr::Function(func) => {
-            for e in &mut func.args {
-                rewrite_columns(e, f)?;
+            let order_by = func.order_by.iter_mut().flatten().map(|t| &mut t.expr);
+            for e in func.args.iter_mut().chain(func.filter.as_deref_mut()).chain(order_by) {
+                rewrite(e, f)?;
+            }
+            if let Some(WindowRef::Spec(spec)) = &mut func.over {
+                let order_by = spec.order_by.iter_mut().flatten().map(|t| &mut t.expr);
+                for e in spec.partition_by.iter_mut().flatten().chain(order_by) {
+                    rewrite(e, f)?;
+                }
             }
         }
         _ => {}
@@ -101,14 +124,38 @@ fn aliased<'q>(core: &'q SelectCore, name: &str) -> Option<&'q Expr> {
     })
 }
 
+/// Are results used by name in `e`, or, with `in_calls`, in the aggregates of `e`?
+fn uses_alias(core: &SelectCore, e: &Expr, in_calls: Option<&QueryOptions>) -> bool {
+    let in_calls = match (e, in_calls) {
+        (Expr::Column(c), None) => {
+            return c.table.is_none() && aliased(core, &c.column.name).is_some();
+        }
+        (Expr::Function(f), Some(options)) if is_call(f, options) => None,
+        _ => in_calls,
+    };
+    expr_children(e)
+        .into_iter()
+        .any(|part| uses_alias(core, part, in_calls))
+}
+
+fn is_call(f: &FunctionExpr, options: &QueryOptions) -> bool {
+    f.over.is_some()
+        || options
+            .functions
+            .is_aggregate(&f.name.name, f.args.len(), f.star)
+}
+
 impl QueryExec<'_> {
-    /// Copy of `core` with result aliases in `WHERE` expanded; `None` if it uses none.
-    pub(super) fn expand_where_aliases(
+    /// Copy of `core` and `order_by` with result aliases expanded; `None` if there are none to
+    /// expand.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn expand_aliases(
         &self,
         core: &SelectCore,
+        order_by: Option<&[OrderingTerm]>,
         outer_scopes: &[EvalScope<'_>],
-    ) -> SqlResult<Option<SelectCore>> {
-        let (Some(from), Some(where_expr)) = (&core.from, &core.where_clause) else {
+    ) -> SqlResult<Option<(SelectCore, Option<Vec<OrderingTerm>>)>> {
+        let Some(from) = &core.from else {
             return Ok(None);
         };
         let has_alias = core
@@ -118,13 +165,13 @@ impl QueryExec<'_> {
         if !has_alias {
             return Ok(None);
         }
-        let mut where_expr = where_expr.clone();
-        let mut mentions_alias = false;
-        rewrite_columns(&mut where_expr, &mut |c| {
-            mentions_alias |= c.table.is_none() && aliased(core, &c.column.name).is_some();
-            Ok(None)
-        })?;
-        if !mentions_alias {
+        let terms = order_by.unwrap_or(&[]).iter().map(|t| &t.expr);
+        let mut after_grouping = core.having.iter().chain(terms);
+        let in_where = core
+            .where_clause
+            .as_ref()
+            .is_some_and(|e| uses_alias(core, e, None));
+        if !in_where && !after_grouping.any(|e| uses_alias(core, e, Some(self.options))) {
             return Ok(None);
         }
 
@@ -142,39 +189,72 @@ impl QueryExec<'_> {
             outer_scopes,
             self.query_depth,
         )?;
-        let mut changed = false;
-        rewrite_columns(&mut where_expr, &mut |c| {
+        let target = |c: &ColumnRef| {
             let name = c.column.name.as_str();
-            if c.table.is_some()
-                || rel
-                    .columns
-                    .iter()
-                    .any(|col| col.name.eq_ignore_ascii_case(name))
-            {
-                return Ok(None);
-            }
-            let Some(target) = aliased(core, name) else {
-                return Ok(None);
-            };
+            let is_alias = c.table.is_none() && !rel.columns.iter().any(|col| col.is_named(name));
+            let target = aliased(core, name).filter(|_| is_alias)?;
             let mut aggregates = Vec::new();
             collect_aggregates(target, self.options, &mut aggregates);
-            if let Some(call) = aggregates.first() {
-                return Err(SqlError::runtime(format!(
-                    "misuse of aggregate: {}()",
-                    call.name.name
-                )));
-            }
-            if expr_contains_window(target) {
-                return Err(SqlError::runtime(format!(
-                    "misuse of aliased window function {name}"
-                )));
-            }
-            changed = true;
-            Ok(Some(target.clone()))
-        })?;
-        Ok(changed.then(|| SelectCore {
-            where_clause: Some(where_expr),
-            ..core.clone()
-        }))
+            Some((name.to_string(), target, aggregates))
+        };
+        let misused = |name: &str| {
+            Err(SqlError::runtime(format!(
+                "misuse of aliased window function {name}"
+            )))
+        };
+        let mut changed = false;
+        let mut core_copy = core.clone();
+        if let Some(e) = &mut core_copy.where_clause {
+            rewrite_columns(e, &mut |c| {
+                let Some((name, target, aggregates)) = target(c) else {
+                    return Ok(None);
+                };
+                if let Some(call) = aggregates.first() {
+                    return Err(SqlError::runtime(format!(
+                        "misuse of aggregate: {}()",
+                        call.name.name
+                    )));
+                }
+                if expr_contains_window(target) {
+                    return misused(&name);
+                }
+                changed = true;
+                Ok(Some(target.clone()))
+            })?;
+        }
+        let mut in_calls = |e: &mut Expr| {
+            rewrite(e, &mut |part| {
+                let Expr::Function(call) = part else {
+                    return Ok(false);
+                };
+                if !is_call(call, self.options) {
+                    return Ok(false);
+                }
+                rewrite_columns(part, &mut |c| {
+                    let Some((name, target, aggregates)) = target(c) else {
+                        return Ok(None);
+                    };
+                    if !aggregates.is_empty() {
+                        return Err(SqlError::runtime(format!(
+                            "misuse of aliased aggregate {name}"
+                        )));
+                    }
+                    if expr_contains_window(target) {
+                        return misused(&name);
+                    }
+                    changed = true;
+                    Ok(Some(target.clone()))
+                })?;
+                Ok(true)
+            })
+        };
+        if let Some(e) = &mut core_copy.having {
+            in_calls(e)?;
+        }
+        let mut terms = order_by.map(<[OrderingTerm]>::to_vec);
+        for term in terms.iter_mut().flatten() {
+            in_calls(&mut term.expr)?;
+        }
+        Ok(changed.then_some((core_copy, terms)))
     }
 }

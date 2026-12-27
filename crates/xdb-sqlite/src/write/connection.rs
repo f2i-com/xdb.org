@@ -75,6 +75,7 @@ use crate::write::record::{
     encode_record_refs_into, encode_record_with_format, encode_record_with_format_into,
     encode_two_int_record_stack,
 };
+use crate::write::schema_functions::{self, Place};
 use crate::write::trigger::{
     compile_triggers_for_target, rewrite_trigger_column_name, rewrite_trigger_table_name,
     CompiledTrigger, TriggerOutcome, TriggerRowCtx,
@@ -6531,6 +6532,7 @@ impl SqliteConnection {
                     }
                 }
             }
+            schema_functions::check_table(&def, &self.cached_functions)?;
         }
         for idx_def in &def.indexes {
             let check_cols = if idx_def.without_rowid_primary_key {
@@ -6634,13 +6636,14 @@ impl SqliteConnection {
             };
             let idx_def = build_index(stmt, &tbl.definition, &build_opts)
                 .map_err(|e| SqliteError::Sql(e.to_string()))?;
-            for col in &idx_def.columns {
-                if let Some(ref expr) = col.expr {
-                    validate_index_expr_deterministic(expr, "index expressions")?;
+            if !self.in_vacuum_replay {
+                let functions = &self.cached_functions;
+                for expr in idx_def.columns.iter().filter_map(|c| c.expr.as_ref()) {
+                    schema_functions::check(expr, Place::IndexExpression, functions)?;
                 }
-            }
-            if let Some(ref where_expr) = idx_def.where_clause {
-                validate_index_expr_deterministic(where_expr, "partial index WHERE clauses")?;
+                if let Some(expr) = &idx_def.where_clause {
+                    schema_functions::check(expr, Place::PartialIndex, functions)?;
+                }
             }
             table_name_canon = tbl.name.clone();
         }
@@ -7803,8 +7806,14 @@ impl SqliteConnection {
                         file_format: self.pager.schema_format().clamp(1, 4),
                         ..BuildOptions::default()
                     };
+                    let refused = |e: String| {
+                        let table = &tbl.name;
+                        SqliteError::Sql(format!("error in table {table} after add column: {e}"))
+                    };
                     let def = build_table(&ct, &updated_sql, &b_opts)
-                        .map_err(|e| SqliteError::Sql(e.to_string()))?;
+                        .map_err(|e| refused(e.to_string()))?;
+                    schema_functions::check_altered_table(&def, &self.cached_functions)
+                        .map_err(|e| refused(e.to_string()))?;
                     if let Some(new_col) = def.columns.last() {
                         if let Some(ref cname) = new_col.collation {
                             if self.cached_collations.1.find(cname).is_none() {
@@ -17417,12 +17426,8 @@ fn validate_dml_expr_with_catalog(
     with_clause: Option<&xdb_parser::WithClause>,
     qopts: &QueryOptions,
 ) -> SqliteResult<()> {
-    if xdb_sql::eval::expr_contains_aggregate(expr, qopts) {
-        return Err(SqliteError::Sql("misuse of aggregate function".to_string()));
-    }
-    if xdb_sql::eval::expr_contains_window(expr) {
-        return Err(SqliteError::Sql("misuse of window function".to_string()));
-    }
+    xdb_sql::eval::reject_aggregates_and_windows(expr, qopts)
+        .map_err(|e| SqliteError::Sql(e.to_string()))?;
     match xdb_sql::validate_expr_schema(catalog, expr, qopts, scopes, with_clause) {
         Ok(()) => Ok(()),
         Err(SqlError::ResourceLimit(rl)) => Err(SqliteError::ResourceLimit(rl)),
@@ -17554,49 +17559,6 @@ fn key_tuples_equal(a: &[SqlValue], b: &[SqlValue], ki: &KeyInfo) -> bool {
         }
     }
     true
-}
-
-fn validate_index_expr_deterministic(expr: &Expr, ctx: &str) -> SqliteResult<()> {
-    match expr {
-        Expr::CurrentTime { .. } => {
-            return Err(SqliteError::Sql(format!(
-                "non-deterministic functions prohibited in {ctx}"
-            )));
-        }
-        Expr::Function(f) => {
-            let lower = f.name.name.to_ascii_lowercase();
-            let non_det = match lower.as_str() {
-                "random" | "randomblob" | "changes" | "total_changes" | "last_insert_rowid" => true,
-                "date" | "time" | "datetime" | "julianday" | "unixepoch" => {
-                    f.args.is_empty()
-                        || f.args.iter().any(|a| {
-                            matches!(a, Expr::String(s) if s.value.eq_ignore_ascii_case("now")
-                                || s.value.eq_ignore_ascii_case("localtime")
-                                || s.value.eq_ignore_ascii_case("utc"))
-                        })
-                }
-                "strftime" => {
-                    f.args.len() < 2
-                        || f.args.iter().skip(1).any(|a| {
-                            matches!(a, Expr::String(s) if s.value.eq_ignore_ascii_case("now")
-                                || s.value.eq_ignore_ascii_case("localtime")
-                                || s.value.eq_ignore_ascii_case("utc"))
-                        })
-                }
-                _ => false,
-            };
-            if non_det {
-                return Err(SqliteError::Sql(format!(
-                    "non-deterministic functions prohibited in {ctx}"
-                )));
-            }
-        }
-        _ => {}
-    }
-    for child in xdb_parser::expr_children(expr) {
-        validate_index_expr_deterministic(child, ctx)?;
-    }
-    Ok(())
 }
 
 fn collect_generated_col_deps(

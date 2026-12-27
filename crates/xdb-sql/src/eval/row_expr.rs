@@ -232,8 +232,17 @@ impl<'ast, 'env> RowExpr<'ast, 'env> {
         scopes: &[EvalScope<'_>],
         env: &EvalEnv<'env>,
     ) -> SqlResult<(SqlValue, bool)> {
-        let (v, is_json) = self.0.eval(scopes, env)?;
+        let (v, is_json) = self.eval_ref(scopes, env)?;
         Ok((v.into_owned(), is_json))
+    }
+
+    /// Like [`Self::eval_tagged`], without copying the value of a column.
+    pub(crate) fn eval_ref<'r>(
+        &'r self,
+        scopes: &'r [EvalScope<'_>],
+        env: &EvalEnv<'env>,
+    ) -> SqlResult<Tagged<'r>> {
+        self.0.eval(scopes, env)
     }
 
     pub(crate) fn eval(

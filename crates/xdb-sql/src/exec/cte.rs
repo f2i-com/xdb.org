@@ -1025,8 +1025,8 @@ impl<'a> QueryExec<'a> {
         {
             return Ok(None);
         }
-        let expanded = checker.expand_where_aliases(core, outer_scopes)?;
-        let core = expanded.as_ref().unwrap_or(core);
+        let expanded = checker.expand_aliases(core, None, outer_scopes)?;
+        let core = expanded.as_ref().map_or(core.as_ref(), |(core, _)| core);
         let alias = ft.alias.as_ref().unwrap_or(&ft.name).name.as_str();
         let from = CteTable::new(columns.to_vec(), Vec::new(), Rest::Done, MemoryGuard::new(None))
             .relation(alias)?;

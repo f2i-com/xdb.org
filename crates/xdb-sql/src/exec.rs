@@ -24,7 +24,7 @@ use crate::errors::{SqlError, SqlResult};
 use crate::eval::{
     collect_aggregates, collect_windows, eval_expr, expr_affinity, expr_collation,
     expr_contains_aggregate, expr_contains_non_window_aggregate, expr_contains_window,
-    is_valid_schema_name, resolve_column, check_likelihood, truth_keyword, CompiledRowPred, EvalEnv, EvalScope, ExprCollation, RowExpr,
+    is_valid_schema_name, reject_aggregates_and_windows, reject_windows, resolve_column, check_likelihood, truth_keyword, CompiledRowPred, EvalEnv, EvalScope, ExprCollation, RowExpr,
     ScopeColumn, SelectWithMeta, SubqueryRunner, TableRowsWithMeta,
 };
 use crate::functions::{
@@ -35,15 +35,18 @@ use crate::functions::{
 };
 use crate::utf8::{estimate_value_bytes, MemoryGuard};
 
+mod aggregate;
 mod aliases;
 mod compound;
 mod cte;
+mod hashing;
 mod joins;
 mod ordered;
 mod planner;
 mod probe;
 mod pushdown;
 
+use aggregate::{group_key_items, Having};
 use cte::CteMap;
 use planner::expr_is_seek_const;
 use pushdown::{Reader, ViewCache};
@@ -77,11 +80,6 @@ enum WindowSink<'a> {
     Columnar(&'a mut Vec<WindowCol>),
 }
 
-enum StreamedGroupBy {
-    Direct(SelectCoreResult),
-    Rows((Relation, Vec<ProjectedItem>, Vec<Vec<SqlValue>>, Vec<PrecomputedRow>)),
-}
-
 struct PrecomputedRow {
     slots: Vec<(usize, usize, SqlValue)>,
     is_json: Vec<bool>,
@@ -106,6 +104,11 @@ impl PrecomputedRow {
         self.slots.push((start, end, val));
         self.is_json.push(json);
     }
+
+    fn heap_bytes(&self) -> u64 {
+        let values = self.slots.iter();
+        values.map(|(_, _, v)| estimate_value_bytes(v).saturating_add(16)).sum()
+    }
 }
 
 impl Relation {
@@ -117,6 +120,20 @@ impl Relation {
             source_ids: Vec::new(),
             rows: vec![Vec::new()],
         }
+    }
+
+    /// To evaluate expressions for one row.
+    fn scope<'a>(&'a self, row: &'a [SqlValue]) -> EvalScope<'a> {
+        let mut scope = EvalScope::simple(&self.columns, row);
+        scope.hidden_unqualified = Some(&self.using_hidden);
+        scope.source_ids = Some(&self.source_ids);
+        scope
+    }
+
+    /// Can `name` without a table be one of the columns?
+    fn has_unqualified(&self, name: &str) -> bool {
+        let mut columns = self.columns.iter().zip(&self.using_hidden);
+        columns.any(|(c, hidden)| !hidden && c.is_named(name))
     }
 }
 
@@ -778,11 +795,11 @@ impl<'a> QueryExec<'a> {
         outer_limit: Option<&LimitClause>,
         reader_cap: Option<usize>,
     ) -> SqlResult<SelectCoreResult> {
-        if let Some(expanded) = self.expand_where_aliases(core, outer_scopes)? {
+        if let Some((core, terms)) = self.expand_aliases(core, outer_order_by, outer_scopes)? {
             return self.execute_select_core(
-                &expanded,
+                &core,
                 outer_scopes,
-                outer_order_by,
+                terms.as_deref(),
                 outer_order_by_all,
                 outer_limit,
                 reader_cap,
@@ -866,12 +883,7 @@ impl<'a> QueryExec<'a> {
 
         // Validate WHERE does not contain aggregate or window functions (even on 0-row tables).
         if let Some(ref where_expr) = core.where_clause {
-            if expr_contains_aggregate(where_expr, self.options) {
-                return Err(SqlError::runtime("misuse of aggregate function"));
-            }
-            if expr_contains_window(where_expr) {
-                return Err(SqlError::runtime("misuse of window function"));
-            }
+            reject_aggregates_and_windows(where_expr, self.options)?;
         }
 
         // Collect column names referenced in this SELECT (including JOIN ON/USING predicates)
@@ -948,23 +960,17 @@ impl<'a> QueryExec<'a> {
 
         let extreme_row = self.min_max_row(core, outer_order_by, table_needed_names.as_deref())?;
 
-        // 0d. Streaming fast-path single-table online `GROUP BY <single_col>`
-        let streamed_agg = if !self.validate_only
-            && outer_scopes.is_empty()
-            && extreme_row.is_none()
-        {
-            match self.try_streaming_group_by(
+        // 0d. Aggregates over a single table, whose rows need not be collected.
+        let streamed_agg = if self.validate_only || extreme_row.is_some() {
+            None
+        } else {
+            self.try_streaming_aggregate(
                 core,
                 outer_order_by,
                 table_needed_names.as_deref(),
+                outer_scopes,
                 &env,
-            )? {
-                Some(StreamedGroupBy::Direct(res)) => return Ok(res),
-                Some(StreamedGroupBy::Rows(r)) => Some(r),
-                None => None,
-            }
-        } else {
-            None
+            )?
         };
 
         // How many rows before `OFFSET` are left out already.
@@ -1255,8 +1261,8 @@ impl<'a> QueryExec<'a> {
                         .map_or("aggregate", |f| f.name.name.as_str());
                     return Err(SqlError::runtime(format!("misuse of aggregate: {fname}()")));
                 }
-                if core.having.as_ref().is_some_and(expr_contains_window) {
-                    return Err(SqlError::runtime("misuse of window function"));
+                if let Some(having) = &core.having {
+                    reject_windows(having)?;
                 }
 
                 // 5. Grouping & Aggregation (produces working rows + per-row precomputed aggregate slots)
@@ -3003,664 +3009,6 @@ impl<'a> QueryExec<'a> {
             skipped: 0,
         };
         Ok(Some((out_cols, out_colls, out_rows, order_ctx)))
-    }
-
-    #[allow(clippy::type_complexity)]
-    fn try_streaming_group_by(
-        &self,
-        core: &SelectCore,
-        outer_order_by: Option<&[OrderingTerm]>,
-        table_needed_names: Option<&[&str]>,
-        env: &EvalEnv<'_>,
-    ) -> SqlResult<Option<StreamedGroupBy>> {
-        if core.having.is_some()
-            || core.windows.is_some()
-            || core.group_by_all
-            || core.from_first
-        {
-            return Ok(None);
-        }
-        let (Some(FromSource::Table(ft)), Some(gb)) = (&core.from, core.group_by.as_deref()) else {
-            return Ok(None);
-        };
-        if gb.len() != 1 || integer_ordinal_with_collation(&gb[0]).is_some() {
-            return Ok(None);
-        }
-        let schema = ft.schema.as_ref().map(|n| n.name.as_str());
-        if (schema.is_none() && self.ctes.contains_key(&ft.name.name.to_ascii_lowercase()))
-            || !is_valid_schema_name(schema)
-        {
-            return Ok(None);
-        }
-        let Some(tmeta) = self.catalog.get_table_arc(schema, &ft.name.name)? else {
-            return Ok(None);
-        };
-        let alias = ft.alias.as_ref().unwrap_or(&ft.name).name.as_str();
-        Self::validate_table_indexed_by(
-            &tmeta,
-            ft.indexed_by.as_ref(),
-            core.where_clause.as_ref(),
-            alias,
-        )?;
-        if Self::synth_rowid_referenced(&tmeta, table_needed_names) {
-            return Ok(None);
-        }
-        if core
-            .columns
-            .iter()
-            .any(|rc| matches!(rc, ResultColumn::Star(_)))
-        {
-            return Ok(None);
-        }
-        let rel_meta = Self::build_table_rel_meta(&tmeta, alias);
-        let expanded = expand_result_columns(core, &rel_meta)?;
-        if expanded
-            .iter()
-            .any(|p| p.direct_col.is_none() && expr_contains_window(&p.expr))
-            || outer_order_by.is_some_and(|ob| ob.iter().any(|t| expr_contains_window(&t.expr)))
-        {
-            return Ok(None);
-        }
-        // Resolve single GROUP BY column + collation (must be direct table column, not alias)
-        let mut g_expr = &gb[0];
-        let mut explicit_coll: Option<&str> = None;
-        while let Expr::Collate {
-            operand, collation, ..
-        } = g_expr
-        {
-            let _ = env.lookup_collation(&collation.name)?;
-            if explicit_coll.is_none() {
-                explicit_coll = Some(collation.name.as_str());
-            }
-            g_expr = operand;
-        }
-        let Expr::Column(gc) = g_expr else {
-            return Ok(None);
-        };
-        let Some(gcol) = resolve_direct_from_col(
-            gc,
-            &rel_meta.columns,
-            &rel_meta.using_hidden,
-            &rel_meta.source_ids,
-        ) else {
-            return Ok(None);
-        };
-        let gcoll_name = explicit_coll.unwrap_or(rel_meta.columns[gcol].collation.as_str());
-        let gcoll_obj = env.lookup_collation(gcoll_name)?;
-        if !is_hashable_collation(gcoll_obj) {
-            return Ok(None);
-        }
-        // Check if GROUP BY matches any non-aggregate explicit SELECT alias (let eval_aggregation handle)
-        if gc.table.is_none()
-            && expanded.iter().any(|p| {
-                p.explicit_alias.as_ref().is_some_and(|a| {
-                    a.eq_ignore_ascii_case(&gc.column.name)
-                        && !expr_contains_aggregate(&p.expr, self.options)
-                })
-            })
-        {
-            return Ok(None);
-        }
-        // Compile optional WHERE predicate
-        let mut pred = if let Some(ref where_expr) = core.where_clause {
-            let Some(p) = CompiledRowPred::try_compile(
-                where_expr,
-                &rel_meta.columns,
-                &rel_meta.using_hidden,
-                &rel_meta.source_ids,
-                env,
-            )?
-            else {
-                return Ok(None);
-            };
-            if p.needs_validation() {
-                let mut sc = EvalScope::simple(&rel_meta.columns, &[]);
-                sc.hidden_unqualified = Some(&rel_meta.using_hidden);
-                sc.source_ids = Some(&rel_meta.source_ids);
-                self.validate_expr_and_subqueries(where_expr, &[sc])?;
-            }
-            Some(p)
-        } else {
-            None
-        };
-        // Validate non-direct SELECT / ORDER BY expressions (columns & subqueries) up front so
-        // compile-time errors fire uniformly on both empty and non-empty tables (while allowing
-        // `ORDER BY` to reference `SELECT` output aliases such as `ORDER BY cnt DESC`!).
-        {
-            let mut sc = EvalScope::simple(&rel_meta.columns, &[]);
-            sc.hidden_unqualified = Some(&rel_meta.using_hidden);
-            sc.source_ids = Some(&rel_meta.source_ids);
-            let scopes = [sc];
-            for p in &expanded {
-                if p.direct_col.is_none() {
-                    self.validate_expr_and_subqueries(&p.expr, &scopes)?;
-                }
-            }
-            if let Some(ob) = outer_order_by {
-                let ob_aliases: Vec<(String, SqlValue, Affinity, String)> = expanded
-                    .iter()
-                    .map(|p| {
-                        (
-                            p.output_name.clone(),
-                            SqlValue::Null,
-                            Affinity::None,
-                            "BINARY".to_string(),
-                        )
-                    })
-                    .collect();
-                let mut ob_sc = EvalScope::simple(&rel_meta.columns, &[]);
-                ob_sc.hidden_unqualified = Some(&rel_meta.using_hidden);
-                ob_sc.source_ids = Some(&rel_meta.source_ids);
-                ob_sc.aliases = Some(&ob_aliases);
-                let ob_scopes = [ob_sc];
-                for t in ob {
-                    self.validate_expr_and_subqueries(&t.expr, &ob_scopes)?;
-                }
-            }
-        }
-        // Collect aggregate calls in exact evaluation order and verify online plan
-        let mut agg_calls: Vec<&FunctionExpr> = Vec::new();
-        for p in &expanded {
-            if p.direct_col.is_none() {
-                collect_aggregates(&p.expr, self.options, &mut agg_calls);
-            }
-        }
-        if let Some(ob) = outer_order_by {
-            for t in ob {
-                collect_aggregates(&t.expr, self.options, &mut agg_calls);
-            }
-        }
-        let Some(raw_plan) = build_online_agg_plan(&agg_calls, &rel_meta, self.options) else {
-            return Ok(None);
-        };
-        // Deduplicate shared accumulators per group so e.g. `sum(val)` + `avg(val)` + `total(val)`
-        // (and repeated `count(*)` / `count(col)`) update ONE accumulator per row!
-        let mut plan: Vec<OnlineAggKind> = Vec::with_capacity(raw_plan.len());
-        let mut agg_slots: Vec<(usize, Option<SumKind>)> = Vec::with_capacity(raw_plan.len());
-        for kind in raw_plan {
-            match kind {
-                OnlineAggKind::CountStar => {
-                    let slot = plan
-                        .iter()
-                        .position(|k| matches!(k, OnlineAggKind::CountStar))
-                        .unwrap_or_else(|| {
-                            let s = plan.len();
-                            plan.push(OnlineAggKind::CountStar);
-                            s
-                        });
-                    agg_slots.push((slot, None));
-                }
-                OnlineAggKind::CountCol(cid) => {
-                    let slot = plan
-                        .iter()
-                        .position(|k| matches!(k, OnlineAggKind::CountCol(c) if *c == cid))
-                        .unwrap_or_else(|| {
-                            let s = plan.len();
-                            plan.push(OnlineAggKind::CountCol(cid));
-                            s
-                        });
-                    agg_slots.push((slot, None));
-                }
-                OnlineAggKind::Sum(cid, sk) => {
-                    let slot = plan
-                        .iter()
-                        .position(|k| matches!(k, OnlineAggKind::Sum(c, _) if *c == cid))
-                        .unwrap_or_else(|| {
-                            let s = plan.len();
-                            plan.push(OnlineAggKind::Sum(cid, sk));
-                            s
-                        });
-                    agg_slots.push((slot, Some(sk)));
-                }
-            }
-        }
-
-        let hint = match core.where_clause.as_ref() {
-            Some(we) if !ft.not_indexed => self.extract_scan_hint(schema, &tmeta, alias, we, true, &[], env),
-            _ => TableScanHint::FullScan,
-        };
-        let needed_indices: Option<Vec<usize>> = table_needed_names.map(|names| {
-            tmeta
-                .columns
-                .iter()
-                .enumerate()
-                .filter_map(|(i, col)| {
-                    names
-                        .iter()
-                        .any(|n| n.eq_ignore_ascii_case(&col.name))
-                        .then_some(i)
-                })
-                .collect()
-        });
-
-        enum GbDirect {
-            Col(usize),
-            Agg(usize, Option<SumKind>),
-        }
-        let direct_plan: Option<Vec<GbDirect>> =
-            if outer_order_by.is_none() && core.distinct.is_none() {
-                let mut dp = Vec::with_capacity(expanded.len());
-                let mut all_direct = true;
-                let mut agg_cursor = 0usize;
-                for p in &expanded {
-                    if let Some(didx) = p.direct_col {
-                        dp.push(GbDirect::Col(didx));
-                    } else if let Expr::Function(f) = &p.expr {
-                        if agg_cursor < agg_calls.len()
-                            && agg_calls[agg_cursor].span.start == f.span.start
-                            && agg_calls[agg_cursor].span.end == f.span.end
-                        {
-                            let (slot, sk) = agg_slots[agg_cursor];
-                            agg_cursor += 1;
-                            dp.push(GbDirect::Agg(slot, sk));
-                        } else {
-                            all_direct = false;
-                            break;
-                        }
-                    } else {
-                        all_direct = false;
-                        break;
-                    }
-                }
-                all_direct.then_some(dp)
-            } else {
-                None
-            };
-        let only_gcol_projected = direct_plan.as_ref().is_some_and(|dp| {
-            dp.iter()
-                .all(|item| !matches!(item, GbDirect::Col(c) if *c != gcol))
-        });
-
-        let stride = plan.len();
-        let fast_cs_sum: Option<(usize, SumKind)> = if stride == 2 {
-            match (&plan[0], &plan[1]) {
-                (OnlineAggKind::CountStar, OnlineAggKind::Sum(sum_cid, sk)) => {
-                    Some((*sum_cid, *sk))
-                }
-                _ => None,
-            }
-        } else {
-            None
-        };
-        let mut small_int_slots: Vec<u32> = Vec::with_capacity(64);
-        let mut group_index: HashMap<GroupKey, usize> = HashMap::new();
-        let mut group_reps: Vec<Vec<SqlValue>> = Vec::new();
-        let mut group_keys: Vec<SqlValue> = Vec::new();
-        let mut group_accs: Vec<OnlineAggAcc> = Vec::new();
-        let mut cs_accs: Vec<(i64, crate::functions::aggregates::SumAcc)> = Vec::new();
-        let mut mem = self.make_mem_guard();
-        let has_meter = self.options.meter.is_some();
-
-        self.catalog.visit_table(
-            schema,
-            &ft.name.name,
-            &hint,
-            needed_indices.as_deref(),
-            self.options.meter.as_deref(),
-            &mut |_rid, vals| {
-                if has_meter {
-                    self.charge_steps(1)?;
-                }
-                if let Some(ref mut p) = pred {
-                    if !p.eval_row(vals, env)? {
-                        return Ok(true);
-                    }
-                }
-                let gid = match &vals[gcol] {
-                    SqlValue::Int(k) if (0..4096).contains(k) => {
-                        let idx = *k as usize;
-                        if idx < small_int_slots.len() && small_int_slots[idx] != 0 {
-                            (small_int_slots[idx] - 1) as usize
-                        } else {
-                            if idx >= small_int_slots.len() {
-                                let grow = idx + 1 - small_int_slots.len();
-                                if has_meter {
-                                    mem.reserve((grow as u64).saturating_mul(4))?;
-                                }
-                                small_int_slots.resize(idx + 1, 0);
-                            }
-                            if has_meter {
-                                let acc_bytes = (stride as u64)
-                                    .saturating_mul(std::mem::size_of::<OnlineAggAcc>() as u64);
-                                let rep_bytes = if only_gcol_projected {
-                                    estimate_value_bytes(&vals[gcol]).saturating_add(24)
-                                } else {
-                                    estimate_row_bytes(vals)
-                                };
-                                mem.reserve(
-                                    rep_bytes.saturating_add(acc_bytes).saturating_add(64),
-                                )?;
-                            }
-                            let new_gid = if only_gcol_projected {
-                                let g = group_keys.len();
-                                group_keys.push(SqlValue::Int(*k));
-                                g
-                            } else {
-                                let g = group_reps.len();
-                                group_reps.push(vals.to_vec());
-                                g
-                            };
-                            small_int_slots[idx] = (new_gid + 1) as u32;
-                            if let Some((_, sk)) = fast_cs_sum {
-                                cs_accs.push((0, crate::functions::aggregates::SumAcc::new(sk)));
-                            } else {
-                                push_online_accs(&plan, &mut group_accs);
-                            }
-                            new_gid
-                        }
-                    }
-                    other => {
-                        let hkey = GroupKey::from_sql_with_coll(other, gcoll_name);
-                        if let GroupKey::Num(k) = hkey {
-                            if (0..4096).contains(&k) {
-                                let idx = k as usize;
-                                if idx < small_int_slots.len() && small_int_slots[idx] != 0 {
-                                    (small_int_slots[idx] - 1) as usize
-                                } else {
-                                    if idx >= small_int_slots.len() {
-                                        let grow = idx + 1 - small_int_slots.len();
-                                        if has_meter {
-                                            mem.reserve((grow as u64).saturating_mul(4))?;
-                                        }
-                                        small_int_slots.resize(idx + 1, 0);
-                                    }
-                                    if has_meter {
-                                        let acc_bytes = (stride as u64).saturating_mul(
-                                            std::mem::size_of::<OnlineAggAcc>() as u64,
-                                        );
-                                        let rep_bytes = if only_gcol_projected {
-                                            estimate_value_bytes(&vals[gcol]).saturating_add(24)
-                                        } else {
-                                            estimate_row_bytes(vals)
-                                        };
-                                        mem.reserve(
-                                            rep_bytes.saturating_add(acc_bytes).saturating_add(64),
-                                        )?;
-                                    }
-                                    let new_gid = if only_gcol_projected {
-                                        let g = group_keys.len();
-                                        group_keys.push(vals[gcol].clone());
-                                        g
-                                    } else {
-                                        let g = group_reps.len();
-                                        group_reps.push(vals.to_vec());
-                                        g
-                                    };
-                                    small_int_slots[idx] = (new_gid + 1) as u32;
-                                    if let Some((_, sk)) = fast_cs_sum {
-                                        cs_accs.push((
-                                            0,
-                                            crate::functions::aggregates::SumAcc::new(sk),
-                                        ));
-                                    } else {
-                                        push_online_accs(&plan, &mut group_accs);
-                                    }
-                                    new_gid
-                                }
-                            } else if let Some(&existing) = group_index.get(&hkey) {
-                                existing
-                            } else {
-                                if has_meter {
-                                    let acc_bytes = (stride as u64)
-                                        .saturating_mul(std::mem::size_of::<OnlineAggAcc>() as u64);
-                                    let rep_bytes = if only_gcol_projected {
-                                        estimate_value_bytes(&vals[gcol]).saturating_add(24)
-                                    } else {
-                                        estimate_row_bytes(vals)
-                                    };
-                                    mem.reserve(
-                                        rep_bytes.saturating_add(acc_bytes).saturating_add(64),
-                                    )?;
-                                }
-                                let new_gid = if only_gcol_projected {
-                                    let g = group_keys.len();
-                                    group_keys.push(vals[gcol].clone());
-                                    g
-                                } else {
-                                    let g = group_reps.len();
-                                    group_reps.push(vals.to_vec());
-                                    g
-                                };
-                                group_index.insert(hkey, new_gid);
-                                if let Some((_, sk)) = fast_cs_sum {
-                                    cs_accs.push((
-                                        0,
-                                        crate::functions::aggregates::SumAcc::new(sk),
-                                    ));
-                                } else {
-                                    push_online_accs(&plan, &mut group_accs);
-                                }
-                                new_gid
-                            }
-                        } else if let Some(&existing) = group_index.get(&hkey) {
-                            existing
-                        } else {
-                            if has_meter {
-                                let acc_bytes = (stride as u64)
-                                    .saturating_mul(std::mem::size_of::<OnlineAggAcc>() as u64);
-                                let key_extra = match &hkey {
-                                    GroupKey::Text(b) | GroupKey::Blob(b) => b.len() as u64,
-                                    _ => 0,
-                                };
-                                let rep_bytes = if only_gcol_projected {
-                                    estimate_value_bytes(&vals[gcol]).saturating_add(24)
-                                } else {
-                                    estimate_row_bytes(vals)
-                                };
-                                mem.reserve(
-                                    rep_bytes
-                                        .saturating_add(acc_bytes)
-                                        .saturating_add(key_extra)
-                                        .saturating_add(64),
-                                )?;
-                            }
-                            let new_gid = if only_gcol_projected {
-                                let g = group_keys.len();
-                                group_keys.push(vals[gcol].clone());
-                                g
-                            } else {
-                                let g = group_reps.len();
-                                group_reps.push(vals.to_vec());
-                                g
-                            };
-                            group_index.insert(hkey, new_gid);
-                            if let Some((_, sk)) = fast_cs_sum {
-                                cs_accs.push((0, crate::functions::aggregates::SumAcc::new(sk)));
-                            } else {
-                                push_online_accs(&plan, &mut group_accs);
-                            }
-                            new_gid
-                        }
-                    }
-                };
-                if let Some((sum_cid, _)) = fast_cs_sum {
-                    let g = &mut cs_accs[gid];
-                    g.0 += 1;
-                    g.1.step_value(&vals[sum_cid], env.fn_ctx.encoding);
-                } else if stride > 0 {
-                    let base = gid * stride;
-                    for acc in &mut group_accs[base..base + stride] {
-                        match acc {
-                            OnlineAggAcc::CountStar(c) => *c += 1,
-                            OnlineAggAcc::CountCol(cid, c) => {
-                                if !vals[*cid].is_null() {
-                                    *c += 1;
-                                }
-                            }
-                            OnlineAggAcc::Sum(cid, sa) => {
-                                sa.step_value(&vals[*cid], env.fn_ctx.encoding)
-                            }
-                        }
-                    }
-                }
-                Ok(true)
-            },
-        )?;
-
-        let n_groups = if only_gcol_projected {
-            group_keys.len()
-        } else {
-            group_reps.len()
-        };
-        if n_groups == 0 {
-            return Ok(Some(StreamedGroupBy::Rows((
-                rel_meta,
-                expanded,
-                Vec::new(),
-                Vec::new(),
-            ))));
-        }
-
-        // Direct output emission when `outer_order_by.is_none() && core.distinct.is_none()` and
-        // every projected item is either a direct column or a top-level aggregate in `agg_calls`:
-        // skips building `PrecomputedRow`s, secondary `EvalScope` projection, AND `cs_accs -> group_accs`!
-        if let Some(direct_plan) = direct_plan {
-            let mut out_cols = Vec::with_capacity(expanded.len());
-            let mut out_colls = Vec::with_capacity(expanded.len());
-            let mut explicit_aliases = Vec::with_capacity(expanded.len());
-            for p in &expanded {
-                if let Some(didx) = p.direct_col {
-                    let rc = &rel_meta.columns[didx];
-                    let coll = if rc.collation.is_empty() {
-                        "BINARY".to_string()
-                    } else {
-                        rc.collation.clone()
-                    };
-                    out_cols.push(ScopeColumn {
-                        table: if p.explicit_alias.is_none() {
-                            rc.table.clone()
-                        } else {
-                            None
-                        },
-                        name: p.output_name.clone(),
-                        affinity: rc.affinity,
-                        collation: coll.clone(),
-                        is_rowid_alias: false,
-                    });
-                    out_colls.push(ExprCollation::implicit(coll));
-                } else {
-                    out_cols.push(ScopeColumn {
-                        table: None,
-                        name: p.output_name.clone(),
-                        affinity: Affinity::None,
-                        collation: "BINARY".to_string(),
-                        is_rowid_alias: false,
-                    });
-                    out_colls.push(ExprCollation::none());
-                }
-                explicit_aliases.push(p.is_named());
-            }
-            let mut out_rows = Vec::with_capacity(n_groups);
-            if fast_cs_sum.is_some() {
-                for (g, (cnt, sa)) in cs_accs.iter().enumerate() {
-                    if has_meter {
-                        self.charge_steps(1)?;
-                    }
-                    let mut out_row = Vec::with_capacity(direct_plan.len());
-                    for item in &direct_plan {
-                        match *item {
-                            GbDirect::Col(c) => {
-                                if only_gcol_projected {
-                                    out_row.push(group_keys[g].clone());
-                                } else {
-                                    out_row.push(group_reps[g][c].clone());
-                                }
-                            }
-                            GbDirect::Agg(0, _) => out_row.push(SqlValue::Int(*cnt)),
-                            GbDirect::Agg(_, sk_opt) => {
-                                out_row.push(sa.value_as(sk_opt.expect("sum kind"))?);
-                            }
-                        }
-                    }
-                    if has_meter {
-                        mem.reserve(estimate_row_bytes(&out_row))?;
-                    }
-                    out_rows.push(out_row);
-                }
-            } else {
-                for g in 0..n_groups {
-                    if has_meter {
-                        self.charge_steps(1)?;
-                    }
-                    let base = g * stride;
-                    let accs = &group_accs[base..base + stride];
-                    let mut out_row = Vec::with_capacity(direct_plan.len());
-                    for item in &direct_plan {
-                        match *item {
-                            GbDirect::Col(c) => {
-                                if only_gcol_projected {
-                                    out_row.push(group_keys[g].clone());
-                                } else {
-                                    out_row.push(group_reps[g][c].clone());
-                                }
-                            }
-                            GbDirect::Agg(slot, sk_opt) => {
-                                let val = match &accs[slot] {
-                                    OnlineAggAcc::CountStar(c)
-                                    | OnlineAggAcc::CountCol(_, c) => SqlValue::Int(*c),
-                                    OnlineAggAcc::Sum(_, sa) => {
-                                        sa.value_as(sk_opt.expect("sum kind"))?
-                                    }
-                                };
-                                out_row.push(val);
-                            }
-                        }
-                    }
-                    if has_meter {
-                        mem.reserve(estimate_row_bytes(&out_row))?;
-                    }
-                    out_rows.push(out_row);
-                }
-            }
-            let order_ctx = OrderEvalContext {
-                from_columns: Vec::new(),
-                from_using_hidden: Vec::new(),
-                from_source_ids: Vec::new(),
-                from_rows: Vec::new(),
-                precomputed: Vec::new(),
-                explicit_aliases,
-                skipped: 0,
-            };
-            return Ok(Some(StreamedGroupBy::Direct((
-                out_cols, out_colls, out_rows, order_ctx,
-            ))));
-        }
-
-        if let Some((sum_cid, _)) = fast_cs_sum {
-            group_accs.reserve(cs_accs.len() * 2);
-            for (cnt, sa) in cs_accs {
-                group_accs.push(OnlineAggAcc::CountStar(cnt));
-                group_accs.push(OnlineAggAcc::Sum(sum_cid, sa));
-            }
-        }
-
-        let mut out_pre = Vec::with_capacity(n_groups);
-        for g in 0..n_groups {
-            if has_meter {
-                self.charge_steps(1)?;
-            }
-            let mut pre = PrecomputedRow::with_capacity(agg_calls.len());
-            let base = g * stride;
-            let accs = &group_accs[base..base + stride];
-            let mut pre_bytes = 32u64;
-            for (fcall, &(slot, sk_opt)) in agg_calls.iter().zip(&agg_slots) {
-                let val = match &accs[slot] {
-                    OnlineAggAcc::CountStar(c) | OnlineAggAcc::CountCol(_, c) => SqlValue::Int(*c),
-                    OnlineAggAcc::Sum(_, sa) => sa.value_as(sk_opt.expect("sum kind"))?,
-                };
-                if has_meter {
-                    pre_bytes = pre_bytes.saturating_add(estimate_value_bytes(&val).saturating_add(16));
-                }
-                pre.push(fcall.span.start, fcall.span.end, val, false);
-            }
-            if has_meter {
-                mem.reserve(pre_bytes)?;
-            }
-            out_pre.push(pre);
-        }
-        Ok(Some(StreamedGroupBy::Rows((
-            rel_meta, expanded, group_reps, out_pre,
-        ))))
     }
 
     // ───────────────────────────── FROM / JOINS ─────────────────────────────
@@ -5668,298 +5016,29 @@ impl<'a> QueryExec<'a> {
     ) -> SqlResult<(Vec<Vec<SqlValue>>, Vec<PrecomputedRow>)> {
         let env = self.make_env();
 
-        // Collect all aggregate calls from SELECT, HAVING, ORDER BY, and named WINDOW clauses.
-        let mut agg_calls: Vec<&FunctionExpr> = Vec::new();
-        for p in expanded {
-            collect_aggregates(&p.expr, self.options, &mut agg_calls);
+        let windows = core.windows.as_deref().unwrap_or(&[]);
+        let used = collect_referenced_window_names(expanded, outer_order_by, windows);
+        let in_windows: Vec<&Expr> = windows
+            .iter()
+            .filter(|w| used.contains(&w.name.name.to_ascii_lowercase()))
+            .flat_map(|w| {
+                let order_by = w.window.order_by.iter().flatten().map(|t| &t.expr);
+                w.window.partition_by.iter().flatten().chain(order_by)
+            })
+            .collect();
+        let calls = self.aggregate_calls(core, expanded, outer_order_by, &in_windows)?;
+        let grouping = self.grouping(core, rel, expanded, outer_scopes, &env)?;
+        if rel.rows.is_empty() || grouping.may_leave_parts_out(core, &calls) {
+            self.validate_grouping(core, rel, expanded, &grouping, &calls, outer_scopes, &env)?;
         }
-        let select_agg_count = agg_calls.len();
-        if let Some(ref hav) = core.having {
-            collect_aggregates(hav, self.options, &mut agg_calls);
-        }
-        let having_end = agg_calls.len();
-        if let Some(ob) = outer_order_by {
-            for t in ob {
-                collect_aggregates(&t.expr, self.options, &mut agg_calls);
-            }
-        }
-        let used_win_names = collect_referenced_window_names(
-            expanded,
-            outer_order_by,
-            core.windows.as_deref().unwrap_or(&[]),
-        );
-        for wd in core.windows.as_deref().unwrap_or(&[]) {
-            if !used_win_names.contains(&wd.name.name.to_ascii_lowercase()) {
-                continue;
-            }
-            for e in wd.window.partition_by.as_deref().unwrap_or(&[]) {
-                collect_aggregates(e, self.options, &mut agg_calls);
-            }
-            for o in wd.window.order_by.as_deref().unwrap_or(&[]) {
-                collect_aggregates(&o.expr, self.options, &mut agg_calls);
-            }
-        }
-        // Reject nested aggregates or window functions inside aggregate args/filter/ORDER BY upfront
-        // (catches `SELECT sum(sum(x)) FROM empty_t` and `FILTER (WHERE 0)` even on 0 rows).
-        for fcall in &agg_calls {
-            for a in &fcall.args {
-                if expr_contains_aggregate(a, self.options) {
-                    return Err(SqlError::runtime(format!(
-                        "misuse of aggregate function {}()",
-                        fcall.name.name
-                    )));
-                }
-                if expr_contains_window(a) {
-                    return Err(SqlError::runtime("misuse of window function"));
-                }
-            }
-            if let Some(ref flt) = fcall.filter {
-                if expr_contains_aggregate(flt, self.options) {
-                    return Err(SqlError::runtime(format!(
-                        "misuse of aggregate function {}()",
-                        fcall.name.name
-                    )));
-                }
-                if expr_contains_window(flt) {
-                    return Err(SqlError::runtime("misuse of window function"));
-                }
-            }
-            if let Some(ref ob) = fcall.order_by {
-                for o in ob {
-                    if expr_contains_aggregate(&o.expr, self.options) {
-                        return Err(SqlError::runtime(format!(
-                            "misuse of aggregate function {}()",
-                            fcall.name.name
-                        )));
-                    }
-                    if expr_contains_window(&o.expr) {
-                        return Err(SqlError::runtime("misuse of window function"));
-                    }
-                }
-            }
-        }
-
-        // Resolve GROUP BY expressions (including XDB `GROUP BY ALL`, ordinals + COLLATE, and aliases).
-        let mut group_exprs: Vec<Expr> = Vec::new();
-        if core.group_by_all {
-            for p in expanded {
-                if !expr_contains_aggregate(&p.expr, self.options) && !expr_contains_window(&p.expr)
-                {
-                    group_exprs.push(p.expr.clone());
-                }
-            }
-        } else if let Some(ref gb) = core.group_by {
-            for (gidx, g) in gb.iter().enumerate() {
-                if expr_contains_aggregate(g, self.options) {
-                    return Err(SqlError::runtime("misuse of aggregate function"));
-                }
-                if expr_contains_window(g) {
-                    return Err(SqlError::runtime("misuse of window function"));
-                }
-                if let Some((ord, ov_coll)) = integer_ordinal_with_collation(g) {
-                    let mut cw = g;
-                    while let Expr::Collate {
-                        operand, collation, ..
-                    } = cw
-                    {
-                        let _ = env.lookup_collation(&collation.name)?;
-                        cw = operand;
-                    }
-                    if ord < 1 || ord > expanded.len() {
-                        return Err(SqlError::runtime(format!(
-                            "{} GROUP BY term out of range - should be between 1 and {}",
-                            ordinal_label(gidx + 1),
-                            expanded.len()
-                        )));
-                    }
-                    let base = expanded[ord - 1].expr.clone();
-                    if expr_contains_aggregate(&base, self.options) {
-                        return Err(SqlError::runtime(
-                            "aggregate functions are not allowed in the GROUP BY clause",
-                        ));
-                    }
-                    if expr_contains_window(&base) {
-                        return Err(SqlError::runtime("misuse of window function"));
-                    }
-                    if let Some(cn) = ov_coll {
-                        group_exprs.push(Expr::Collate {
-                            span: g.span(),
-                            operand: Box::new(base),
-                            collation: xdb_parser::Name {
-                                span: g.span(),
-                                name: cn.to_string(),
-                                quote: xdb_parser::QuoteStyle::None,
-                            },
-                        });
-                    } else {
-                        group_exprs.push(base);
-                    }
-                } else {
-                    group_exprs.push(g.clone());
-                }
-            }
-        }
-
-        // SQLite rejects referencing an aggregate or window SELECT alias in GROUP BY with a
-        // specific error (including through `COLLATE` wrappers such as `GROUP BY cnt COLLATE NOCASE`).
-        for g in &group_exprs {
-            let mut inner = g;
-            while let Expr::Collate { operand, .. } = inner {
-                inner = operand;
-            }
-            if let Expr::Column(c) = inner {
-                if c.schema.is_none() && c.table.is_none() {
-                    let is_agg_alias = expanded.iter().any(|p| {
-                        p.explicit_alias
-                            .as_deref()
-                            .is_some_and(|a| a.eq_ignore_ascii_case(&c.column.name))
-                            && expr_contains_aggregate(&p.expr, self.options)
-                    });
-                    if is_agg_alias {
-                        let in_rel = rel.columns.iter().enumerate().any(|(idx, rc)| {
-                            !rel.using_hidden.get(idx).copied().unwrap_or(false)
-                                && rc.name.eq_ignore_ascii_case(&c.column.name)
-                        });
-                        if !in_rel {
-                            return Err(SqlError::runtime(
-                                "aggregate functions are not allowed in the GROUP BY clause",
-                            ));
-                        }
-                    }
-                    let is_win_alias = expanded.iter().any(|p| {
-                        p.explicit_alias
-                            .as_deref()
-                            .is_some_and(|a| a.eq_ignore_ascii_case(&c.column.name))
-                            && expr_contains_window(&p.expr)
-                    });
-                    if is_win_alias {
-                        let in_rel = rel.columns.iter().enumerate().any(|(idx, rc)| {
-                            !rel.using_hidden.get(idx).copied().unwrap_or(false)
-                                && rc.name.eq_ignore_ascii_case(&c.column.name)
-                        });
-                        if !in_rel {
-                            return Err(SqlError::runtime(format!(
-                                "misuse of aliased window function {}",
-                                c.column.name
-                            )));
-                        }
-                    }
-                }
-            }
-        }
-
-        // Partition rows into groups.
-        let mut groups: Vec<(Vec<SqlValue>, Vec<usize>)> = Vec::new();
-        let sample_aliases: Vec<(String, SqlValue, Affinity, String)> = {
-            let mut sample_scope = EvalScope::simple(&rel.columns, &[]);
-            sample_scope.hidden_unqualified = Some(&rel.using_hidden);
-            sample_scope.source_ids = Some(&rel.source_ids);
-            let mut scopes = outer_scopes.to_vec();
-            scopes.push(sample_scope);
-            expanded
-                .iter()
-                .filter_map(|p| {
-                    let alias = p.explicit_alias.as_ref()?;
-                    if expr_contains_aggregate(&p.expr, self.options)
-                        || expr_contains_window(&p.expr)
-                    {
-                        return None;
-                    }
-                    let aff = expr_affinity(&p.expr, &scopes).unwrap_or(Affinity::None);
-                    let coll = expr_collation(&p.expr, &scopes)
-                        .name
-                        .unwrap_or_else(|| "BINARY".to_string());
-                    Some((alias.clone(), SqlValue::Null, aff, coll))
-                })
-                .collect()
-        };
-        let group_colls: Vec<String> = {
-            let mut sample_scope = EvalScope::simple(&rel.columns, &[]);
-            sample_scope.hidden_unqualified = Some(&rel.using_hidden);
-            sample_scope.source_ids = Some(&rel.source_ids);
-            sample_scope.aliases = Some(&sample_aliases);
-            let mut scopes = outer_scopes.to_vec();
-            scopes.push(sample_scope);
-            let evaluated = group_exprs.iter().chain(core.having.as_ref());
-            let evaluated = evaluated.chain(agg_calls.iter().flat_map(|c| {
-                let order_by = c.order_by.iter().flatten().map(|t| &t.expr);
-                c.args.iter().chain(c.filter.as_deref()).chain(order_by)
-            }));
-            if rel.rows.is_empty() || { evaluated }.any(may_leave_parts_out) {
-                for g in &group_exprs {
-                    self.validate_expr_and_subqueries(g, &scopes)?;
-                }
-                if let Some(ref hav) = core.having {
-                    let having_aliases: Vec<(String, SqlValue, Affinity, String)> = expanded
-                        .iter()
-                        .filter_map(|p| {
-                            let alias = p.explicit_alias.as_ref()?;
-                            let aff = expr_affinity(&p.expr, &scopes).unwrap_or(Affinity::None);
-                            let coll = expr_collation(&p.expr, &scopes)
-                                .name
-                                .unwrap_or_else(|| "BINARY".to_string());
-                            Some((alias.clone(), SqlValue::Null, aff, coll))
-                        })
-                        .collect();
-                    let mut hav_scope = EvalScope::simple(&rel.columns, &[]);
-                    hav_scope.hidden_unqualified = Some(&rel.using_hidden);
-                    hav_scope.source_ids = Some(&rel.source_ids);
-                    hav_scope.aliases = Some(&having_aliases);
-                    let mut hav_scopes = outer_scopes.to_vec();
-                    hav_scopes.push(hav_scope);
-                    self.validate_expr_and_subqueries(hav, &hav_scopes)?;
-                }
-                for fcall in &agg_calls {
-                    for a in &fcall.args {
-                        self.validate_expr_and_subqueries(a, &scopes)?;
-                    }
-                    if let Some(ref flt) = fcall.filter {
-                        self.validate_expr_and_subqueries(flt, &scopes)?;
-                    }
-                    if let Some(ref ob) = fcall.order_by {
-                        for o in ob {
-                            self.validate_expr_and_subqueries(&o.expr, &scopes)?;
-                        }
-                    }
-                }
-                if let Some(ref wins) = core.windows {
-                    for wdef in wins {
-                        validate_window_spec_columns(&wdef.window, &scopes, env.dqs)?;
-                    }
-                }
-            }
-            group_exprs
-                .iter()
-                .map(|g| {
-                    expr_collation(g, &scopes)
-                        .name
-                        .unwrap_or_else(|| "BINARY".to_string())
-                })
-                .collect()
-        };
-
-        // Only evaluate SELECT aliases that are actually referenced in GROUP BY / HAVING
-        // so we never swallow runtime errors or double-evaluate non-deterministic expressions.
-        let gb_needed_aliases: HashSet<String> = {
-            let mut names = HashSet::new();
-            for g in &group_exprs {
-                collect_unqualified_col_names(g, &mut names);
-            }
-            names
-        };
-        let gb_uses_alias = !gb_needed_aliases.is_empty()
-            && expanded.iter().any(|p| {
-                p.explicit_alias.as_ref().is_some_and(|alias| {
-                    gb_needed_aliases.contains(&alias.to_ascii_lowercase())
-                        && !expr_contains_aggregate(&p.expr, self.options)
-                        && !expr_contains_window(&p.expr)
-                })
-            });
+        let agg_calls = &calls.all;
+        let group_exprs = &grouping.terms;
+        let group_colls = &grouping.collations;
         if self.validate_only {
-            for c in &group_colls {
+            for c in group_colls {
                 let _ = env.lookup_collation(c)?;
             }
-            for fcall in &agg_calls {
+            for fcall in agg_calls {
                 let _ = self.options.functions.create_aggregate(
                     &fcall.name.name,
                     fcall.args.len(),
@@ -5968,14 +5047,40 @@ impl<'a> QueryExec<'a> {
             }
             return Ok((Vec::new(), Vec::new()));
         }
-        let hav_needed_aliases: HashSet<String> = {
-            let mut names = HashSet::new();
-            if let Some(ref hav) = core.having {
-                collect_unqualified_col_names(hav, &mut names);
-            }
-            names
-        };
 
+        if let Some(mut online) = self.online_aggregation(
+            core,
+            rel,
+            expanded,
+            outer_order_by,
+            &calls,
+            &grouping,
+            outer_scopes,
+            &env,
+        )? {
+            for row in &rel.rows {
+                online.add(row)?;
+            }
+            return online.finish();
+        }
+
+        // Only the results whose names are used in `GROUP BY` are evaluated for each row.
+        let mut names = HashSet::new();
+        for g in group_exprs {
+            collect_unqualified_col_names(g, &mut names);
+        }
+        let named_items: Vec<(&str, &Expr)> = expanded
+            .iter()
+            .filter_map(|p| Some((p.explicit_alias.as_deref()?, &p.expr)))
+            .filter(|(alias, e)| {
+                names.contains(&alias.to_ascii_lowercase())
+                    && !expr_contains_aggregate(e, self.options)
+                    && !expr_contains_window(e)
+            })
+            .collect();
+
+        // Partition rows into groups.
+        let mut groups: Vec<(Vec<SqlValue>, Vec<usize>)> = Vec::new();
         let mut mem = self.make_mem_guard();
         if group_exprs.is_empty() {
             // Single global group (always 1 group even if 0 input rows, unless HAVING filters it!).
@@ -5988,365 +5093,94 @@ impl<'a> QueryExec<'a> {
                 .collect::<SqlResult<Vec<_>>>()?;
             let all_hashable = group_coll_objs.iter().all(|c| is_hashable_collation(c));
 
-            // Fast single-column direct GROUP BY path (zero per-row `Vec<GroupKey>` / `eval_expr`!).
-            let fast_single_col: Option<usize> = if group_exprs.len() == 1
-                && all_hashable
-                && outer_scopes.is_empty()
-                && !gb_uses_alias
-            {
-                let mut w = &group_exprs[0];
-                while let Expr::Collate {
-                    operand, collation, ..
-                } = w
-                {
-                    let _ = env.lookup_collation(&collation.name)?;
-                    w = operand;
-                }
-                if let Expr::Column(c) = w {
-                    resolve_direct_from_col(c, &rel.columns, &rel.using_hidden, &rel.source_ids)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            if let Some(gcol) = fast_single_col {
-                let gcoll = group_colls[0].as_str();
-                // Single-pass online aggregation fast path (no `Vec<usize>` per group, no
-                // `Box<dyn AggregateAcc>`, flat 1D accumulator storage, and O(1) direct slot
-                // table for small integer group keys `0..4096`!).
-                let online_plan = if core.having.is_none() {
-                    build_online_agg_plan(&agg_calls, rel, self.options)
-                } else {
-                    None
-                };
-
-                if let Some(plan) = online_plan {
-                    let stride = plan.len();
-                    let acc_bytes_per_group =
-                        (stride as u64).saturating_mul(std::mem::size_of::<OnlineAggAcc>() as u64);
-                    let mut small_int_slots: Vec<u32> = Vec::new();
-                    let mut group_index: HashMap<GroupKey, usize> = HashMap::new();
-                    let mut group_reps: Vec<usize> = Vec::new();
-                    let mut group_accs: Vec<OnlineAggAcc> = Vec::new();
-                    let has_meter = self.options.meter.is_some();
-
-                    for (ridx, row) in rel.rows.iter().enumerate() {
-                        self.charge_steps(1)?;
-                        let gid = match &row[gcol] {
-                            SqlValue::Int(k) if (0..4096).contains(k) => {
-                                let idx = *k as usize;
-                                if idx < small_int_slots.len() && small_int_slots[idx] != 0 {
-                                    (small_int_slots[idx] - 1) as usize
-                                } else {
-                                    if idx >= small_int_slots.len() {
-                                        let grow = idx + 1 - small_int_slots.len();
-                                        if has_meter {
-                                            mem.reserve((grow as u64).saturating_mul(4))?;
-                                        }
-                                        small_int_slots.resize(idx + 1, 0);
-                                    }
-                                    if has_meter {
-                                        mem.reserve(
-                                            estimate_row_bytes(std::slice::from_ref(&row[gcol]))
-                                                .saturating_add(64)
-                                                .saturating_add(acc_bytes_per_group),
-                                        )?;
-                                    }
-                                    let new_gid = group_reps.len();
-                                    small_int_slots[idx] = (new_gid + 1) as u32;
-                                    group_reps.push(ridx);
-                                    push_online_accs(&plan, &mut group_accs);
-                                    new_gid
-                                }
-                            }
-                            other => {
-                                let hkey = GroupKey::from_sql_with_coll(other, gcoll);
-                                if let GroupKey::Num(k) = hkey {
-                                    if (0..4096).contains(&k) {
-                                        let idx = k as usize;
-                                        if idx < small_int_slots.len()
-                                            && small_int_slots[idx] != 0
-                                        {
-                                            (small_int_slots[idx] - 1) as usize
-                                        } else {
-                                            if idx >= small_int_slots.len() {
-                                                let grow = idx + 1 - small_int_slots.len();
-                                                if has_meter {
-                                                    mem.reserve((grow as u64).saturating_mul(4))?;
-                                                }
-                                                small_int_slots.resize(idx + 1, 0);
-                                            }
-                                            if has_meter {
-                                                mem.reserve(
-                                                    estimate_row_bytes(std::slice::from_ref(
-                                                        &row[gcol],
-                                                    ))
-                                                    .saturating_add(64)
-                                                    .saturating_add(acc_bytes_per_group),
-                                                )?;
-                                            }
-                                            let new_gid = group_reps.len();
-                                            small_int_slots[idx] = (new_gid + 1) as u32;
-                                            group_reps.push(ridx);
-                                            push_online_accs(&plan, &mut group_accs);
-                                            new_gid
-                                        }
-                                    } else if let Some(&existing) = group_index.get(&hkey) {
-                                        existing
-                                    } else {
-                                        if has_meter {
-                                            mem.reserve(
-                                                estimate_row_bytes(std::slice::from_ref(
-                                                    &row[gcol],
-                                                ))
-                                                .saturating_add(64)
-                                                .saturating_add(acc_bytes_per_group),
-                                            )?;
-                                        }
-                                        let new_gid = group_reps.len();
-                                        group_index.insert(hkey, new_gid);
-                                        group_reps.push(ridx);
-                                        push_online_accs(&plan, &mut group_accs);
-                                        new_gid
-                                    }
-                                } else if let Some(&existing) = group_index.get(&hkey) {
-                                    existing
-                                } else {
-                                    if has_meter {
-                                        mem.reserve(
-                                            estimate_row_bytes(std::slice::from_ref(&row[gcol]))
-                                                .saturating_add(64)
-                                                .saturating_add(acc_bytes_per_group),
-                                        )?;
-                                    }
-                                    let new_gid = group_reps.len();
-                                    group_index.insert(hkey, new_gid);
-                                    group_reps.push(ridx);
-                                    push_online_accs(&plan, &mut group_accs);
-                                    new_gid
-                                }
-                            }
-                        };
-
-                        if stride > 0 {
-                            let base = gid * stride;
-                            let enc = self.options.collations.encoding();
-                            for acc in &mut group_accs[base..base + stride] {
-                                match acc {
-                                    OnlineAggAcc::CountStar(c) => *c += 1,
-                                    OnlineAggAcc::CountCol(cid, c) => {
-                                        if !row[*cid].is_null() {
-                                            *c += 1;
-                                        }
-                                    }
-                                    OnlineAggAcc::Sum(cid, sa) => sa.step_value(&row[*cid], enc),
-                                }
-                            }
-                        }
+            let mut group_index: HashMap<Vec<GroupKey>, usize> = HashMap::new();
+            let mut key_exprs: Vec<RowExpr> = Vec::new();
+            for (ridx, row) in rel.rows.iter().enumerate() {
+                self.charge_steps(1)?;
+                let mut key_vals = Vec::with_capacity(group_exprs.len());
+                let mut scopes = outer_scopes.to_vec();
+                scopes.push(rel.scope(row));
+                if named_items.is_empty() {
+                    if ridx == 0 {
+                        key_exprs = compile_all(group_exprs, &scopes, &env);
                     }
-
-                    let final_ctx = env.fn_ctx.with_collation_and_json_mask(None, 0);
-                    let mut out_rows = Vec::with_capacity(group_reps.len());
-                    let mut out_pre = Vec::with_capacity(group_reps.len());
-                    for (g, rep_idx) in group_reps.into_iter().enumerate() {
-                        let mut pre = PrecomputedRow::with_capacity(stride);
-                        let base = g * stride;
-                        for (fcall, acc) in agg_calls.iter().zip(&group_accs[base..base + stride]) {
-                            let val = match acc {
-                                OnlineAggAcc::CountStar(c) | OnlineAggAcc::CountCol(_, c) => {
-                                    SqlValue::Int(*c)
-                                }
-                                OnlineAggAcc::Sum(_, sa) => sa.value(&final_ctx)?,
-                            };
-                            pre.push(fcall.span.start, fcall.span.end, val, false);
-                        }
-                        let rep_row = rel.rows[rep_idx].clone();
-                        if has_meter {
-                            mem.reserve(estimate_row_bytes(&rep_row))?;
-                        }
-                        out_rows.push(rep_row);
-                        out_pre.push(pre);
+                    for g in &key_exprs {
+                        key_vals.push(g.eval(&scopes, &env)?);
                     }
-                    return Ok((out_rows, out_pre));
+                } else {
+                    let mut alias_vals = Vec::with_capacity(named_items.len());
+                    for (alias, e) in &named_items {
+                        let v = eval_expr(e, &scopes, &env)?;
+                        let aff = expr_affinity(e, &scopes).unwrap_or(Affinity::None);
+                        let coll = expr_collation(e, &scopes)
+                            .name
+                            .unwrap_or_else(|| "BINARY".to_string());
+                        alias_vals.push(((*alias).to_string(), v, aff, coll));
+                    }
+                    if let Some(last) = scopes.last_mut() {
+                        last.aliases = Some(&alias_vals);
+                    }
+                    for g in group_exprs {
+                        key_vals.push(eval_expr(g, &scopes, &env)?);
+                    }
                 }
 
-                let mut group_index: HashMap<GroupKey, usize> = HashMap::new();
-                for (ridx, row) in rel.rows.iter().enumerate() {
-                    self.charge_steps(1)?;
-                    let hkey = GroupKey::from_sql_with_coll(&row[gcol], gcoll);
+                if all_hashable {
+                    let hkey: Vec<GroupKey> = key_vals
+                        .iter()
+                        .enumerate()
+                        .map(|(k, v)| GroupKey::from_sql_with_coll(v, &group_colls[k]))
+                        .collect();
                     if let Some(&gid) = group_index.get(&hkey) {
                         groups[gid].1.push(ridx);
                     } else {
-                        mem.reserve(estimate_row_bytes(std::slice::from_ref(&row[gcol])) + 64)?;
+                        mem.reserve(estimate_row_bytes(&key_vals) + 64)?;
                         let gid = groups.len();
                         group_index.insert(hkey, gid);
-                        groups.push((Vec::new(), vec![ridx]));
+                        groups.push((key_vals, vec![ridx]));
                     }
-                }
-            } else {
-                let mut group_index: HashMap<Vec<GroupKey>, usize> = HashMap::new();
-                let mut key_exprs: Vec<RowExpr> = Vec::new();
-
-                for (ridx, row) in rel.rows.iter().enumerate() {
-                    self.charge_steps(1)?;
-                    let mut key_vals = Vec::with_capacity(group_exprs.len());
-                    if outer_scopes.is_empty() && !gb_uses_alias {
-                        let mut sc = EvalScope::simple(&rel.columns, row);
-                        sc.hidden_unqualified = Some(&rel.using_hidden);
-                        sc.source_ids = Some(&rel.source_ids);
-                        let sslice = [sc];
-                        if ridx == 0 {
-                            key_exprs = compile_all(&group_exprs, &sslice, &env);
-                        }
-                        for g in &key_exprs {
-                            key_vals.push(g.eval(&sslice, &env)?);
-                        }
-                    } else {
-                        let mut scopes = outer_scopes.to_vec();
-                        let mut sc = EvalScope::simple(&rel.columns, row);
-                        sc.hidden_unqualified = Some(&rel.using_hidden);
-                        sc.source_ids = Some(&rel.source_ids);
-                        scopes.push(sc);
-
-                        // Expose referenced SELECT aliases for GROUP BY expressions!
-                        let mut alias_vals: Vec<(String, SqlValue, Affinity, String)> = Vec::new();
-                        if !gb_needed_aliases.is_empty() {
-                            for p in expanded {
-                                let Some(alias) = p.explicit_alias.as_ref() else {
-                                    continue;
-                                };
-                                if !gb_needed_aliases.contains(&alias.to_ascii_lowercase())
-                                    || expr_contains_aggregate(&p.expr, self.options)
-                                {
-                                    continue;
-                                }
-                                let v = eval_expr(&p.expr, &scopes, &env)?;
-                                let aff = expr_affinity(&p.expr, &scopes).unwrap_or(Affinity::None);
-                                let coll = expr_collation(&p.expr, &scopes)
-                                    .name
-                                    .unwrap_or_else(|| "BINARY".to_string());
-                                alias_vals.push((alias.clone(), v, aff, coll));
-                            }
-                            if let Some(last) = scopes.last_mut() {
-                                last.aliases = Some(&alias_vals);
-                            }
-                        }
-
-                        for g in &group_exprs {
-                            key_vals.push(eval_expr(g, &scopes, &env)?);
-                        }
-                    }
-
-                    if all_hashable {
-                        let hkey: Vec<GroupKey> = key_vals
-                            .iter()
-                            .enumerate()
-                            .map(|(k, v)| GroupKey::from_sql_with_coll(v, &group_colls[k]))
-                            .collect();
-                        if let Some(&gid) = group_index.get(&hkey) {
-                            groups[gid].1.push(ridx);
-                        } else {
-                            mem.reserve(estimate_row_bytes(&key_vals) + 64)?;
-                            let gid = groups.len();
-                            group_index.insert(hkey, gid);
-                            groups.push((key_vals, vec![ridx]));
-                        }
-                    } else {
-                        let mut found = None;
-                        for (gid, (gvals, _)) in groups.iter().enumerate() {
-                            self.charge_steps(1)?;
-                            let mut eq = true;
-                            for (k, (a, b)) in gvals.iter().zip(key_vals.iter()).enumerate() {
-                                let coll = env.lookup_collation(&group_colls[k])?;
-                                if mem_compare(a, b, Some(coll)) != Ordering::Equal {
-                                    eq = false;
-                                    break;
-                                }
-                            }
-                            if eq {
-                                found = Some(gid);
+                } else {
+                    let mut found = None;
+                    for (gid, (gvals, _)) in groups.iter().enumerate() {
+                        self.charge_steps(1)?;
+                        let mut eq = true;
+                        for (k, (a, b)) in gvals.iter().zip(key_vals.iter()).enumerate() {
+                            let coll = env.lookup_collation(&group_colls[k])?;
+                            if mem_compare(a, b, Some(coll)) != Ordering::Equal {
+                                eq = false;
                                 break;
                             }
                         }
-                        if let Some(gid) = found {
-                            groups[gid].1.push(ridx);
-                        } else {
-                            mem.reserve(estimate_row_bytes(&key_vals) + 64)?;
-                            groups.push((key_vals, vec![ridx]));
+                        if eq {
+                            found = Some(gid);
+                            break;
                         }
+                    }
+                    if let Some(gid) = found {
+                        groups[gid].1.push(ridx);
+                    } else {
+                        mem.reserve(estimate_row_bytes(&key_vals) + 64)?;
+                        groups.push((key_vals, vec![ridx]));
                     }
                 }
             }
         }
 
-        // Columns outside any aggregate come from the row that produced the last `min()`/`max()`
-        // of the query, or from the group's first row if there is none.
-        // `HAVING` counts last, and repeating an earlier call changes nothing.
-        let mut extremes: Vec<usize> = Vec::new();
-        for i in (0..select_agg_count)
-            .chain(having_end..agg_calls.len())
-            .chain(select_agg_count..having_end)
-        {
-            let call = agg_calls[i];
-            if is_min_or_max(call) && !extremes.iter().any(|&e| same_call(agg_calls[e], call)) {
-                extremes.push(i);
-            }
-        }
-        let bare_row_agg = extremes.last().copied();
-        // A result expression that is also a `GROUP BY` term keeps the value of the group's first
-        // row even then. (Equal keys can still differ in type or case.)
-        let key_items: Vec<&Expr> = match (bare_row_agg, &core.group_by) {
-            (Some(_), Some(terms)) => terms
-                .iter()
-                .filter_map(|term| {
-                    let item = match integer_ordinal_with_collation(term) {
-                        Some((n, _)) => expanded.get(n.wrapping_sub(1)),
-                        None => {
-                            let alias = bare_unqualified_col_and_coll(term)
-                                .map(|(name, _)| name)
-                                .filter(|n| {
-                                    !rel.columns.iter().any(|c| c.name.eq_ignore_ascii_case(n))
-                                });
-                            expanded.iter().find(|p| match alias {
-                                Some(n) => p
-                                    .explicit_alias
-                                    .as_deref()
-                                    .is_some_and(|a| a.eq_ignore_ascii_case(n)),
-                                None => crate::eval::expr_structural_eq_ci(&p.expr, term),
-                            })
-                        }
-                    };
-                    item.map(|p| &p.expr)
-                })
-                .filter(|e| {
-                    let mut base = *e;
-                    while let Expr::Collate { operand, .. } = base {
-                        base = operand;
-                    }
-                    !matches!(base, Expr::Column(_))
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
-
+        let key_items = group_key_items(core, rel, expanded);
+        let having = Having::new(core, rel, expanded, outer_scopes);
         let mut out_rows = Vec::with_capacity(groups.len());
         let mut out_pre = Vec::with_capacity(groups.len());
 
-        let mut no_row = EvalScope::simple(&rel.columns, &[]);
-        no_row.hidden_unqualified = Some(&rel.using_hidden);
-        no_row.source_ids = Some(&rel.source_ids);
         let mut row_scopes = outer_scopes.to_vec();
-        row_scopes.push(no_row);
+        row_scopes.push(rel.scope(&[]));
         let agg_inputs: Vec<AggregateInputs> = agg_calls
             .iter()
             .map(|call| AggregateInputs::new(call, &row_scopes, &env))
             .collect();
 
-        for (_, row_indices) in groups {
+        for (key, row_indices) in groups {
             self.charge_steps(1)?;
-            let mut pre = PrecomputedRow::with_capacity(agg_calls.len());
+            let mut pre = PrecomputedRow::with_capacity(agg_calls.len() + key_items.len());
             let mut chosen_row_idx: Option<usize> = row_indices.first().copied();
 
             for (aidx, fcall) in agg_calls.iter().enumerate() {
@@ -6361,25 +5195,16 @@ impl<'a> QueryExec<'a> {
                     outer_scopes,
                     &env,
                 )?;
-                if bare_row_agg == Some(aidx) && winner.is_some() {
+                if calls.bare_row == Some(aidx) && winner.is_some() {
                     chosen_row_idx = winner;
                 }
                 let is_j = is_json_aggregate_name(&fcall.name.name);
                 pre.push(fcall.span.start, fcall.span.end, val, is_j);
             }
 
-            if let (false, Some(&first)) = (key_items.is_empty(), row_indices.first()) {
-                if chosen_row_idx != Some(first) {
-                    let mut scopes = outer_scopes.to_vec();
-                    let mut scope = EvalScope::simple(&rel.columns, &rel.rows[first]);
-                    scope.hidden_unqualified = Some(&rel.using_hidden);
-                    scope.source_ids = Some(&rel.source_ids);
-                    scopes.push(scope);
-                    for item in &key_items {
-                        let span = item.span();
-                        pre.push(span.start, span.end, eval_expr(item, &scopes, &env)?, false);
-                    }
-                }
+            for (term, item) in &key_items {
+                let span = item.span();
+                pre.push(span.start, span.end, key[*term].clone(), false);
             }
 
             let rep_row = match chosen_row_idx {
@@ -6387,51 +5212,10 @@ impl<'a> QueryExec<'a> {
                 None => vec![SqlValue::Null; rel.columns.len()],
             };
 
-            // Evaluate HAVING if present
-            if let Some(ref hav) = core.having {
-                let mut scopes = outer_scopes.to_vec();
-                scopes.push(EvalScope {
-                    columns: &rel.columns,
-                    values: &rep_row,
-                    precomputed: Some(&pre.slots),
-                    precomputed_json: Some(&pre.is_json),
-                    hidden_unqualified: Some(&rel.using_hidden),
-                    source_ids: Some(&rel.source_ids),
-                    aliases: None,
-                    no_rowid_aliases: false,
-                });
-                let mut alias_vals: Vec<(String, SqlValue, Affinity, String)> = Vec::new();
-                if !hav_needed_aliases.is_empty() {
-                    for p in expanded {
-                        let Some(alias) = p.explicit_alias.as_ref() else {
-                            continue;
-                        };
-                        if !hav_needed_aliases.contains(&alias.to_ascii_lowercase()) {
-                            continue;
-                        }
-                        let v = eval_expr(&p.expr, &scopes, &env)?;
-                        let aff = expr_affinity(&p.expr, &scopes).unwrap_or(Affinity::None);
-                        let coll = expr_collation(&p.expr, &scopes)
-                            .name
-                            .unwrap_or_else(|| "BINARY".to_string());
-                        alias_vals.push((alias.clone(), v, aff, coll));
-                    }
-                    if let Some(last) = scopes.last_mut() {
-                        last.aliases = Some(&alias_vals);
-                    }
-                }
-                let cond = eval_expr(hav, &scopes, &env)?;
-                if !xdb_core::value::boolean_value_enc(&cond, false, self.options.collations.encoding()) {
-                    continue;
-                }
+            if !having.accepts(&rep_row, &pre, &env)? {
+                continue;
             }
-
-            let pre_bytes: u64 = pre
-                .slots
-                .iter()
-                .map(|(_, _, v)| estimate_value_bytes(v).saturating_add(16))
-                .sum();
-            mem.reserve(estimate_row_bytes(&rep_row).saturating_add(pre_bytes))?;
+            mem.reserve(estimate_row_bytes(&rep_row).saturating_add(pre.heap_bytes()))?;
             out_rows.push(rep_row);
             out_pre.push(pre);
         }
@@ -6815,20 +5599,12 @@ impl<'a> QueryExec<'a> {
             let part_exprs = spec.partition_by.as_deref().unwrap_or(&[]);
             let ord_terms = spec.order_by.as_deref().unwrap_or(&[]);
             // Reject nested window functions upfront (even on 0-row inputs, matching SQLite).
-            if wcall.args.iter().any(expr_contains_window)
-                || wcall.filter.as_deref().is_some_and(expr_contains_window)
-                || part_exprs.iter().any(expr_contains_window)
-                || ord_terms.iter().any(|ot| expr_contains_window(&ot.expr))
-                || spec.frame.as_ref().is_some_and(|fr| {
-                    fr.from.expr.as_deref().is_some_and(expr_contains_window)
-                        || fr
-                            .to
-                            .as_ref()
-                            .and_then(|b| b.expr.as_deref())
-                            .is_some_and(expr_contains_window)
-                })
+            let bounds = spec.frame.iter().flat_map(|f| std::iter::once(&f.from).chain(&f.to));
+            for e in (wcall.args.iter().chain(wcall.filter.as_deref()).chain(part_exprs))
+                .chain(ord_terms.iter().map(|t| &t.expr))
+                .chain(bounds.filter_map(|b| b.expr.as_deref()))
             {
-                return Err(SqlError::runtime("misuse of window function"));
+                reject_windows(e)?;
             }
 
             if let Some(ref fspec) = spec.frame {
@@ -10270,13 +9046,6 @@ fn make_online_acc(kind: OnlineAggKind) -> OnlineAggAcc {
 }
 
 #[inline]
-fn push_online_accs(plan: &[OnlineAggKind], out: &mut Vec<OnlineAggAcc>) {
-    for &k in plan {
-        out.push(make_online_acc(k));
-    }
-}
-
-#[inline]
 fn step_online_acc(acc: &mut OnlineAggAcc, row: &[SqlValue], encoding: TextEncoding) {
     match acc {
         OnlineAggAcc::CountStar(c) => *c += 1,
@@ -10359,25 +9128,6 @@ fn classify_online_agg(
         }
     }
     None
-}
-
-fn build_online_agg_plan(
-    agg_calls: &[&FunctionExpr],
-    rel: &Relation,
-    options: &QueryOptions,
-) -> Option<Vec<OnlineAggKind>> {
-    let mut plan = Vec::with_capacity(agg_calls.len());
-    for fcall in agg_calls {
-        let kind = classify_online_agg(
-            fcall,
-            &rel.columns,
-            &rel.using_hidden,
-            &rel.source_ids,
-            options,
-        )?;
-        plan.push(kind);
-    }
-    Some(plan)
 }
 
 #[inline]

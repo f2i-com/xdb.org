@@ -1,0 +1,1170 @@
+//! `GROUP BY` and aggregate functions over rows that come one at a time and are not kept.
+//!
+//! Groups are found by hashing, so they are in the order of their first rows. What is kept for
+//! each is its key, the state of every aggregate and, if columns are used outside of them, one
+//! row. Queries this has no form for ([`QueryExec::online_aggregation`] says which) have their
+//! rows collected and go through the rest of [`QueryExec::eval_aggregation`].
+
+use std::borrow::Cow;
+
+use super::hashing::{finish, hash_value, mix, KeyIndex};
+use super::*;
+
+/// One row for each group, and the results of its aggregates.
+pub(super) type GroupedRows = (Vec<Vec<SqlValue>>, Vec<PrecomputedRow>);
+type Aliases = Vec<(String, SqlValue, Affinity, String)>;
+
+const AGGREGATE_IN_GROUP_BY: &str = "aggregate functions are not allowed in the GROUP BY clause";
+/// Bytes to charge for the state of an aggregate, the same on all platforms.
+const STATE_BYTES: u64 = 80;
+/// Slots of a hash table that may be looked at without extra charge.
+const FREE_LOOKS: u64 = 8;
+
+/// The aggregates of a query, once for each place where one is used.
+pub(super) struct AggregateCalls<'p> {
+    pub(super) all: Vec<&'p FunctionExpr>,
+    /// The `min()` or `max()` whose row columns outside of any aggregate come from. Without one,
+    /// that is the first row of the group.
+    pub(super) bare_row: Option<usize>,
+}
+
+/// What the rows of a query are grouped by.
+pub(super) struct Grouping {
+    /// `GROUP BY` terms, with the results that positions stand for.
+    pub(super) terms: Vec<Expr>,
+    pub(super) collations: Vec<String>,
+    /// The results with a name that terms can use, without values.
+    aliases: Aliases,
+}
+
+enum Input<'p, 'env> {
+    Column(usize),
+    Expr(RowExpr<'p, 'env>),
+}
+
+impl<'p, 'env> Input<'p, 'env> {
+    fn new(
+        expr: &'p Expr,
+        rel: &Relation,
+        scopes: &[EvalScope<'_>],
+        env: &EvalEnv<'env>,
+    ) -> Self {
+        match direct_column(expr, rel) {
+            Some(index) => Self::Column(index),
+            None => Self::Expr(RowExpr::new(expr, scopes, env)),
+        }
+    }
+
+    /// The value for `row`, which is also in the last of `scopes`, and whether it is JSON.
+    fn value<'r>(
+        &'r self,
+        row: &'r [SqlValue],
+        scopes: &'r [EvalScope<'_>],
+        env: &EvalEnv<'env>,
+    ) -> SqlResult<(Cow<'r, SqlValue>, bool)> {
+        match self {
+            Self::Column(index) => Ok((Cow::Borrowed(&row[*index]), false)),
+            Self::Expr(e) => e.eval_ref(scopes, env),
+        }
+    }
+}
+
+/// How to tell values apart.
+#[derive(Clone, Copy)]
+struct Equality<'p> {
+    kind: BuiltinCollation,
+    collation: &'p Collation,
+}
+
+impl<'p> Equality<'p> {
+    /// `None` if values cannot be hashed.
+    fn new(collation: &'p Collation) -> Option<Self> {
+        match collation {
+            Collation::Builtin {
+                kind,
+                encoding: TextEncoding::Utf8,
+            } => Some(Self {
+                kind: *kind,
+                collation,
+            }),
+            _ => None,
+        }
+    }
+
+    fn same(self, a: &SqlValue, b: &SqlValue) -> bool {
+        match (a, b) {
+            (SqlValue::Int(a), SqlValue::Int(b)) => a == b,
+            (SqlValue::Text(a), SqlValue::Text(b)) if self.kind == BuiltinCollation::Binary => {
+                a == b
+            }
+            _ => mem_compare(a, b, Some(self.collation)) == Ordering::Equal,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Count,
+    Sum(SumKind),
+    Extreme { max: bool },
+    Other,
+}
+
+struct Call<'p, 'env> {
+    call: &'p FunctionExpr,
+    kind: Kind,
+    filter: Option<RowExpr<'p, 'env>>,
+    args: Vec<Input<'p, 'env>>,
+    /// Of the first argument.
+    collation: Option<&'env Collation>,
+    /// For `DISTINCT`.
+    distinct: Option<Equality<'env>>,
+    /// Does `NULL` count as a value for `DISTINCT`?
+    keeps_null: bool,
+}
+
+/// A place where the result of an aggregate is used.
+struct Place<'p> {
+    call: &'p FunctionExpr,
+    kind: Kind,
+    /// Number of the state.
+    state: usize,
+    /// No later place uses that state.
+    last: bool,
+}
+
+enum State {
+    Count(i64),
+    Sum(SumAcc),
+    Extreme(Option<SqlValue>),
+    Other(Box<dyn AggregateAcc>),
+}
+
+/// The values that an aggregate with `DISTINCT` has seen, and in which group.
+#[derive(Default)]
+struct Seen {
+    index: KeyIndex,
+    values: Vec<(usize, SqlValue)>,
+}
+
+struct Plan<'p, 'env> {
+    options: &'p QueryOptions,
+    env: &'p EvalEnv<'env>,
+    core: &'p SelectCore,
+    rel: &'p Relation,
+    expanded: &'p [ProjectedItem],
+    outer_scopes: &'p [EvalScope<'p>],
+    keys: Vec<(Input<'p, 'env>, Equality<'env>)>,
+    /// Each different aggregate once.
+    calls: Vec<Call<'p, 'env>>,
+    places: Vec<Place<'p>>,
+    /// Number of the state that decides which row is kept, if it is not the group's first.
+    bare_row: Option<usize>,
+    /// Is a row of each group needed?
+    keeps_row: bool,
+    /// Results that are the value of a key.
+    key_items: Vec<(usize, &'p Expr)>,
+    /// Steps to charge for a row, apart from those of expressions.
+    steps: u64,
+}
+
+struct Groups<'p> {
+    index: KeyIndex,
+    /// The keys of all groups, one group after the other. The same goes for `states`.
+    keys: Vec<SqlValue>,
+    states: Vec<State>,
+    /// For each group its row, which is empty if there is none.
+    rows: Vec<Vec<SqlValue>>,
+    /// For each of `Plan::calls`.
+    seen: Vec<Seen>,
+    /// Has no row been added yet?
+    untouched: bool,
+    mem: MemoryGuard<'p>,
+}
+
+/// See the [module](self).
+pub(super) struct OnlineAggregation<'p, 'env> {
+    plan: Plan<'p, 'env>,
+    groups: Groups<'p>,
+    key: Vec<SqlValue>,
+    args: Vec<SqlValue>,
+}
+
+impl QueryExec<'_> {
+    /// The groups of a query with aggregates on a single table, whose rows are not collected.
+    /// `None`, before any is read, if there is no such way.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn try_streaming_aggregate(
+        &self,
+        core: &SelectCore,
+        outer_order_by: Option<&[OrderingTerm]>,
+        needed_col_names: Option<&[&str]>,
+        outer_scopes: &[EvalScope<'_>],
+        env: &EvalEnv<'_>,
+    ) -> SqlResult<Option<(Relation, Vec<ProjectedItem>, Vec<Vec<SqlValue>>, Vec<PrecomputedRow>)>>
+    {
+        let Some(FromSource::Table(ft)) = &core.from else {
+            return Ok(None);
+        };
+        let is_aggregate = core.group_by.is_some()
+            || core.group_by_all
+            || core.columns.iter().any(|item| match item {
+                ResultColumn::Expr(e) => expr_contains_aggregate(&e.expr, self.options),
+                _ => false,
+            });
+        if !is_aggregate || core.windows.is_some() || core.from_first {
+            return Ok(None);
+        }
+        let schema = ft.schema.as_ref().map(|n| n.name.as_str());
+        let name = ft.name.name.as_str();
+        if (schema.is_none() && self.ctes.contains_key(&name.to_ascii_lowercase()))
+            || !is_valid_schema_name(schema)
+        {
+            return Ok(None);
+        }
+        let Some(tmeta) = self.catalog.get_table_arc(schema, name)? else {
+            return Ok(None);
+        };
+        let alias = ft.alias.as_ref().unwrap_or(&ft.name).name.as_str();
+        let where_expr = core.where_clause.as_ref();
+        Self::validate_table_indexed_by(&tmeta, ft.indexed_by.as_ref(), where_expr, alias)?;
+        let (rel, slots) = Self::table_relation(&tmeta, alias, needed_col_names);
+        let expanded = expand_result_columns(core, &rel)?;
+        let order_by = outer_order_by.unwrap_or(&[]).iter().map(|t| &t.expr);
+        let evaluated = expanded.iter().map(|p| &p.expr).chain(&core.having);
+        if evaluated.chain(order_by).any(expr_contains_window) {
+            return Ok(None);
+        }
+
+        let mut compiled = match where_expr {
+            Some(e) => self.row_filter(&rel, e, outer_scopes, env)?,
+            None => None,
+        };
+        let mut scopes = outer_scopes.to_vec();
+        scopes.push(rel.scope(&[]));
+        for item in expanded.iter().filter(|p| p.direct_col.is_none()) {
+            self.validate_expr_and_subqueries(&item.expr, &scopes)?;
+        }
+        let calls = self.aggregate_calls(core, &expanded, outer_order_by, &[])?;
+        let grouping = self.grouping(core, &rel, &expanded, outer_scopes, env)?;
+        let Some(mut online) = self.online_aggregation(
+            core,
+            &rel,
+            &expanded,
+            outer_order_by,
+            &calls,
+            &grouping,
+            outer_scopes,
+            env,
+        )?
+        else {
+            return Ok(None);
+        };
+        let validate = || {
+            self.validate_grouping(core, &rel, &expanded, &grouping, &calls, outer_scopes, env)
+        };
+        let validated = grouping.may_leave_parts_out(core, &calls);
+        if validated {
+            validate()?;
+        }
+
+        let hint = match where_expr {
+            Some(e) if !ft.not_indexed => {
+                self.extract_scan_hint(schema, &tmeta, alias, e, true, outer_scopes, env)
+            }
+            _ => TableScanHint::FullScan,
+        };
+        let mut with_rowid: Vec<SqlValue> = Vec::new();
+        self.catalog.visit_table(
+            schema,
+            name,
+            &hint,
+            Self::needed_column_indices(&tmeta, needed_col_names).as_deref(),
+            self.options.meter.as_deref(),
+            &mut |rowid, vals| {
+                self.charge_steps(1)?;
+                let row: &[SqlValue] = if slots == 0 {
+                    vals
+                } else {
+                    with_rowid.clear();
+                    with_rowid.extend_from_slice(vals);
+                    let rid = rowid.map_or(SqlValue::Null, SqlValue::Int);
+                    with_rowid.extend(std::iter::repeat_n(rid, slots));
+                    &with_rowid
+                };
+                let keep = match where_expr {
+                    Some(e) => self.keep_row(&rel, &mut compiled, e, row, outer_scopes, env)?,
+                    None => true,
+                };
+                if keep {
+                    online.add(row)?;
+                }
+                Ok(true)
+            },
+        )?;
+        if online.groups.untouched && !validated {
+            validate()?;
+        }
+        let (rows, results) = online.finish()?;
+        Ok(Some((rel, expanded, rows, results)))
+    }
+
+    /// The aggregates in a query: in its results, `HAVING`, `ORDER BY` and in `more`.
+    pub(super) fn aggregate_calls<'p>(
+        &self,
+        core: &'p SelectCore,
+        expanded: &'p [ProjectedItem],
+        outer_order_by: Option<&'p [OrderingTerm]>,
+        more: &[&'p Expr],
+    ) -> SqlResult<AggregateCalls<'p>> {
+        let mut all: Vec<&FunctionExpr> = Vec::new();
+        for p in expanded {
+            collect_aggregates(&p.expr, self.options, &mut all);
+        }
+        let having_start = all.len();
+        if let Some(having) = &core.having {
+            collect_aggregates(having, self.options, &mut all);
+        }
+        let having_end = all.len();
+        for term in outer_order_by.unwrap_or(&[]) {
+            collect_aggregates(&term.expr, self.options, &mut all);
+        }
+        for e in more {
+            collect_aggregates(e, self.options, &mut all);
+        }
+        // Not only when there are rows to call them for.
+        for call in &all {
+            let order_by = call.order_by.iter().flatten().map(|t| &t.expr);
+            for e in call.args.iter().chain(call.filter.as_deref()).chain(order_by) {
+                reject_aggregates_and_windows(e, self.options)?;
+            }
+        }
+        // The last `min()` or `max()` counts, where `HAVING` comes last and repeating an earlier
+        // call changes nothing.
+        let mut extremes: Vec<usize> = Vec::new();
+        for i in (0..having_start)
+            .chain(having_end..all.len())
+            .chain(having_start..having_end)
+        {
+            if is_min_or_max(all[i]) && !extremes.iter().any(|&e| same_call(all[e], all[i])) {
+                extremes.push(i);
+            }
+        }
+        Ok(AggregateCalls {
+            bare_row: extremes.last().copied(),
+            all,
+        })
+    }
+
+    /// Resolve `GROUP BY`: `ALL`, positions, and the collations of all terms.
+    pub(super) fn grouping(
+        &self,
+        core: &SelectCore,
+        rel: &Relation,
+        expanded: &[ProjectedItem],
+        outer_scopes: &[EvalScope<'_>],
+        env: &EvalEnv<'_>,
+    ) -> SqlResult<Grouping> {
+        let is_aggregate = |e: &Expr| expr_contains_aggregate(e, self.options);
+        let mut terms: Vec<Expr> = Vec::new();
+        if core.group_by_all {
+            let plain = |e: &&Expr| !is_aggregate(e) && !expr_contains_window(e);
+            terms.extend(expanded.iter().map(|p| &p.expr).filter(plain).cloned());
+        }
+        let listed = core.group_by.as_deref().filter(|_| !core.group_by_all);
+        for (i, term) in listed.unwrap_or(&[]).iter().enumerate() {
+            if is_aggregate(term) {
+                return Err(SqlError::runtime(AGGREGATE_IN_GROUP_BY));
+            }
+            reject_windows(term)?;
+            let Some((position, collation)) = integer_ordinal_with_collation(term) else {
+                terms.push(term.clone());
+                continue;
+            };
+            let mut inner = term;
+            while let Expr::Collate {
+                operand, collation, ..
+            } = inner
+            {
+                env.lookup_collation(&collation.name)?;
+                inner = operand;
+            }
+            let Some(item) = position.checked_sub(1).and_then(|i| expanded.get(i)) else {
+                return Err(SqlError::runtime(format!(
+                    "{} GROUP BY term out of range - should be between 1 and {}",
+                    ordinal_label(i + 1),
+                    expanded.len()
+                )));
+            };
+            if is_aggregate(&item.expr) {
+                return Err(SqlError::runtime(AGGREGATE_IN_GROUP_BY));
+            }
+            reject_windows(&item.expr)?;
+            let item = item.expr.clone();
+            terms.push(match collation {
+                Some(name) => Expr::Collate {
+                    span: term.span(),
+                    operand: Box::new(item),
+                    collation: xdb_parser::Name {
+                        span: term.span(),
+                        name: name.to_string(),
+                        quote: xdb_parser::QuoteStyle::None,
+                    },
+                },
+                None => item,
+            });
+        }
+
+        // The names of results with aggregates or windows get errors of their own.
+        for term in &terms {
+            let Some((name, _)) = bare_unqualified_col_and_coll(term) else {
+                continue;
+            };
+            let named = || {
+                expanded.iter().filter(|p| {
+                    let alias = p.explicit_alias.as_deref();
+                    alias.is_some_and(|a| a.eq_ignore_ascii_case(name))
+                })
+            };
+            if rel.has_unqualified(name) {
+                continue;
+            }
+            if named().any(|p| is_aggregate(&p.expr)) {
+                return Err(SqlError::runtime(AGGREGATE_IN_GROUP_BY));
+            }
+            if named().any(|p| expr_contains_window(&p.expr)) {
+                return Err(SqlError::runtime(format!(
+                    "misuse of aliased window function {name}"
+                )));
+            }
+        }
+
+        let mut scopes = outer_scopes.to_vec();
+        scopes.push(rel.scope(&[]));
+        let plain = expanded
+            .iter()
+            .filter(|p| !is_aggregate(&p.expr) && !expr_contains_window(&p.expr));
+        let aliases = aliases_without_values(plain, &scopes);
+        if let Some(last) = scopes.last_mut() {
+            last.aliases = Some(&aliases);
+        }
+        let collation_name = |e| expr_collation(e, &scopes).name;
+        let collations = terms
+            .iter()
+            .map(|e| collation_name(e).unwrap_or_else(|| "BINARY".to_string()))
+            .collect();
+        drop(scopes);
+        Ok(Grouping {
+            terms,
+            collations,
+            aliases,
+        })
+    }
+
+    /// Check the names in all parts of the query that are evaluated for rows or groups, for when
+    /// there are none, or when a part may be left out.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn validate_grouping(
+        &self,
+        core: &SelectCore,
+        rel: &Relation,
+        expanded: &[ProjectedItem],
+        grouping: &Grouping,
+        calls: &AggregateCalls<'_>,
+        outer_scopes: &[EvalScope<'_>],
+        env: &EvalEnv<'_>,
+    ) -> SqlResult<()> {
+        let mut scopes = outer_scopes.to_vec();
+        let mut scope = rel.scope(&[]);
+        scope.aliases = Some(&grouping.aliases);
+        scopes.push(scope);
+        for term in &grouping.terms {
+            self.validate_expr_and_subqueries(term, &scopes)?;
+        }
+        if let Some(having) = &core.having {
+            let aliases = aliases_without_values(expanded.iter(), &scopes);
+            let mut scopes = outer_scopes.to_vec();
+            let mut scope = rel.scope(&[]);
+            scope.aliases = Some(&aliases);
+            scopes.push(scope);
+            self.validate_expr_and_subqueries(having, &scopes)?;
+        }
+        for call in &calls.all {
+            let order_by = call.order_by.iter().flatten().map(|t| &t.expr);
+            for e in call.args.iter().chain(call.filter.as_deref()).chain(order_by) {
+                self.validate_expr_and_subqueries(e, &scopes)?;
+            }
+        }
+        for window in core.windows.iter().flatten() {
+            validate_window_spec_columns(&window.window, &scopes, env.dqs)?;
+        }
+        Ok(())
+    }
+
+    /// Prepare to aggregate rows of `rel`. `None` for queries with one of these:
+    ///
+    /// - an aggregate with an `ORDER BY` of its own
+    /// - values to tell apart under a collation that cannot be hashed
+    /// - the name of a result as a part of a `GROUP BY` term
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn online_aggregation<'p, 'env>(
+        &'p self,
+        core: &'p SelectCore,
+        rel: &'p Relation,
+        expanded: &'p [ProjectedItem],
+        outer_order_by: Option<&'p [OrderingTerm]>,
+        calls: &AggregateCalls<'p>,
+        grouping: &'p Grouping,
+        outer_scopes: &'p [EvalScope<'p>],
+        env: &'p EvalEnv<'env>,
+    ) -> SqlResult<Option<OnlineAggregation<'p, 'env>>> {
+        let mut scopes = outer_scopes.to_vec();
+        scopes.push(rel.scope(&[]));
+
+        let mut keys = Vec::with_capacity(grouping.terms.len());
+        for (term, collation) in grouping.terms.iter().zip(&grouping.collations) {
+            let Some(equality) = Equality::new(env.lookup_collation(collation)?) else {
+                return Ok(None);
+            };
+            // For the value, a collation around a column makes no difference.
+            let mut inner = term;
+            while let Expr::Collate {
+                operand, collation, ..
+            } = inner
+            {
+                env.lookup_collation(&collation.name)?;
+                inner = operand;
+            }
+            let alias_of = |name: &str| {
+                let is_named = |p: &&ProjectedItem| {
+                    let alias = p.explicit_alias.as_deref();
+                    alias.is_some_and(|a| a.eq_ignore_ascii_case(name))
+                };
+                let unknown = !rel.has_unqualified(name);
+                unknown.then(|| expanded.iter().find(is_named)).flatten()
+            };
+            if let Some(item) = bare_unqualified_col_and_coll(inner).and_then(|(n, _)| alias_of(n))
+            {
+                inner = &item.expr;
+            } else {
+                let mut names = HashSet::new();
+                collect_unqualified_col_names(inner, &mut names);
+                if names.iter().any(|n| alias_of(n).is_some()) {
+                    return Ok(None);
+                }
+            }
+            keys.push((Input::new(inner, rel, &scopes, env), equality));
+        }
+
+        let mut different: Vec<Call<'p, 'env>> = Vec::with_capacity(calls.all.len());
+        let mut places: Vec<Place<'p>> = Vec::with_capacity(calls.all.len());
+        for &call in &calls.all {
+            if call.order_by.is_some() {
+                return Ok(None);
+            }
+            let name = call.name.name.as_str();
+            let is = |s: &str| name.eq_ignore_ascii_case(s);
+            let kind = match call.args.len() {
+                0 | 1 if is("count") => Kind::Count,
+                1 if is("sum") => Kind::Sum(SumKind::Sum),
+                1 if is("total") => Kind::Sum(SumKind::Total),
+                1 if is("avg") => Kind::Sum(SumKind::Avg),
+                1 if is("min") => Kind::Extreme { max: false },
+                1 if is("max") => Kind::Extreme { max: true },
+                _ => Kind::Other,
+            };
+            let place = |state| Place {
+                call,
+                kind,
+                state,
+                last: true,
+            };
+            if let Some(state) = different.iter().position(|c| c.gives(call, kind)) {
+                for earlier in places.iter_mut().filter(|p| p.state == state) {
+                    earlier.last = false;
+                }
+                places.push(place(state));
+                continue;
+            }
+            // This also checks the number of arguments.
+            self.options
+                .functions
+                .create_aggregate(name, call.args.len(), call.star)?;
+            let collation = match call.args.first() {
+                Some(e) => env.lookup_opt_collation(expr_collation(e, &scopes).name.as_deref())?,
+                None => None,
+            };
+            let is_distinct = call.quantifier == Some(DistinctKind::Distinct);
+            let mut distinct = None;
+            if is_distinct {
+                if call.args.len() != 1 {
+                    return Ok(None);
+                }
+                let collation = match collation {
+                    Some(c) => c,
+                    None => env.lookup_collation("BINARY")?,
+                };
+                distinct = Equality::new(collation);
+                if distinct.is_none() {
+                    return Ok(None);
+                }
+            }
+            places.push(place(different.len()));
+            different.push(Call {
+                call,
+                kind,
+                filter: call.filter.as_deref().map(|f| RowExpr::new(f, &scopes, env)),
+                args: call
+                    .args
+                    .iter()
+                    .map(|a| Input::new(a, rel, &scopes, env))
+                    .collect(),
+                collation,
+                distinct,
+                keeps_null: is("json_group_array"),
+            });
+        }
+
+        let key_items = group_key_items(core, rel, expanded);
+        let reads_row = |e: &Expr| self.reads_columns(e, rel);
+        let from_key = |e: &Expr| key_items.iter().any(|(_, item)| std::ptr::eq(*item, e));
+        let mut terms = outer_order_by.unwrap_or(&[]).iter().map(|t| &t.expr);
+        let keeps_row = core.windows.is_some()
+            || expanded
+                .iter()
+                .any(|p| p.direct_col.is_some() || (!from_key(&p.expr) && reads_row(&p.expr)))
+            || core.having.as_ref().is_some_and(reads_row)
+            || terms.any(reads_row);
+
+        let with_distinct = different.iter().filter(|c| c.distinct.is_some()).count();
+        let steps = usize::from(!keys.is_empty()) + different.len() + with_distinct;
+        let seen = different.iter().map(|_| Seen::default()).collect();
+        let mut online = OnlineAggregation {
+            plan: Plan {
+                options: self.options,
+                env,
+                core,
+                rel,
+                expanded,
+                outer_scopes,
+                keys,
+                calls: different,
+                bare_row: calls.bare_row.map(|i| places[i].state),
+                places,
+                keeps_row,
+                key_items,
+                steps: steps as u64,
+            },
+            groups: Groups {
+                index: KeyIndex::default(),
+                keys: Vec::new(),
+                states: Vec::new(),
+                rows: Vec::new(),
+                seen,
+                untouched: true,
+                mem: self.make_mem_guard(),
+            },
+            key: Vec::new(),
+            args: Vec::new(),
+        };
+        if grouping.terms.is_empty() {
+            // There is one group even without any rows.
+            online.groups.add_group(&online.plan)?;
+        }
+        Ok(Some(online))
+    }
+
+    /// Does evaluating `e` for a group take a row of it, besides the results of aggregates?
+    fn reads_columns(&self, e: &Expr, rel: &Relation) -> bool {
+        match e {
+            Expr::Column(c) => {
+                c.table.is_some() || rel.columns.iter().any(|rc| rc.is_named(&c.column.name))
+            }
+            Expr::Function(f)
+                if f.over.is_none()
+                    && self
+                        .options
+                        .functions
+                        .is_aggregate(&f.name.name, f.args.len(), f.star) =>
+            {
+                false
+            }
+            Expr::Subquery { .. } | Expr::Exists { .. } | Expr::InSelect { .. } => true,
+            Expr::InTable { .. } => true,
+            _ => xdb_parser::expr_children(e)
+                .into_iter()
+                .any(|c| self.reads_columns(c, rel)),
+        }
+    }
+}
+
+impl Grouping {
+    /// Can part of what is evaluated for each row or group go unevaluated?
+    pub(super) fn may_leave_parts_out(
+        &self,
+        core: &SelectCore,
+        calls: &AggregateCalls<'_>,
+    ) -> bool {
+        let in_calls = calls.all.iter().flat_map(|call| {
+            let order_by = call.order_by.iter().flatten().map(|t| &t.expr);
+            call.args.iter().chain(call.filter.as_deref()).chain(order_by)
+        });
+        let mut evaluated = self.terms.iter().chain(&core.having).chain(in_calls);
+        evaluated.any(may_leave_parts_out)
+    }
+}
+
+impl Call<'_, '_> {
+    /// Does it have the same state as `call`?
+    fn gives(&self, call: &FunctionExpr, kind: Kind) -> bool {
+        let same_function = match (self.kind, kind) {
+            (Kind::Sum(_), Kind::Sum(_)) => true,
+            _ => self.call.name.name.eq_ignore_ascii_case(&call.name.name),
+        };
+        same_function
+            && self.call.star == call.star
+            && self.distinct.is_some() == (call.quantifier == Some(DistinctKind::Distinct))
+            && self.call.args.len() == call.args.len()
+            && self.call.args.iter().zip(&call.args).all(|(a, b)| same_expr(a, b))
+            && match (&self.call.filter, &call.filter) {
+                (None, None) => true,
+                (Some(a), Some(b)) => same_expr(a, b),
+                _ => false,
+            }
+    }
+}
+
+impl Groups<'_> {
+    /// Add a group without a key or a row. Returns its number.
+    fn add_group(&mut self, plan: &Plan<'_, '_>) -> SqlResult<usize> {
+        self.mem.reserve(64 + STATE_BYTES * plan.calls.len() as u64)?;
+        for call in &plan.calls {
+            self.states.push(match call.kind {
+                Kind::Count => State::Count(0),
+                Kind::Sum(kind) => State::Sum(SumAcc::new(kind)),
+                Kind::Extreme { .. } => State::Extreme(None),
+                Kind::Other => State::Other(plan.options.functions.create_aggregate(
+                    &call.call.name.name,
+                    call.call.args.len(),
+                    call.call.star,
+                )?),
+            });
+        }
+        self.rows.push(Vec::new());
+        Ok(self.rows.len() - 1)
+    }
+
+    /// The group of a row, and whether the row is its first.
+    fn of_row(
+        &mut self,
+        plan: &Plan<'_, '_>,
+        key: &mut Vec<SqlValue>,
+        row: &[SqlValue],
+        scopes: &[EvalScope<'_>],
+    ) -> SqlResult<(usize, bool)> {
+        if plan.keys.is_empty() {
+            return Ok((0, self.untouched));
+        }
+        // A single key that is a column need not be copied to look for it.
+        let key: &[SqlValue] = if let [(Input::Column(index), _)] = plan.keys.as_slice() {
+            std::slice::from_ref(&row[*index])
+        } else {
+            key.clear();
+            for (input, _) in &plan.keys {
+                key.push(input.value(row, scopes, plan.env)?.0.into_owned());
+            }
+            key
+        };
+        let hash = key.iter().zip(&plan.keys).fold(0, |h, (v, (_, equality))| {
+            hash_value(h, v, equality.kind)
+        });
+        let hash = finish(hash);
+        let (found, looked) = self.index.find(hash, |group| {
+            let start = group * key.len();
+            let stored = &self.keys[start..start + key.len()];
+            let mut pairs = stored.iter().zip(key).zip(&plan.keys);
+            pairs.all(|((a, b), (_, equality))| equality.same(a, b))
+        });
+        charge_looks(plan.options, looked)?;
+        if let Some(group) = found {
+            return Ok((group, false));
+        }
+        self.mem.reserve(estimate_row_bytes(key))?;
+        self.index.insert(hash);
+        self.keys.extend_from_slice(key);
+        Ok((self.add_group(plan)?, true))
+    }
+
+    /// Make `row` the one to keep for a group.
+    fn keep_row(&mut self, group: usize, row: &[SqlValue]) -> SqlResult<()> {
+        let kept = &mut self.rows[group];
+        let before = estimate_row_bytes(kept);
+        self.mem.reserve(estimate_row_bytes(row))?;
+        kept.clear();
+        kept.extend_from_slice(row);
+        self.mem.release(before);
+        Ok(())
+    }
+}
+
+impl Seen {
+    /// Is `v` a new value for the group?
+    fn add(
+        &mut self,
+        group: usize,
+        v: &SqlValue,
+        equality: Equality<'_>,
+        options: &QueryOptions,
+        mem: &mut MemoryGuard<'_>,
+    ) -> SqlResult<bool> {
+        let hash = finish(mix(hash_value(0, v, equality.kind), group as u64));
+        let (found, looked) = self.index.find(hash, |i| {
+            let (in_group, value) = &self.values[i];
+            *in_group == group && equality.same(value, v)
+        });
+        charge_looks(options, looked)?;
+        if found.is_some() {
+            return Ok(false);
+        }
+        mem.reserve(estimate_value_bytes(v).saturating_add(32))?;
+        self.index.insert(hash);
+        self.values.push((group, v.clone()));
+        Ok(true)
+    }
+}
+
+impl OnlineAggregation<'_, '_> {
+    pub(super) fn add(&mut self, row: &[SqlValue]) -> SqlResult<()> {
+        let mut scope = self.plan.rel.scope(&[]);
+        scope.values = row;
+        match self.plan.outer_scopes {
+            [] => self.add_in(row, &[scope]),
+            outer => {
+                let mut scopes = outer.to_vec();
+                scopes.push(scope);
+                self.add_in(row, &scopes)
+            }
+        }
+    }
+
+    fn add_in(&mut self, row: &[SqlValue], scopes: &[EvalScope<'_>]) -> SqlResult<()> {
+        let Self {
+            plan,
+            groups,
+            key,
+            args,
+        } = self;
+        let (options, env) = (plan.options, plan.env);
+        charge_steps(options, plan.steps)?;
+        let (group, is_first) = groups.of_row(plan, key, row, scopes)?;
+        groups.untouched = false;
+        let mut keep = is_first;
+
+        let states = &mut groups.states[group * plan.calls.len()..];
+        let mem = &mut groups.mem;
+        for (i, (call, state)) in plan.calls.iter().zip(states).enumerate() {
+            if let Some(filter) = &call.filter {
+                if !filter.is_true(scopes, env)? {
+                    continue;
+                }
+            }
+            let Some(first) = call.args.first() else {
+                match state {
+                    State::Count(n) => *n += 1,
+                    State::Other(acc) => acc.step(&[], &env.fn_ctx)?,
+                    State::Sum(_) | State::Extreme(_) => {}
+                }
+                continue;
+            };
+            let (v, is_json) = first.value(row, scopes, env)?;
+            if let Some(equality) = call.distinct {
+                if (v.is_null() && !call.keeps_null)
+                    || !groups.seen[i].add(group, &v, equality, options, mem)?
+                {
+                    continue;
+                }
+            }
+            let decides_row = match state {
+                State::Count(n) => {
+                    *n += i64::from(!v.is_null());
+                    false
+                }
+                State::Sum(acc) => {
+                    acc.step_value(&v, options.collations.encoding());
+                    false
+                }
+                State::Extreme(best) => {
+                    let wanted = match call.kind {
+                        Kind::Extreme { max: true } => Ordering::Greater,
+                        _ => Ordering::Less,
+                    };
+                    let is_better = !v.is_null()
+                        && best
+                            .as_ref()
+                            .is_none_or(|b| mem_compare(&v, b, call.collation) == wanted);
+                    // While all are `NULL`, the last row counts.
+                    let decides = is_better || best.is_none();
+                    if is_better {
+                        mem.reserve(estimate_value_bytes(&v))?;
+                        mem.release(best.as_ref().map_or(0, estimate_value_bytes));
+                        *best = Some(v.into_owned());
+                    }
+                    decides
+                }
+                State::Other(acc) => {
+                    let before = options.meter.as_ref().map(|_| acc.heap_bytes());
+                    let mut json = u64::from(is_json);
+                    if let [_] = call.args.as_slice() {
+                        let ctx = env.fn_ctx.with_collation_and_json_mask(call.collation, json);
+                        acc.step(std::slice::from_ref(&*v), &ctx)?;
+                    } else {
+                        args.clear();
+                        args.push(v.into_owned());
+                        for (n, arg) in call.args.iter().enumerate().skip(1) {
+                            let (v, is_json) = arg.value(row, scopes, env)?;
+                            if is_json && n < 64 {
+                                json |= 1 << n;
+                            }
+                            args.push(v.into_owned());
+                        }
+                        let ctx = env.fn_ctx.with_collation_and_json_mask(call.collation, json);
+                        acc.step(args, &ctx)?;
+                    }
+                    if let Some(before) = before {
+                        mem.reserve(acc.heap_bytes().saturating_sub(before))?;
+                    }
+                    !acc.skip_bare_column_load()
+                }
+            };
+            keep |= decides_row && plan.bare_row == Some(i);
+        }
+        if keep && plan.keeps_row {
+            groups.keep_row(group, row)?;
+        }
+        Ok(())
+    }
+
+    /// The groups that `HAVING` accepts.
+    pub(super) fn finish(self) -> SqlResult<GroupedRows> {
+        let Self {
+            plan, mut groups, ..
+        } = self;
+        let env = plan.env;
+        let mut states = std::mem::take(&mut groups.states).into_iter();
+        let mut keys = std::mem::take(&mut groups.keys).into_iter();
+        let having = Having::new(plan.core, plan.rel, plan.expanded, plan.outer_scopes);
+
+        let mut out_rows = Vec::with_capacity(groups.rows.len());
+        let mut out_results = Vec::with_capacity(groups.rows.len());
+        let mut key: Vec<SqlValue> = Vec::with_capacity(plan.keys.len());
+        let mut done: Vec<State> = Vec::with_capacity(plan.calls.len());
+        for row in std::mem::take(&mut groups.rows) {
+            charge_steps(plan.options, 1)?;
+            done.clear();
+            for (call, state) in plan.calls.iter().zip(states.by_ref()) {
+                done.push(match state {
+                    State::Other(acc) => {
+                        let ctx = env.fn_ctx.with_collation_and_json_mask(call.collation, 0);
+                        State::Extreme(Some(acc.finalize(&ctx)?))
+                    }
+                    state => state,
+                });
+            }
+            let mut results =
+                PrecomputedRow::with_capacity(plan.places.len() + plan.key_items.len());
+            for place in &plan.places {
+                let v = match (&mut done[place.state], place.kind) {
+                    (State::Count(n), _) => SqlValue::Int(*n),
+                    (State::Sum(acc), Kind::Sum(kind)) => acc.value_as(kind)?,
+                    (State::Extreme(v), _) if place.last => v.take().unwrap_or(SqlValue::Null),
+                    (State::Extreme(v), _) => v.clone().unwrap_or(SqlValue::Null),
+                    (State::Sum(_) | State::Other(_), _) => SqlValue::Null,
+                };
+                let (span, name) = (place.call.span, &place.call.name.name);
+                results.push(span.start, span.end, v, is_json_aggregate_name(name));
+            }
+            key.clear();
+            key.extend(keys.by_ref().take(plan.keys.len()));
+            for (term, item) in &plan.key_items {
+                let span = item.span();
+                results.push(span.start, span.end, key[*term].clone(), false);
+            }
+            let row = if row.is_empty() {
+                let row = vec![SqlValue::Null; plan.rel.columns.len()];
+                groups.mem.reserve(estimate_row_bytes(&row))?;
+                row
+            } else {
+                row
+            };
+            if !having.accepts(&row, &results, env)? {
+                continue;
+            }
+            groups.mem.reserve(results.heap_bytes())?;
+            out_rows.push(row);
+            out_results.push(results);
+        }
+        Ok((out_rows, out_results))
+    }
+}
+
+/// `HAVING`, if there is one.
+pub(super) struct Having<'p> {
+    core: &'p SelectCore,
+    rel: &'p Relation,
+    /// The results it can use by name.
+    named: Vec<(&'p str, &'p Expr)>,
+    outer_scopes: &'p [EvalScope<'p>],
+}
+
+impl<'p> Having<'p> {
+    pub(super) fn new(
+        core: &'p SelectCore,
+        rel: &'p Relation,
+        expanded: &'p [ProjectedItem],
+        outer_scopes: &'p [EvalScope<'p>],
+    ) -> Self {
+        let mut names = HashSet::new();
+        if let Some(having) = &core.having {
+            collect_unqualified_col_names(having, &mut names);
+        }
+        let named = expanded
+            .iter()
+            .filter_map(|p| Some((p.explicit_alias.as_deref()?, &p.expr)))
+            .filter(|(alias, _)| names.contains(&alias.to_ascii_lowercase()))
+            .collect();
+        Self {
+            core,
+            rel,
+            named,
+            outer_scopes,
+        }
+    }
+
+    pub(super) fn accepts(
+        &self,
+        row: &[SqlValue],
+        results: &PrecomputedRow,
+        env: &EvalEnv<'_>,
+    ) -> SqlResult<bool> {
+        let Some(having) = &self.core.having else {
+            return Ok(true);
+        };
+        let mut scopes = self.outer_scopes.to_vec();
+        let mut scope = self.rel.scope(&[]);
+        scope.values = row;
+        scope.precomputed = Some(&results.slots);
+        scope.precomputed_json = Some(&results.is_json);
+        scopes.push(scope);
+        let mut aliases: Aliases = Vec::with_capacity(self.named.len());
+        for (alias, e) in &self.named {
+            let v = eval_expr(e, &scopes, env)?;
+            let (affinity, collation) = type_of(e, &scopes);
+            aliases.push(((*alias).to_string(), v, affinity, collation));
+        }
+        if let Some(last) = scopes.last_mut() {
+            last.aliases = Some(&aliases);
+        }
+        let v = eval_expr(having, &scopes, env)?;
+        let encoding = env.options.collations.encoding();
+        Ok(xdb_core::value::boolean_value_enc(&v, false, encoding))
+    }
+}
+
+fn charge_steps(options: &QueryOptions, steps: u64) -> SqlResult<()> {
+    if let Some(meter) = &options.meter {
+        meter.charge_steps(steps)?;
+    }
+    Ok(())
+}
+
+/// Keys can be made up to have hashes that are close to each other.
+fn charge_looks(options: &QueryOptions, looked: u64) -> SqlResult<()> {
+    if looked > FREE_LOOKS {
+        charge_steps(options, looked - FREE_LOOKS)?;
+    }
+    Ok(())
+}
+
+fn direct_column(e: &Expr, rel: &Relation) -> Option<usize> {
+    match e {
+        Expr::Column(c) => {
+            resolve_direct_from_col(c, &rel.columns, &rel.using_hidden, &rel.source_ids)
+        }
+        _ => None,
+    }
+}
+
+fn type_of(e: &Expr, scopes: &[EvalScope<'_>]) -> (Affinity, String) {
+    let collation = expr_collation(e, scopes).name;
+    (
+        expr_affinity(e, scopes).unwrap_or(Affinity::None),
+        collation.unwrap_or_else(|| "BINARY".to_string()),
+    )
+}
+
+/// The names given to results with `AS`, for a scope to check expressions in.
+fn aliases_without_values<'p>(
+    items: impl Iterator<Item = &'p ProjectedItem>,
+    scopes: &[EvalScope<'_>],
+) -> Aliases {
+    items
+        .filter_map(|p| {
+            let (affinity, collation) = type_of(&p.expr, scopes);
+            Some((p.explicit_alias.clone()?, SqlValue::Null, affinity, collation))
+        })
+        .collect()
+}
+
+/// Do `a` and `b` have the same value for any row? (`false` when unsure.)
+fn same_expr(a: &Expr, b: &Expr) -> bool {
+    fn same_names(a: &Expr, b: &Expr) -> bool {
+        if let (Expr::Column(a), Expr::Column(b)) = (a, b) {
+            let table = |c: &xdb_parser::ColumnRef| c.table.as_ref().map(|t| t.name.clone());
+            return a.column.name == b.column.name
+                && a.column.quote == b.column.quote
+                && a.schema.is_none()
+                && b.schema.is_none()
+                && table(a) == table(b);
+        }
+        let (a, b) = (xdb_parser::expr_children(a), xdb_parser::expr_children(b));
+        a.len() == b.len() && a.into_iter().zip(b).all(|(a, b)| same_names(a, b))
+    }
+    crate::eval::expr_structural_eq_ci(a, b) && same_names(a, b)
+}
+
+/// The results that are the same as a `GROUP BY` term, with the number of the term. They have the
+/// value of the group's first row, even if a `min()` or `max()` chooses another one for columns:
+/// equal keys can still differ in type or case.
+pub(super) fn group_key_items<'p>(
+    core: &SelectCore,
+    rel: &Relation,
+    expanded: &'p [ProjectedItem],
+) -> Vec<(usize, &'p Expr)> {
+    let item_of = |term: &Expr| -> Option<&'p ProjectedItem> {
+        if let Some((position, _)) = integer_ordinal_with_collation(term) {
+            return expanded.get(position.wrapping_sub(1));
+        }
+        let alias = bare_unqualified_col_and_coll(term)
+            .map(|(name, _)| name)
+            .filter(|name| !rel.columns.iter().any(|c| c.is_named(name)));
+        expanded.iter().find(|p| match alias {
+            Some(name) => {
+                let alias = p.explicit_alias.as_deref();
+                alias.is_some_and(|a| a.eq_ignore_ascii_case(name))
+            }
+            None => crate::eval::expr_structural_eq_ci(&p.expr, term),
+        })
+    };
+    let is_column = |e: &Expr| {
+        let mut inner = e;
+        while let Expr::Collate { operand, .. } = inner {
+            inner = operand;
+        }
+        matches!(inner, Expr::Column(_))
+    };
+    let terms = core.group_by.iter().flatten().enumerate();
+    terms
+        .filter_map(|(i, term)| Some((i, &item_of(term)?.expr)))
+        .filter(|(_, e)| !is_column(e))
+        .collect()
+}

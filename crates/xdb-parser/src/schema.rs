@@ -418,7 +418,7 @@ fn resolve_self_ref_memo(
             ))
         }
         Expr::Function(func) if func.over.is_some() => Err(def_err(
-            format!("window functions prohibited in {}", ctx.text()),
+            format!("misuse of window function {}()", func.name.name),
             Some(func.span),
         )),
         Expr::Function(func)
@@ -428,7 +428,7 @@ fn resolve_self_ref_memo(
                 || func.quantifier.is_some() =>
         {
             Err(def_err(
-                format!("misuse of aggregate: {}()", func.name.name),
+                format!("misuse of aggregate function {}()", func.name.name),
                 Some(func.span),
             ))
         }
