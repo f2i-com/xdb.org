@@ -3817,6 +3817,161 @@ fn functions_in_schemas_match_sqlite() {
     );
 }
 
+/// `DISTINCT` and set operations over rows that are not collected first.
+#[test]
+fn distinct_rows_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b TEXT COLLATE NOCASE, c REAL, d)"#,
+        r#"INSERT INTO t VALUES (1,1,'x',1.5,1),(2,1,'X',1.5,1.0),(3,NULL,'y',2,'1'),(4,NULL,NULL,2,x'31'),(5,2,'Y',NULL,NULL),(6,2,'z',0.0,-0.0)"#,
+    ];
+    let cases = [
+        (r#"SELECT DISTINCT a FROM t"#, r#"1; 2; NULL"#),
+        (r#"SELECT DISTINCT b FROM t"#, r#"'x'; 'y'; 'z'; NULL"#),
+        (
+            r#"SELECT DISTINCT b COLLATE BINARY FROM t"#,
+            r#"'X'; 'Y'; 'x'; 'y'; 'z'; NULL"#,
+        ),
+        (
+            r#"SELECT DISTINCT b||'' FROM t"#,
+            r#"'X'; 'Y'; 'x'; 'y'; 'z'; NULL"#,
+        ),
+        (
+            r#"SELECT DISTINCT quote(d) FROM t"#,
+            r#"''1''; '0.0'; '1'; '1.0'; 'NULL'; 'X'31''"#,
+        ),
+        (
+            r#"SELECT DISTINCT typeof(d), a FROM t"#,
+            r#"'blob',NULL; 'integer',1; 'null',2; 'real',1; 'real',2; 'text',NULL"#,
+        ),
+        (
+            r#"SELECT DISTINCT a, b FROM t ORDER BY b DESC, a"#,
+            r#"2,'z'; NULL,'y'; 2,'Y'; 1,'x'; NULL,NULL"#,
+        ),
+        (
+            r#"SELECT DISTINCT a FROM t ORDER BY id DESC"#,
+            r#"2; NULL; 1"#,
+        ),
+        (
+            r#"SELECT DISTINCT a FROM t ORDER BY c DESC, a"#,
+            r#"NULL; 1; 2"#,
+        ),
+        (
+            r#"SELECT DISTINCT a+1 AS k FROM t ORDER BY k"#,
+            r#"NULL; 2; 3"#,
+        ),
+        (
+            r#"SELECT DISTINCT a+1 AS k, b FROM t ORDER BY k+1, lower(b), id"#,
+            r#"NULL,NULL; NULL,'y'; 2,'x'; 3,'Y'; 3,'z'"#,
+        ),
+        (r#"SELECT DISTINCT a FROM t LIMIT 2"#, r#"1; NULL"#),
+        (r#"SELECT DISTINCT a FROM t LIMIT 1 OFFSET 1"#, r#"NULL"#),
+        (r#"SELECT DISTINCT a FROM t LIMIT 0"#, r#""#),
+        (r#"SELECT DISTINCT a FROM t LIMIT -1 OFFSET 2"#, r#"2"#),
+        (
+            r#"SELECT DISTINCT a FROM t LIMIT 'x'"#,
+            r#"error: datatype mismatch"#,
+        ),
+        (
+            r#"SELECT DISTINCT rowid/3, a FROM t WHERE id>1"#,
+            r#"0,1; 1,2; 1,NULL; 2,2"#,
+        ),
+        (r#"SELECT DISTINCT 1 FROM t"#, r#"1"#),
+        (r#"SELECT DISTINCT 1, NULL FROM t WHERE 0"#, r#""#),
+        (
+            r#"SELECT DISTINCT nope FROM t"#,
+            r#"error: no such column: nope"#,
+        ),
+        (
+            r#"SELECT DISTINCT a, nope+1 FROM t WHERE 0"#,
+            r#"error: no such column: nope"#,
+        ),
+        (
+            r#"SELECT DISTINCT t.id, t.a, t.b, t.c FROM t ORDER BY c, id"#,
+            r#"5,2,'Y',NULL; 6,2,'z',0.0; 1,1,'x',1.5; 2,1,'X',1.5; 3,NULL,'y',2.0; 4,NULL,NULL,2.0"#,
+        ),
+        (r#"SELECT count(*) FROM (SELECT DISTINCT a FROM t)"#, r#"3"#),
+        (
+            r#"SELECT x.id, (SELECT group_concat(k) FROM (SELECT DISTINCT y.a+x.id AS k FROM t y)) FROM t x"#,
+            r#"1,'2,3'; 2,'3,4'; 3,'4,5'; 4,'5,6'; 5,'6,7'; 6,'7,8'"#,
+        ),
+        (
+            r#"SELECT id FROM t WHERE a IN (SELECT DISTINCT a FROM t WHERE c>1)"#,
+            r#"1; 2"#,
+        ),
+        (
+            r#"SELECT id, EXISTS(SELECT DISTINCT a FROM t y WHERE y.a=x.a AND y.id<>x.id) FROM t x"#,
+            r#"1,1; 2,1; 3,0; 4,0; 5,1; 6,1"#,
+        ),
+        (r#"SELECT DISTINCT count(*) FROM t GROUP BY a"#, r#"2"#),
+        (r#"SELECT DISTINCT sum(a) FROM t"#, r#"6"#),
+        (
+            r#"SELECT DISTINCT row_number() OVER () FROM t"#,
+            r#"1; 2; 3; 4; 5; 6"#,
+        ),
+        (
+            r#"SELECT DISTINCT (SELECT max(id) FROM t y WHERE y.a IS x.a) FROM t x"#,
+            r#"2; 4; 6"#,
+        ),
+        (
+            r#"SELECT DISTINCT json_array(a) FROM t"#,
+            r#"'[1]'; '[2]'; '[null]'"#,
+        ),
+        (
+            r#"SELECT json_group_array(j) FROM (SELECT DISTINCT json_array(a) AS j FROM t)"#,
+            r#"'["[1]","[null]","[2]"]'"#,
+        ),
+        (
+            r#"SELECT DISTINCT CASE WHEN a THEN b END FROM t ORDER BY 1"#,
+            r#"NULL; 'X'; 'Y'; 'x'; 'z'"#,
+        ),
+        (
+            r#"SELECT DISTINCT a AS b, b AS a FROM t ORDER BY a, b"#,
+            r#"NULL,NULL; 1,'x'; NULL,'y'; 2,'Y'; 2,'z'"#,
+        ),
+        (
+            r#"SELECT DISTINCT a FROM t ORDER BY sum(a)"#,
+            r#"error: misuse of aggregate: sum()"#,
+        ),
+        (
+            r#"SELECT DISTINCT a, b, c FROM t WHERE a = 1"#,
+            r#"1,'x',1.5"#,
+        ),
+        (
+            r#"SELECT quote(d) FROM (SELECT DISTINCT d FROM t)"#,
+            r#"''1''; '0.0'; '1'; 'NULL'; 'X'31''"#,
+        ),
+        (
+            r#"SELECT DISTINCT CASE WHEN id > 1 THEN json(b) ELSE 0 END FROM t LIMIT 1"#,
+            r#"0"#,
+        ),
+        (
+            r#"SELECT count(*) FROM (SELECT a FROM t UNION SELECT c FROM t)"#,
+            r#"5"#,
+        ),
+        (
+            r#"SELECT b FROM t INTERSECT SELECT 'X' ORDER BY 1"#,
+            r#"'x'"#,
+        ),
+        (
+            r#"SELECT a, b FROM t EXCEPT SELECT 1, 'X' ORDER BY 1, 2"#,
+            r#"NULL,NULL; NULL,'y'; 2,'Y'; 2,'z'"#,
+        ),
+        (
+            r#"SELECT count(*) FROM (SELECT DISTINCT random() % 2 AS r FROM t) WHERE r NOT IN (-1, 0, 1)"#,
+            r#"0"#,
+        ),
+        (
+            r#"SELECT x.id, y.id FROM t x JOIN t y ON y.id + 1 = x.id * 2 ORDER BY 1, 2"#,
+            r#"1,1; 2,3; 3,5"#,
+        ),
+        (
+            r#"SELECT x.id, y.id FROM t x LEFT JOIN t y ON lower(y.b) = lower(x.b) AND y.id > x.id ORDER BY 1, 2"#,
+            r#"1,2; 2,NULL; 3,5; 4,NULL; 5,NULL; 6,NULL"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
 /// Steps charged by `sql` on a database of 2,000 users and 6,000 posts.
 fn steps_for(sql: &str) -> u64 {
     let meter = Arc::new(BudgetMeter::new(ResourceLimits::default()));
@@ -4164,9 +4319,9 @@ fn first_rows_of_a_join_do_not_need_the_whole_join() {
     }
 }
 
-/// Aggregates keep their results and one row for each group, not the table.
+/// Aggregates keep their results and one row for each group, not the table, and so does `DISTINCT`.
 #[test]
-fn aggregates_do_not_collect_rows() {
+fn aggregates_and_distinct_do_not_collect_rows() {
     let opts = |max_memory| {
         let limits = ResourceLimits {
             max_memory_bytes: max_memory,
@@ -4204,6 +4359,11 @@ fn aggregates_do_not_collect_rows() {
             "2|1",
         ),
         ("SELECT count(*) FROM t HAVING min(b) < max(b)", "3000"),
+        (
+            "SELECT DISTINCT g, length(b) FROM t ORDER BY id DESC",
+            "0|500",
+        ),
+        ("SELECT DISTINCT b > '' FROM t", "1"),
     ] {
         let rows = conn
             .query(sql)

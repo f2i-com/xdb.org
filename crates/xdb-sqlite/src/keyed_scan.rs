@@ -16,7 +16,7 @@ use crate::database::{IndexEntryCursor, RowCursor, TableReader};
 use crate::errors::SqliteResult;
 use crate::key_info_for_index;
 use crate::schema::{real_read_back, IndexInfo};
-use crate::sql::{estimate_vals_bytes, map_sqlite_err, ScanMemGuard, SqliteSqlCatalog};
+use crate::sql::{estimate_vals_bytes, map_sqlite_err, RowShape, ScanMemGuard, SqliteSqlCatalog};
 
 /// Which entries of an index to visit.
 enum Probe<'a> {
@@ -80,11 +80,11 @@ impl SqliteSqlCatalog<'_> {
         reader: &TableReader,
         hint: &TableScanHint,
         stored_cids: &[usize],
-        sparse: Option<(usize, &[usize])>,
+        shape: RowShape<'_>,
         meter: Option<&dyn Meter>,
     ) -> SqlResult<Option<Vec<ScannedRow>>> {
         Ok(self
-            .without_rowid_rows(reader, hint, stored_cids, sparse, meter, false)?
+            .without_rowid_rows(reader, hint, stored_cids, shape, meter, false)?
             .map(|rows| rows.into_iter().map(|(_, r)| r).collect()))
     }
 
@@ -93,7 +93,7 @@ impl SqliteSqlCatalog<'_> {
         reader: &TableReader,
         hint: &TableScanHint,
         stored_cids: &[usize],
-        sparse: Option<(usize, &[usize])>,
+        shape: RowShape<'_>,
         meter: Option<&dyn Meter>,
         want_keys: bool,
     ) -> SqlResult<Option<Vec<KeyedRow>>> {
@@ -190,13 +190,9 @@ impl SqliteSqlCatalog<'_> {
             let row_cur = match (cur, &covered) {
                 (KeyCursor::Table(c, _), _) => c,
                 (KeyCursor::Index(entry), Some(places)) => {
-                    let mut values = match sparse {
-                        Some((width, _)) => vec![SqlValue::Null; width],
-                        None => vec![SqlValue::Null; places.len()],
-                    };
-                    for (i, (&place, &cid)) in places.iter().zip(stored_cids).enumerate() {
-                        let at = if sparse.is_some() { cid } else { i };
-                        values[at] = entry.value(place).map_err(map_sqlite_err)?;
+                    let mut values = vec![SqlValue::Null; shape.0];
+                    for (&place, &cid) in places.iter().zip(stored_cids) {
+                        values[cid] = entry.value(place).map_err(map_sqlite_err)?;
                     }
                     if meter.is_some() {
                         mem.reserve(estimate_vals_bytes(&values))?;
@@ -227,7 +223,7 @@ impl SqliteSqlCatalog<'_> {
                     &mut rows_cur
                 }
             };
-            let values = Self::decode_cursor_row(row_cur, sparse)?;
+            let values = Self::decode_cursor_row(row_cur, shape)?;
             if meter.is_some() {
                 mem.reserve(estimate_vals_bytes(&values))?;
             }
@@ -287,14 +283,14 @@ impl SqliteSqlCatalog<'_> {
         reader: &TableReader,
         hints: &[TableScanHint],
         stored_cids: &[usize],
-        sparse: Option<(usize, &[usize])>,
+        shape: RowShape<'_>,
         meter: Option<&dyn Meter>,
     ) -> SqlResult<Option<Vec<ScannedRow>>> {
         let info = reader.info();
         if !info.without_rowid {
             let mut rows = Vec::new();
             for h in hints {
-                rows.extend(self.collect_raw_rows(reader, h, stored_cids, sparse, meter)?);
+                rows.extend(self.collect_raw_rows(reader, h, stored_cids, shape, meter)?);
             }
             rows.sort_by_key(|r| r.rowid);
             rows.dedup_by_key(|r| r.rowid);
@@ -313,7 +309,7 @@ impl SqliteSqlCatalog<'_> {
             match h {
                 TableScanHint::Empty => {}
                 TableScanHint::Union { .. } => return Ok(None),
-                _ => match self.without_rowid_rows(reader, h, stored_cids, sparse, meter, true)? {
+                _ => match self.without_rowid_rows(reader, h, stored_cids, shape, meter, true)? {
                     Some(r) => rows.extend(r),
                     None => return Ok(None),
                 },

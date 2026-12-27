@@ -9,29 +9,25 @@ use xdb_sql::SqlResult;
 use crate::btree::SeekResult;
 use crate::database::{IndexEntryCursor, RowCursor, TableReader};
 use crate::schema::catalog::IndexInfo;
-use crate::sql::map_sqlite_err;
+use crate::sql::{map_sqlite_err, RowShape};
 
 /// A row whose stored columns can be read.
 pub(crate) trait StoredRow {
     /// Put the columns `cids` of the row in their places in `buf`.
     fn read_into(&mut self, buf: &mut [SqlValue], cids: &[usize]) -> SqlResult<()>;
 
-    /// The columns asked for when the scan started. With `sparse` they come in a row of that
-    /// width, which is NULL elsewhere.
-    fn read(&mut self, sparse: Option<(usize, &[usize])>) -> SqlResult<Vec<SqlValue>>;
+    /// A row with the columns of `shape`, which are those asked for when the scan started.
+    fn read(&mut self, shape: RowShape<'_>) -> SqlResult<Vec<SqlValue>> {
+        let (width, cids) = shape;
+        let mut row = vec![SqlValue::Null; width];
+        self.read_into(&mut row, cids)?;
+        Ok(row)
+    }
 }
 
 impl StoredRow for RowCursor {
     fn read_into(&mut self, buf: &mut [SqlValue], cids: &[usize]) -> SqlResult<()> {
         self.decode_into_sparse_buf(buf, cids).map_err(map_sqlite_err)
-    }
-
-    fn read(&mut self, sparse: Option<(usize, &[usize])>) -> SqlResult<Vec<SqlValue>> {
-        match sparse {
-            None => self.row(),
-            Some((width, cids)) => self.row_into_sparse(width, cids),
-        }
-        .map_err(map_sqlite_err)
     }
 }
 
@@ -58,15 +54,6 @@ impl StoredRow for EntryRow<'_> {
             buf[cid] = self.value(i)?;
         }
         Ok(())
-    }
-
-    fn read(&mut self, sparse: Option<(usize, &[usize])>) -> SqlResult<Vec<SqlValue>> {
-        if let Some((width, cids)) = sparse {
-            let mut row = vec![SqlValue::Null; width];
-            self.read_into(&mut row, cids)?;
-            return Ok(row);
-        }
-        (0..self.places.len()).map(|i| self.value(i)).collect()
     }
 }
 

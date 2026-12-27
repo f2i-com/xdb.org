@@ -20,6 +20,7 @@
 //! that fails the predicate cannot reach the result, and neither can the null-extended row that a
 //! `LEFT JOIN` would produce in its place.
 
+use std::cell::OnceCell;
 use std::sync::Arc;
 
 use super::planner::{
@@ -34,7 +35,7 @@ use super::{
     comparison_collation_name, estimate_row_bytes, eval_expr, expr_affinity, expr_collation, is_valid_schema_name, join_flag,
     resolve_direct_from_col, Affinity, BinaryOp, BuiltinCollation, Collation, CompareOp, EvalEnv,
     EvalScope, Expr, FromSource, LikeOperator, MemoryGuard, OperandCollation, OrderingTerm,
-    QueryExec, Relation, RowOrder, ScopeColumn, SelectCore,
+    QueryExec, Relation, RowExpr, RowOrder, ScopeColumn, SelectCore,
     SqlError, SqlResult, SqlValue, TableScanHint, TextEncoding,
 };
 use crate::catalog::{IndexMeta, TableMeta};
@@ -89,10 +90,14 @@ struct JoinScope {
     computed_slots: Vec<usize>,
 }
 
+/// An expression prepared when it is evaluated the first time.
+type Compiled<'q, 'e> = OnceCell<RowExpr<'q, 'e>>;
+
 /// A join key that is an expression over one leaf.
-struct ComputedKey<'q> {
+struct ComputedKey<'q, 'e> {
     leaf: usize,
     expr: &'q Expr,
+    compiled: Compiled<'q, 'e>,
     upto: usize,
     refs: Vec<usize>,
 }
@@ -118,6 +123,7 @@ struct Edge<'e> {
 struct Conj<'q, 'e> {
     /// `None` for an equality implied by `USING`.
     expr: Option<&'q Expr>,
+    compiled: Compiled<'q, 'e>,
     /// Join whose `ON` / `USING` this came from; `None` for `WHERE`.
     on_of: Option<usize>,
     /// Last leaf whose columns are in scope.
@@ -591,7 +597,7 @@ struct JoinRun<'r, 'q, 'x, 'e> {
     parts: &'r [JoinPart<'q>],
     tables: &'r [Option<TableLeaf<'q>>],
     conjs: Vec<Conj<'q, 'e>>,
-    computed: Vec<ComputedKey<'q>>,
+    computed: Vec<ComputedKey<'q, 'e>>,
     /// Rows of each leaf read so far.
     rows: Vec<Vec<Vec<SqlValue>>>,
     scanned: u64,
@@ -628,7 +634,7 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
             self.scope,
             &self.rows,
             &mut self.scratch,
-            expr,
+            (expr, &c.compiled),
             refs,
             c.upto,
             tuple,
@@ -654,7 +660,7 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
                     self.scope,
                     &self.rows,
                     &mut self.scratch,
-                    key.expr,
+                    (key.expr, &key.compiled),
                     Some(&key.refs),
                     key.upto,
                     &tuple,
@@ -1401,10 +1407,11 @@ impl QueryExec<'_> {
         }
 
         let mut conjs = Vec::new();
-        let mut computed: Vec<ComputedKey<'_>> = Vec::new();
+        let mut computed: Vec<ComputedKey<'_, '_>> = Vec::new();
         for &(leaf, l, r) in &using_edges {
             conjs.push(Conj {
                 expr: None,
+                compiled: OnceCell::new(),
                 on_of: Some(leaf),
                 upto: leaf,
                 mask: bit(scope.leaf_of[l]) | bit(leaf),
@@ -1468,6 +1475,7 @@ impl QueryExec<'_> {
                 };
                 conjs.push(Conj {
                     expr: Some(e),
+                    compiled: OnceCell::new(),
                     on_of,
                     upto,
                     mask,
@@ -1709,13 +1717,13 @@ fn make_edge<'e>(l: EdgeSide, r: EdgeSide, env: &EvalEnv<'e>) -> SqlResult<Edge<
 
 /// Value of `expr` for a tuple of row numbers. `refs` lists the columns it uses, if known.
 #[allow(clippy::too_many_arguments)]
-fn eval_on_tuple(
-    env: &EvalEnv<'_>,
+fn eval_on_tuple<'q, 'e>(
+    env: &EvalEnv<'e>,
     outer_scopes: &[EvalScope<'_>],
     scope: &JoinScope,
     rows: &[Vec<Vec<SqlValue>>],
     scratch: &mut [SqlValue],
-    expr: &Expr,
+    (expr, compiled): (&'q Expr, &Compiled<'q, 'e>),
     refs: Option<&[usize]>,
     upto: usize,
     tuple: &[u32],
@@ -1735,13 +1743,17 @@ fn eval_on_tuple(
     let mut sc = EvalScope::simple(&scope.columns[..end], &scratch[..end]);
     sc.hidden_unqualified = Some(&scope.using_hidden[..end]);
     sc.source_ids = Some(&scope.source_ids[..end]);
-    if outer_scopes.is_empty() {
-        eval_expr(expr, &[sc], env)
+    let one = [sc];
+    let mut all = Vec::new();
+    let scopes: &[EvalScope<'_>] = if outer_scopes.is_empty() {
+        &one
     } else {
-        let mut scopes = outer_scopes.to_vec();
-        scopes.push(sc);
-        eval_expr(expr, &scopes, env)
-    }
+        all.extend(outer_scopes.iter().chain(&one).cloned());
+        &all
+    };
+    compiled
+        .get_or_init(|| RowExpr::new(expr, scopes, env))
+        .eval(scopes, env)
 }
 
 /// What qualified names call the columns of `source`. `None` if there may be several names.
@@ -1903,7 +1915,7 @@ impl QueryExec<'_> {
         &self,
         scope: &mut JoinScope,
         parts: &[JoinPart<'_>],
-        computed: &mut Vec<ComputedKey<'q>>,
+        computed: &mut Vec<ComputedKey<'q, 'e>>,
         (left, right): (&'q Expr, &'q Expr),
         upto: usize,
         computable: bool,
@@ -1961,6 +1973,7 @@ impl QueryExec<'_> {
                 computed.push(ComputedKey {
                     leaf,
                     expr,
+                    compiled: OnceCell::new(),
                     upto,
                     refs,
                 });

@@ -1,9 +1,47 @@
 //! Hashes of SQL values under a collation, for joins and groups.
 
-use super::{real_to_exact_i64, BuiltinCollation, SqlValue};
+use super::{
+    mem_compare, real_to_exact_i64, BuiltinCollation, Collation, Ordering, QueryOptions, SqlResult,
+    SqlValue, TextEncoding,
+};
 
 /// No key.
 const NIL: u32 = u32::MAX;
+/// Slots of a hash table that may be looked at without extra charge.
+const FREE_LOOKS: u64 = 8;
+
+/// How to tell values apart.
+#[derive(Clone, Copy)]
+pub(super) struct Equality<'p> {
+    pub(super) kind: BuiltinCollation,
+    collation: &'p Collation,
+}
+
+impl<'p> Equality<'p> {
+    /// `None` if values cannot be hashed.
+    pub(super) fn new(collation: &'p Collation) -> Option<Self> {
+        match collation {
+            Collation::Builtin {
+                kind,
+                encoding: TextEncoding::Utf8,
+            } => Some(Self {
+                kind: *kind,
+                collation,
+            }),
+            _ => None,
+        }
+    }
+
+    pub(super) fn same(self, a: &SqlValue, b: &SqlValue) -> bool {
+        match (a, b) {
+            (SqlValue::Int(a), SqlValue::Int(b)) => a == b,
+            (SqlValue::Text(a), SqlValue::Text(b)) if self.kind == BuiltinCollation::Binary => {
+                a == b
+            }
+            _ => mem_compare(a, b, Some(self.collation)) == Ordering::Equal,
+        }
+    }
+}
 
 pub(super) fn mix(h: u64, w: u64) -> u64 {
     (h.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95)
@@ -125,4 +163,12 @@ impl KeyIndex {
         }
         self.slots[slot] = key as u32;
     }
+}
+
+/// Keys can be made up to have hashes that are close to each other.
+pub(super) fn charge_looks(options: &QueryOptions, looked: u64) -> SqlResult<()> {
+    if looked > FREE_LOOKS {
+        super::aggregate::charge_steps(options, looked - FREE_LOOKS)?;
+    }
+    Ok(())
 }

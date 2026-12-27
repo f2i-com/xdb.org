@@ -80,6 +80,9 @@ impl Drop for ScanMemGuard<'_> {
     }
 }
 
+/// The width of the rows a scan makes and the columns it puts in them; the others are NULL.
+pub(crate) type RowShape<'a> = (usize, &'a [usize]);
+
 pub(crate) fn estimate_vals_bytes(vals: &[SqlValue]) -> u64 {
     let mut total = (vals.len() as u64).saturating_mul(24).saturating_add(32);
     for v in vals {
@@ -216,44 +219,23 @@ impl<'a> SqliteSqlCatalog<'a> {
         // - If VIRTUAL columns are evaluated, decode all stored columns (to satisfy any
         //   transitive column dependencies inside generated expressions).
         // - Otherwise, if `needed_columns` is provided, decode ONLY the requested stored columns!
-        let (stored_cids, full_stored_identity): (Vec<usize>, bool) = if !needed_has_virtual {
-            if let Some(needed) = needed_columns {
-                let mut cids = Vec::with_capacity(needed.len());
-                for &cid in needed {
-                    if cid < total_cols && info.columns[cid].hidden != ColumnHiddenKind::Virtual {
-                        cids.push(cid);
-                    }
-                }
-                let is_identity =
-                    cids.len() == total_cols && cids.iter().enumerate().all(|(i, &c)| i == c);
-                (cids, is_identity)
-            } else {
-                let cids: Vec<usize> = info
-                    .columns
-                    .iter()
-                    .filter(|c| c.hidden != ColumnHiddenKind::Virtual)
-                    .map(|c| c.cid)
-                    .collect();
-                let is_identity = !info.has_virtual_columns && cids.len() == total_cols;
-                (cids, is_identity)
-            }
-        } else {
-            let cids = info
+        let stored_cids: Vec<usize> = match needed_columns {
+            Some(needed) if !needed_has_virtual => needed
+                .iter()
+                .copied()
+                .filter(|&cid| {
+                    cid < total_cols && info.columns[cid].hidden != ColumnHiddenKind::Virtual
+                })
+                .collect(),
+            _ => info
                 .columns
                 .iter()
                 .filter(|c| c.hidden != ColumnHiddenKind::Virtual)
                 .map(|c| c.cid)
-                .collect();
-            (cids, false)
+                .collect(),
         };
-
-        let sparse = if full_stored_identity {
-            None
-        } else {
-            Some((total_cols, stored_cids.as_slice()))
-        };
-
-        let mut rows = self.collect_raw_rows(reader, hint, &stored_cids, sparse, meter)?;
+        let shape = (total_cols, stored_cids.as_slice());
+        let mut rows = self.collect_raw_rows(reader, hint, &stored_cids, shape, meter)?;
 
         // Fast single-pass return when no VIRTUAL generated columns need evaluation:
         // `collect_raw_rows` already decoded every column directly into its final slot position!
@@ -310,7 +292,7 @@ impl<'a> SqliteSqlCatalog<'a> {
                     meter,
                     map_sqlite_err,
                     SqlError::ResourceLimit,
-                    visit,
+                    |rowid, row| visit(rowid, row),
                 )?;
                 return Ok(());
             }
@@ -365,7 +347,7 @@ impl<'a> SqliteSqlCatalog<'a> {
                         meter,
                         map_sqlite_err,
                         SqlError::ResourceLimit,
-                        visit,
+                        |rowid, row| visit(rowid, row),
                     )?;
                     return Ok(());
                 }
@@ -430,14 +412,10 @@ impl<'a> SqliteSqlCatalog<'a> {
     #[inline]
     pub(crate) fn decode_cursor_row(
         cur: &mut RowCursor,
-        sparse: Option<(usize, &[usize])>,
+        shape: RowShape<'_>,
     ) -> SqlResult<Vec<SqlValue>> {
-        match sparse {
-            None => cur.row().map_err(map_sqlite_err),
-            Some((total_cols, cids)) => cur
-                .row_into_sparse(total_cols, cids)
-                .map_err(map_sqlite_err),
-        }
+        let (width, cids) = shape;
+        cur.row_into_sparse(width, cids).map_err(map_sqlite_err)
     }
 
     pub(crate) fn collect_raw_rows(
@@ -445,7 +423,7 @@ impl<'a> SqliteSqlCatalog<'a> {
         reader: &TableReader,
         hint: &TableScanHint,
         stored_cids: &[usize],
-        sparse: Option<(usize, &[usize])>,
+        shape: RowShape<'_>,
         meter: Option<&dyn Meter>,
     ) -> SqlResult<RawRowList> {
         let info = reader.info();
@@ -455,7 +433,7 @@ impl<'a> SqliteSqlCatalog<'a> {
             TableScanHint::Empty => return Ok(Vec::new()),
             TableScanHint::Union { hints } => {
                 if let Some(rows) =
-                    self.try_union_scan(reader, hints, stored_cids, sparse, meter)?
+                    self.try_union_scan(reader, hints, stored_cids, shape, meter)?
                 {
                     return Ok(rows);
                 }
@@ -467,24 +445,24 @@ impl<'a> SqliteSqlCatalog<'a> {
                 if !has_rowid =>
             {
                 if let Some(rows) =
-                    self.try_without_rowid_scan(reader, hint, stored_cids, sparse, meter)?
+                    self.try_without_rowid_scan(reader, hint, stored_cids, shape, meter)?
                 {
                     return Ok(rows);
                 }
             }
             TableScanHint::RowidRange { low, high } if has_rowid => {
                 if let Some(rows) =
-                    self.try_rowid_range_scan(reader, low, high, stored_cids, sparse, meter)?
+                    self.try_rowid_range_scan(reader, low, high, stored_cids, shape, meter)?
                 {
                     return Ok(rows);
                 }
             }
             TableScanHint::RowidIn { values } if has_rowid => {
-                return self.try_rowid_in_scan(reader, values, stored_cids, sparse, meter);
+                return self.try_rowid_in_scan(reader, values, stored_cids, shape, meter);
             }
             TableScanHint::IndexEq { index_name, values } if has_rowid => {
                 if let Some(rows) =
-                    self.try_index_eq_scan(reader, index_name, values, stored_cids, sparse, meter)?
+                    self.try_index_eq_scan(reader, index_name, values, stored_cids, shape, meter)?
                 {
                     return Ok(rows);
                 }
@@ -493,7 +471,7 @@ impl<'a> SqliteSqlCatalog<'a> {
                 let mut rows = Vec::new();
                 let mut mem = ScanMemGuard::new(meter);
                 let done = self.walk_eq_range(reader, hint, stored_cids, meter, &mut |rid, row| {
-                    let values = row.read(sparse)?;
+                    let values = row.read(shape)?;
                     if meter.is_some() {
                         mem.reserve(estimate_vals_bytes(&values))?;
                     }
@@ -513,20 +491,20 @@ impl<'a> SqliteSqlCatalog<'a> {
                 high,
             } if has_rowid => {
                 if let Some(rows) = self.try_index_range_scan(
-                    reader, index_name, low, high, stored_cids, sparse, meter,
+                    reader, index_name, low, high, stored_cids, shape, meter,
                 )? {
                     return Ok(rows);
                 }
             }
             TableScanHint::IndexIn { index_name, values } if has_rowid => {
                 if let Some(rows) =
-                    self.try_index_in_scan(reader, index_name, values, stored_cids, sparse, meter)?
+                    self.try_index_in_scan(reader, index_name, values, stored_cids, shape, meter)?
                 {
                     return Ok(rows);
                 }
             }
             TableScanHint::RowidOrder { desc, limit } if has_rowid || !*desc => {
-                return self.try_rowid_order_scan(reader, *desc, *limit, stored_cids, sparse, meter);
+                return self.try_rowid_order_scan(reader, *desc, *limit, stored_cids, shape, meter);
             }
             TableScanHint::IndexOrder {
                 index_name,
@@ -534,7 +512,7 @@ impl<'a> SqliteSqlCatalog<'a> {
                 limit,
             } if has_rowid => {
                 if let Some(rows) = self.try_index_order_scan(
-                    reader, index_name, *desc, *limit, stored_cids, sparse, meter,
+                    reader, index_name, *desc, *limit, stored_cids, shape, meter,
                 )? {
                     return Ok(rows);
                 }
@@ -554,7 +532,7 @@ impl<'a> SqliteSqlCatalog<'a> {
                     collation,
                     *limit,
                     stored_cids,
-                    sparse,
+                    shape,
                     meter,
                 )? {
                     return Ok(rows);
@@ -563,28 +541,42 @@ impl<'a> SqliteSqlCatalog<'a> {
             _ => {}
         }
 
-        // Default full B-tree scan (`rowid: false` + direct `cur.rowid()` avoids `r.remove(0)`!)
-        let mut cur = reader.cursor_cids(stored_cids).map_err(map_sqlite_err)?;
+        let cur = reader.cursor_cids(stored_cids).map_err(map_sqlite_err)?;
+        Self::collect_range(cur, shape, None, None, usize::MAX, meter)
+    }
+
+    /// The first `limit` rows of a table with rowids of at least `low` and at most `high`.
+    fn collect_range(
+        mut cur: RowCursor,
+        (width, cids): RowShape<'_>,
+        low: Option<i64>,
+        high: Option<i64>,
+        limit: usize,
+        meter: Option<&dyn Meter>,
+    ) -> SqlResult<RawRowList> {
         let mut rows = Vec::new();
         let mut mem = ScanMemGuard::new(meter);
-        while cur.next().map_err(map_sqlite_err)? {
-            if let Some(m) = meter {
-                m.charge_steps(1)?;
-            }
-            let rid = if has_rowid {
-                Some(cur.rowid().map_err(map_sqlite_err)?)
-            } else {
-                None
-            };
-            let r = Self::decode_cursor_row(&mut cur, sparse)?;
-            if meter.is_some() {
-                mem.reserve(estimate_vals_bytes(&r))?;
-            }
-            rows.push(ScannedRow {
-                rowid: rid,
-                values: r,
-            });
-        }
+        let mut buf = vec![SqlValue::Null; width];
+        cur.visit_sparse_range(
+            &mut buf,
+            cids,
+            low,
+            high,
+            meter,
+            map_sqlite_err,
+            SqlError::ResourceLimit,
+            |rowid, row| {
+                let values: Vec<SqlValue> = row
+                    .iter_mut()
+                    .map(|v| std::mem::replace(v, SqlValue::Null))
+                    .collect();
+                if meter.is_some() {
+                    mem.reserve(estimate_vals_bytes(&values))?;
+                }
+                rows.push(ScannedRow { rowid, values });
+                Ok(rows.len() < limit)
+            },
+        )?;
         Ok(rows)
     }
 
@@ -594,7 +586,7 @@ impl<'a> SqliteSqlCatalog<'a> {
         desc: bool,
         limit: usize,
         scan_opts: &[usize],
-        sparse: Option<(usize, &[usize])>,
+        shape: RowShape<'_>,
         meter: Option<&dyn Meter>,
     ) -> SqlResult<RawRowList> {
         if limit == 0 {
@@ -602,14 +594,12 @@ impl<'a> SqliteSqlCatalog<'a> {
         }
         let has_rowid = !reader.info().without_rowid;
         let mut cur = reader.cursor_cids(scan_opts).map_err(map_sqlite_err)?;
+        if !desc {
+            return Self::collect_range(cur, shape, None, None, limit, meter);
+        }
         let mut rows = Vec::with_capacity(limit.min(1024));
         let mut mem = ScanMemGuard::new(meter);
-        let positioned = if desc {
-            cur.last().map_err(map_sqlite_err)?
-        } else {
-            cur.next().map_err(map_sqlite_err)?
-        };
-        if !positioned {
+        if !cur.last().map_err(map_sqlite_err)? {
             return Ok(rows);
         }
         loop {
@@ -621,7 +611,7 @@ impl<'a> SqliteSqlCatalog<'a> {
             } else {
                 None
             };
-            let vals = Self::decode_cursor_row(&mut cur, sparse)?;
+            let vals = Self::decode_cursor_row(&mut cur, shape)?;
             if meter.is_some() {
                 mem.reserve(estimate_vals_bytes(&vals))?;
             }
@@ -632,12 +622,7 @@ impl<'a> SqliteSqlCatalog<'a> {
             if rows.len() >= limit {
                 break;
             }
-            let more = if desc {
-                cur.prev().map_err(map_sqlite_err)?
-            } else {
-                cur.next().map_err(map_sqlite_err)?
-            };
-            if !more {
+            if !cur.prev().map_err(map_sqlite_err)? {
                 break;
             }
         }
@@ -652,7 +637,7 @@ impl<'a> SqliteSqlCatalog<'a> {
         desc: bool,
         limit: usize,
         scan_opts: &[usize],
-        sparse: Option<(usize, &[usize])>,
+        shape: RowShape<'_>,
         meter: Option<&dyn Meter>,
     ) -> SqlResult<Option<RawRowList>> {
         if limit == 0 {
@@ -690,7 +675,7 @@ impl<'a> SqliteSqlCatalog<'a> {
             let Some(rid) = rid_val.as_i64() else {
                 return Ok(None);
             };
-            if let Some(vals) = found.with_row(&mut icur, rid, |row| row.read(sparse))? {
+            if let Some(vals) = found.with_row(&mut icur, rid, |row| row.read(shape))? {
                 if meter.is_some() {
                     mem.reserve(estimate_vals_bytes(&vals))?;
                 }
@@ -724,7 +709,7 @@ impl<'a> SqliteSqlCatalog<'a> {
         collation: &str,
         limit: usize,
         stored_cids: &[usize],
-        sparse: Option<(usize, &[usize])>,
+        shape: RowShape<'_>,
         meter: Option<&dyn Meter>,
     ) -> SqlResult<Option<RawRowList>> {
         if limit == 0 {
@@ -796,7 +781,7 @@ impl<'a> SqliteSqlCatalog<'a> {
                 } else {
                     None
                 };
-                let vals = Self::decode_cursor_row(&mut cur, sparse)?;
+                let vals = Self::decode_cursor_row(&mut cur, shape)?;
                 if meter.is_some() {
                     let key_extra = match &key {
                         SqlValue::Text(b) | SqlValue::Blob(b) => b.len() as u64,
@@ -846,7 +831,7 @@ impl<'a> SqliteSqlCatalog<'a> {
                     } else {
                         None
                     };
-                    let vals = Self::decode_cursor_row(&mut cur, sparse)?;
+                    let vals = Self::decode_cursor_row(&mut cur, shape)?;
                     if meter.is_some() {
                         let key_extra = |v: &SqlValue| -> u64 {
                             match v {
@@ -918,7 +903,7 @@ impl<'a> SqliteSqlCatalog<'a> {
         reader: &TableReader,
         values: &[i64],
         scan_opts: &[usize],
-        sparse: Option<(usize, &[usize])>,
+        shape: RowShape<'_>,
         meter: Option<&dyn Meter>,
     ) -> SqlResult<RawRowList> {
         if values.is_empty() {
@@ -932,7 +917,7 @@ impl<'a> SqliteSqlCatalog<'a> {
                 m.charge_steps(1)?;
             }
             if rcur.seek(rid).map_err(map_sqlite_err)? == SeekResult::Exact {
-                let vals = Self::decode_cursor_row(&mut rcur, sparse)?;
+                let vals = Self::decode_cursor_row(&mut rcur, shape)?;
                 if meter.is_some() {
                     mem.reserve(estimate_vals_bytes(&vals))?;
                 }
@@ -951,7 +936,7 @@ impl<'a> SqliteSqlCatalog<'a> {
         low: &Bound,
         high: &Bound,
         scan_opts: &[usize],
-        sparse: Option<(usize, &[usize])>,
+        shape: RowShape<'_>,
         meter: Option<&dyn Meter>,
     ) -> SqlResult<Option<RawRowList>> {
         // Parse integer lower/upper rowid bounds safely; on non-integer or exotic bounds,
@@ -995,7 +980,7 @@ impl<'a> SqliteSqlCatalog<'a> {
                 }
                 let mut rcur = reader.cursor_cids(scan_opts).map_err(map_sqlite_err)?;
                 return if rcur.seek(lo).map_err(map_sqlite_err)? == SeekResult::Exact {
-                    let vals = Self::decode_cursor_row(&mut rcur, sparse)?;
+                    let vals = Self::decode_cursor_row(&mut rcur, shape)?;
                     Ok(Some(vec![ScannedRow {
                         rowid: Some(lo),
                         values: vals,
@@ -1006,42 +991,8 @@ impl<'a> SqliteSqlCatalog<'a> {
             }
         }
 
-        // Range scan using `RowCursor::seek` + sequential leaf traversal (true O(log N + K)!)
-        let mut rcur = reader.cursor_cids(scan_opts).map_err(map_sqlite_err)?;
-        let positioned = if let Some(lo) = lo_i64 {
-            rcur.seek(lo).map_err(map_sqlite_err)? != SeekResult::Eof
-        } else {
-            rcur.next().map_err(map_sqlite_err)?
-        };
-        if !positioned {
-            return Ok(Some(Vec::new()));
-        }
-
-        let mut rows = Vec::new();
-        let mut mem = ScanMemGuard::new(meter);
-        loop {
-            if let Some(m) = meter {
-                m.charge_steps(1)?;
-            }
-            let rid = rcur.rowid().map_err(map_sqlite_err)?;
-            if let Some(hi) = hi_i64 {
-                if rid > hi {
-                    break;
-                }
-            }
-            let vals = Self::decode_cursor_row(&mut rcur, sparse)?;
-            if meter.is_some() {
-                mem.reserve(estimate_vals_bytes(&vals))?;
-            }
-            rows.push(ScannedRow {
-                rowid: Some(rid),
-                values: vals,
-            });
-            if !rcur.next().map_err(map_sqlite_err)? {
-                break;
-            }
-        }
-        Ok(Some(rows))
+        let cur = reader.cursor_cids(scan_opts).map_err(map_sqlite_err)?;
+        Self::collect_range(cur, shape, lo_i64, hi_i64, usize::MAX, meter).map(Some)
     }
 
     fn try_index_eq_scan(
@@ -1050,7 +1001,7 @@ impl<'a> SqliteSqlCatalog<'a> {
         index_name: &str,
         prefix_values: &[SqlValue],
         scan_opts: &[usize],
-        sparse: Option<(usize, &[usize])>,
+        shape: RowShape<'_>,
         meter: Option<&dyn Meter>,
     ) -> SqlResult<Option<RawRowList>> {
         let Ok(idx_reader) = self.db.index(index_name) else {
@@ -1106,7 +1057,7 @@ impl<'a> SqliteSqlCatalog<'a> {
             let Some(rid) = rid_val.as_i64() else {
                 return Ok(None);
             };
-            if let Some(vals) = found.with_row(&mut icur, rid, |row| row.read(sparse))? {
+            if let Some(vals) = found.with_row(&mut icur, rid, |row| row.read(shape))? {
                 if meter.is_some() {
                     mem.reserve(estimate_vals_bytes(&vals))?;
                 }
@@ -1130,7 +1081,7 @@ impl<'a> SqliteSqlCatalog<'a> {
         low: &Bound,
         high: &Bound,
         scan_opts: &[usize],
-        sparse: Option<(usize, &[usize])>,
+        shape: RowShape<'_>,
         meter: Option<&dyn Meter>,
     ) -> SqlResult<Option<RawRowList>> {
         let mut rows = Vec::new();
@@ -1143,7 +1094,7 @@ impl<'a> SqliteSqlCatalog<'a> {
             scan_opts,
             meter,
             &mut |rid, row| {
-                let values = row.read(sparse)?;
+                let values = row.read(shape)?;
                 if meter.is_some() {
                     mem.reserve(estimate_vals_bytes(&values))?;
                 }
@@ -1277,7 +1228,7 @@ impl<'a> SqliteSqlCatalog<'a> {
         index_name: &str,
         values: &[SqlValue],
         scan_opts: &[usize],
-        sparse: Option<(usize, &[usize])>,
+        shape: RowShape<'_>,
         meter: Option<&dyn Meter>,
     ) -> SqlResult<Option<RawRowList>> {
         if values.is_empty() {
@@ -1332,7 +1283,7 @@ impl<'a> SqliteSqlCatalog<'a> {
                     return Ok(None);
                 };
                 let vals = if seen_rowids.insert(rid) {
-                    found.with_row(&mut icur, rid, |row| row.read(sparse))?
+                    found.with_row(&mut icur, rid, |row| row.read(shape))?
                 } else {
                     None
                 };

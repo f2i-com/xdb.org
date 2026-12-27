@@ -39,6 +39,7 @@ mod aggregate;
 mod aliases;
 mod compound;
 mod cte;
+mod distinct;
 mod hashing;
 mod joins;
 mod ordered;
@@ -48,6 +49,7 @@ mod pushdown;
 
 use aggregate::{group_key_items, Having};
 use cte::CteMap;
+use distinct::RowDedup;
 use planner::expr_is_seek_const;
 use pushdown::{Reader, ViewCache};
 
@@ -715,7 +717,6 @@ impl<'a> QueryExec<'a> {
                         .iter()
                         .map(|c| env.lookup_collation(&c.collation))
                         .collect::<SqlResult<Vec<_>>>()?;
-                    let coll_names: Vec<&str> = lcols.iter().map(|c| c.collation.as_str()).collect();
                     acc_rows = match op {
                         CompoundOperator::UnionAll => {
                             let mut out = acc_rows;
@@ -727,11 +728,11 @@ impl<'a> QueryExec<'a> {
                         }
                         CompoundOperator::Union => {
                             let mut dedup =
-                                RowDedup::new(&coll_names, &colls, self.options.meter.as_deref());
+                                RowDedup::new(&colls, self.options.meter.as_deref());
                             let mut out = Vec::new();
                             for r in acc_rows.into_iter().chain(rrows) {
                                 self.charge_steps(1)?;
-                                if dedup.insert(&r, self)? {
+                                if dedup.insert(&r, self.options)? {
                                     mem.reserve(estimate_row_bytes(&r))?;
                                     out.push(r);
                                 }
@@ -740,17 +741,17 @@ impl<'a> QueryExec<'a> {
                         }
                         CompoundOperator::Intersect => {
                             let mut rset =
-                                RowDedup::new(&coll_names, &colls, self.options.meter.as_deref());
+                                RowDedup::new(&colls, self.options.meter.as_deref());
                             for r in &rrows {
                                 self.charge_steps(1)?;
-                                let _ = rset.insert(r, self)?;
+                                let _ = rset.insert(r, self.options)?;
                             }
                             let mut out_set =
-                                RowDedup::new(&coll_names, &colls, self.options.meter.as_deref());
+                                RowDedup::new(&colls, self.options.meter.as_deref());
                             let mut out = Vec::new();
                             for r in acc_rows {
                                 self.charge_steps(1)?;
-                                if rset.contains(&r, self)? && out_set.insert(&r, self)? {
+                                if rset.contains(&r, self.options)? && out_set.insert(&r, self.options)? {
                                     mem.reserve(estimate_row_bytes(&r))?;
                                     out.push(r);
                                 }
@@ -759,17 +760,17 @@ impl<'a> QueryExec<'a> {
                         }
                         CompoundOperator::Except => {
                             let mut rset =
-                                RowDedup::new(&coll_names, &colls, self.options.meter.as_deref());
+                                RowDedup::new(&colls, self.options.meter.as_deref());
                             for r in &rrows {
                                 self.charge_steps(1)?;
-                                let _ = rset.insert(r, self)?;
+                                let _ = rset.insert(r, self.options)?;
                             }
                             let mut out_set =
-                                RowDedup::new(&coll_names, &colls, self.options.meter.as_deref());
+                                RowDedup::new(&colls, self.options.meter.as_deref());
                             let mut out = Vec::new();
                             for r in acc_rows {
                                 self.charge_steps(1)?;
-                                if !rset.contains(&r, self)? && out_set.insert(&r, self)? {
+                                if !rset.contains(&r, self.options)? && out_set.insert(&r, self.options)? {
                                     mem.reserve(estimate_row_bytes(&r))?;
                                     out.push(r);
                                 }
@@ -973,10 +974,32 @@ impl<'a> QueryExec<'a> {
             )?
         };
 
+        // 0e. `DISTINCT` over a single table: only rows with a new result are collected.
+        let wants_distinct = core.distinct == Some(DistinctKind::Distinct);
+        let streamed = extreme_row.is_some() || streamed_agg.is_some();
+        let distinct_rows = if self.validate_only || streamed || !wants_distinct {
+            None
+        } else {
+            let cap = if outer_order_by.is_none() && outer_order_by_all.is_none() {
+                self.limit_cap(outer_limit, reader_cap, outer_scopes, &env)
+            } else {
+                None
+            };
+            self.try_distinct_scan(
+                core,
+                outer_order_by,
+                cap.map(|(cap, _)| cap),
+                table_needed_names.as_deref(),
+                outer_scopes,
+                &env,
+            )?
+        };
+        let already_distinct = distinct_rows.is_some();
+
         // How many rows before `OFFSET` are left out already.
         let mut skipped = 0;
         let (rel, expanded, work_rows, mut precomputed_per_row) =
-            if let Some((rel_meta, expanded, work_rows, pre)) = streamed_agg {
+            if let Some((rel_meta, expanded, work_rows, pre)) = streamed_agg.or(distinct_rows) {
                 (rel_meta, expanded, work_rows, pre)
             } else {
                 // Compute optional ORDER BY / LIMIT pushdown context for simple single-table queries
@@ -1283,7 +1306,7 @@ impl<'a> QueryExec<'a> {
 
         // 6. Window Functions (evaluated over post-GROUP BY / HAVING rows; validated even on 0 rows!)
         let need_order_ctx = outer_order_by.is_some();
-        let is_distinct = core.distinct == Some(DistinctKind::Distinct);
+        let is_distinct = wants_distinct && !already_distinct;
         let has_windows = expanded
             .iter()
             .any(|p| p.direct_col.is_none() && expr_contains_window(&p.expr))
@@ -1415,13 +1438,7 @@ impl<'a> QueryExec<'a> {
         } else {
             Vec::new()
         };
-        let dist_coll_names: Vec<&str> = if is_distinct {
-            out_cols.iter().map(|c| c.collation.as_str()).collect()
-        } else {
-            Vec::new()
-        };
-        let mut dist_dedup =
-            RowDedup::new(&dist_coll_names, &dist_colls, self.options.meter.as_deref());
+        let mut dist_dedup = RowDedup::new(&dist_colls, self.options.meter.as_deref());
         let mut mem = self.make_mem_guard();
         let mut pre_iter = precomputed_per_row.into_iter();
 
@@ -1585,7 +1602,7 @@ impl<'a> QueryExec<'a> {
                         }
                     }
                 }
-                if is_distinct && !dist_dedup.insert(&out_row, self)? {
+                if is_distinct && !dist_dedup.insert(&out_row, self.options)? {
                     continue;
                 }
                 mem.reserve(estimate_row_bytes(&out_row))?;
@@ -3094,6 +3111,18 @@ impl<'a> QueryExec<'a> {
         if !plain {
             return None;
         }
+        self.limit_cap(limit, reader_cap, outer_scopes, env)
+    }
+
+    /// Number of output rows up to the last that is wanted, if that is known, and how many of them
+    /// come before the `OFFSET`.
+    fn limit_cap(
+        &self,
+        limit: Option<&LimitClause>,
+        reader_cap: Option<usize>,
+        outer_scopes: &[EvalScope<'_>],
+        env: &EvalEnv<'_>,
+    ) -> Option<(usize, usize)> {
         let Some(lim) = limit else {
             return reader_cap.map(|cap| (cap, 0));
         };
@@ -8513,83 +8542,6 @@ fn estimate_row_bytes(row: &[SqlValue]) -> u64 {
         }
     }
     total
-}
-
-/// Collation-aware row deduplication set: O(1) hashed for built-in UTF-8 BINARY/NOCASE/RTRIM,
-/// metered linear comparison for custom user collations or UTF-16 BINARY.
-struct RowDedup<'a> {
-    coll_names: Vec<&'a str>,
-    colls: Vec<&'a Collation>,
-    hashable: bool,
-    hashed: HashSet<Vec<GroupKey>>,
-    linear: Vec<Vec<SqlValue>>,
-    mem: MemoryGuard<'a>,
-}
-
-impl<'a> RowDedup<'a> {
-    fn new(
-        coll_names: &[&'a str],
-        colls: &[&'a Collation],
-        meter: Option<&'a dyn xdb_core::Meter>,
-    ) -> Self {
-        let hashable = colls.iter().all(|c| is_hashable_collation(c));
-        Self {
-            coll_names: coll_names.to_vec(),
-            colls: colls.to_vec(),
-            hashable,
-            hashed: HashSet::new(),
-            linear: Vec::new(),
-            mem: MemoryGuard::new(meter),
-        }
-    }
-
-    fn key_for(&self, row: &[SqlValue]) -> Vec<GroupKey> {
-        row.iter()
-            .enumerate()
-            .map(|(i, v)| {
-                let cn = self.coll_names.get(i).copied().unwrap_or("BINARY");
-                GroupKey::from_sql_with_coll(v, cn)
-            })
-            .collect()
-    }
-
-    fn contains(&self, row: &[SqlValue], exec: &QueryExec<'_>) -> SqlResult<bool> {
-        if self.hashable {
-            return Ok(self.hashed.contains(&self.key_for(row)));
-        }
-        for prev in &self.linear {
-            exec.charge_steps(1)?;
-            if prev.len() == row.len()
-                && prev
-                    .iter()
-                    .zip(row.iter())
-                    .enumerate()
-                    .all(|(i, (a, b))| mem_compare(a, b, self.colls.get(i).copied()) == Ordering::Equal)
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    /// Returns `true` if `row` was newly inserted (not already present).
-    fn insert(&mut self, row: &[SqlValue], exec: &QueryExec<'_>) -> SqlResult<bool> {
-        if self.hashable {
-            let key = self.key_for(row);
-            if self.hashed.contains(&key) {
-                return Ok(false);
-            }
-            self.mem.reserve(estimate_row_bytes(row).saturating_add(32))?;
-            self.hashed.insert(key);
-            return Ok(true);
-        }
-        if self.contains(row, exec)? {
-            return Ok(false);
-        }
-        self.mem.reserve(estimate_row_bytes(row).saturating_add(32))?;
-        self.linear.push(row.to_vec());
-        Ok(true)
-    }
 }
 
 fn single_from_source_alias(from: Option<&FromSource>) -> Option<&str> {

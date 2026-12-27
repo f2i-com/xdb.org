@@ -321,7 +321,7 @@ impl<'a> Recursion<'a> {
     ) -> SqlResult<()> {
         self.exec.charge_steps(1)?;
         if let Some(dedup) = &mut self.dedup {
-            let new = dedup.insert(&row, &self.exec)?;
+            let new = dedup.insert(&row, self.exec.options)?;
             if distinct && !new {
                 return Ok(());
             }
@@ -898,8 +898,7 @@ impl<'a> QueryExec<'a> {
             };
         }
         let dedup = if any_distinct {
-            let names: Vec<&str> = collations.iter().map(|c| c.name()).collect();
-            Some(RowDedup::new(&names, &collations, meter))
+            Some(RowDedup::new(&collations, meter))
         } else {
             None
         };

@@ -6,9 +6,13 @@
 //! rows collected and go through the rest of [`QueryExec::eval_aggregation`].
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
-use super::hashing::{finish, hash_value, mix, KeyIndex};
+use xdb_parser::FromTable;
+
+use super::hashing::{charge_looks, finish, hash_value, mix, Equality, KeyIndex};
 use super::*;
+use crate::catalog::TableMeta;
 
 /// One row for each group, and the results of its aggregates.
 pub(super) type GroupedRows = (Vec<Vec<SqlValue>>, Vec<PrecomputedRow>);
@@ -17,8 +21,19 @@ type Aliases = Vec<(String, SqlValue, Affinity, String)>;
 const AGGREGATE_IN_GROUP_BY: &str = "aggregate functions are not allowed in the GROUP BY clause";
 /// Bytes to charge for the state of an aggregate, the same on all platforms.
 const STATE_BYTES: u64 = 80;
-/// Slots of a hash table that may be looked at without extra charge.
-const FREE_LOOKS: u64 = 8;
+
+/// A table whose rows are read one at a time.
+pub(super) struct ScannedTable<'p> {
+    ft: &'p FromTable,
+    alias: &'p str,
+    tmeta: Arc<TableMeta>,
+    /// The columns, without any rows.
+    pub(super) rel: Relation,
+    /// How many of the last columns hold the rowid.
+    slots: usize,
+    /// The columns to read, or `None` for all.
+    needed: Option<Vec<usize>>,
+}
 
 /// The aggregates of a query, once for each place where one is used.
 pub(super) struct AggregateCalls<'p> {
@@ -37,13 +52,14 @@ pub(super) struct Grouping {
     aliases: Aliases,
 }
 
+/// A value of each row.
 enum Input<'p, 'env> {
     Column(usize),
     Expr(RowExpr<'p, 'env>),
 }
 
 impl<'p, 'env> Input<'p, 'env> {
-    fn new(
+    pub(super) fn new(
         expr: &'p Expr,
         rel: &Relation,
         scopes: &[EvalScope<'_>],
@@ -56,7 +72,7 @@ impl<'p, 'env> Input<'p, 'env> {
     }
 
     /// The value for `row`, which is also in the last of `scopes`, and whether it is JSON.
-    fn value<'r>(
+    pub(super) fn value<'r>(
         &'r self,
         row: &'r [SqlValue],
         scopes: &'r [EvalScope<'_>],
@@ -65,39 +81,6 @@ impl<'p, 'env> Input<'p, 'env> {
         match self {
             Self::Column(index) => Ok((Cow::Borrowed(&row[*index]), false)),
             Self::Expr(e) => e.eval_ref(scopes, env),
-        }
-    }
-}
-
-/// How to tell values apart.
-#[derive(Clone, Copy)]
-struct Equality<'p> {
-    kind: BuiltinCollation,
-    collation: &'p Collation,
-}
-
-impl<'p> Equality<'p> {
-    /// `None` if values cannot be hashed.
-    fn new(collation: &'p Collation) -> Option<Self> {
-        match collation {
-            Collation::Builtin {
-                kind,
-                encoding: TextEncoding::Utf8,
-            } => Some(Self {
-                kind: *kind,
-                collation,
-            }),
-            _ => None,
-        }
-    }
-
-    fn same(self, a: &SqlValue, b: &SqlValue) -> bool {
-        match (a, b) {
-            (SqlValue::Int(a), SqlValue::Int(b)) => a == b,
-            (SqlValue::Text(a), SqlValue::Text(b)) if self.kind == BuiltinCollation::Binary => {
-                a == b
-            }
-            _ => mem_compare(a, b, Some(self.collation)) == Ordering::Equal,
         }
     }
 }
@@ -203,9 +186,6 @@ impl QueryExec<'_> {
         env: &EvalEnv<'_>,
     ) -> SqlResult<Option<(Relation, Vec<ProjectedItem>, Vec<Vec<SqlValue>>, Vec<PrecomputedRow>)>>
     {
-        let Some(FromSource::Table(ft)) = &core.from else {
-            return Ok(None);
-        };
         let is_aggregate = core.group_by.is_some()
             || core.group_by_all
             || core.columns.iter().any(|item| match item {
@@ -215,6 +195,69 @@ impl QueryExec<'_> {
         if !is_aggregate || core.windows.is_some() || core.from_first {
             return Ok(None);
         }
+        let Some(source) = self.scanned_table(core, needed_col_names)? else {
+            return Ok(None);
+        };
+        let rel = &source.rel;
+        let expanded = expand_result_columns(core, rel)?;
+        let order_by = outer_order_by.unwrap_or(&[]).iter().map(|t| &t.expr);
+        let evaluated = expanded.iter().map(|p| &p.expr).chain(&core.having);
+        if evaluated.chain(order_by).any(expr_contains_window) {
+            return Ok(None);
+        }
+
+        let compiled = match &core.where_clause {
+            Some(e) => self.row_filter(rel, e, outer_scopes, env)?,
+            None => None,
+        };
+        let mut scopes = outer_scopes.to_vec();
+        scopes.push(rel.scope(&[]));
+        for item in expanded.iter().filter(|p| p.direct_col.is_none()) {
+            self.validate_expr_and_subqueries(&item.expr, &scopes)?;
+        }
+        let calls = self.aggregate_calls(core, &expanded, outer_order_by, &[])?;
+        let grouping = self.grouping(core, rel, &expanded, outer_scopes, env)?;
+        let Some(mut online) = self.online_aggregation(
+            core,
+            rel,
+            &expanded,
+            outer_order_by,
+            &calls,
+            &grouping,
+            outer_scopes,
+            env,
+        )?
+        else {
+            return Ok(None);
+        };
+        let validate = || {
+            self.validate_grouping(core, rel, &expanded, &grouping, &calls, outer_scopes, env)
+        };
+        let validated = grouping.may_leave_parts_out(core, &calls);
+        if validated {
+            validate()?;
+        }
+
+        self.visit_where(core, &source, compiled, outer_scopes, env, &mut |row| {
+            online.add(row)?;
+            Ok(true)
+        })?;
+        if online.groups.untouched && !validated {
+            validate()?;
+        }
+        let (rows, results) = online.finish()?;
+        Ok(Some((source.rel, expanded, rows, results)))
+    }
+
+    /// The table that a query reads, if that is all there is in `FROM`.
+    pub(super) fn scanned_table<'p>(
+        &self,
+        core: &'p SelectCore,
+        needed_col_names: Option<&[&str]>,
+    ) -> SqlResult<Option<ScannedTable<'p>>> {
+        let Some(FromSource::Table(ft)) = &core.from else {
+            return Ok(None);
+        };
         let schema = ft.schema.as_ref().map(|n| n.name.as_str());
         let name = ft.name.name.as_str();
         if (schema.is_none() && self.ctes.contains_key(&name.to_ascii_lowercase()))
@@ -229,84 +272,68 @@ impl QueryExec<'_> {
         let where_expr = core.where_clause.as_ref();
         Self::validate_table_indexed_by(&tmeta, ft.indexed_by.as_ref(), where_expr, alias)?;
         let (rel, slots) = Self::table_relation(&tmeta, alias, needed_col_names);
-        let expanded = expand_result_columns(core, &rel)?;
-        let order_by = outer_order_by.unwrap_or(&[]).iter().map(|t| &t.expr);
-        let evaluated = expanded.iter().map(|p| &p.expr).chain(&core.having);
-        if evaluated.chain(order_by).any(expr_contains_window) {
-            return Ok(None);
-        }
+        let needed = Self::needed_column_indices(&tmeta, needed_col_names);
+        Ok(Some(ScannedTable {
+            ft,
+            alias,
+            tmeta,
+            rel,
+            slots,
+            needed,
+        }))
+    }
 
-        let mut compiled = match where_expr {
-            Some(e) => self.row_filter(&rel, e, outer_scopes, env)?,
-            None => None,
-        };
-        let mut scopes = outer_scopes.to_vec();
-        scopes.push(rel.scope(&[]));
-        for item in expanded.iter().filter(|p| p.direct_col.is_none()) {
-            self.validate_expr_and_subqueries(&item.expr, &scopes)?;
-        }
-        let calls = self.aggregate_calls(core, &expanded, outer_order_by, &[])?;
-        let grouping = self.grouping(core, &rel, &expanded, outer_scopes, env)?;
-        let Some(mut online) = self.online_aggregation(
-            core,
-            &rel,
-            &expanded,
-            outer_order_by,
-            &calls,
-            &grouping,
-            outer_scopes,
-            env,
-        )?
-        else {
-            return Ok(None);
-        };
-        let validate = || {
-            self.validate_grouping(core, &rel, &expanded, &grouping, &calls, outer_scopes, env)
-        };
-        let validated = grouping.may_leave_parts_out(core, &calls);
-        if validated {
-            validate()?;
-        }
-
+    /// Call `visit` for the rows of a table that `WHERE` accepts, until it returns `false`.
+    /// `compiled` is the [`Self::row_filter`] for them.
+    pub(super) fn visit_where<'e, 'env>(
+        &self,
+        core: &SelectCore,
+        source: &ScannedTable<'_>,
+        mut compiled: Option<CompiledRowPred<'e, 'env>>,
+        outer_scopes: &[EvalScope<'_>],
+        env: &EvalEnv<'env>,
+        visit: &mut dyn FnMut(&[SqlValue]) -> SqlResult<bool>,
+    ) -> SqlResult<()> {
+        let ScannedTable { ft, tmeta, .. } = source;
+        let schema = ft.schema.as_ref().map(|n| n.name.as_str());
+        let where_expr = core.where_clause.as_ref();
         let hint = match where_expr {
             Some(e) if !ft.not_indexed => {
-                self.extract_scan_hint(schema, &tmeta, alias, e, true, outer_scopes, env)
+                self.extract_scan_hint(schema, tmeta, source.alias, e, true, outer_scopes, env)
             }
             _ => TableScanHint::FullScan,
         };
         let mut with_rowid: Vec<SqlValue> = Vec::new();
         self.catalog.visit_table(
             schema,
-            name,
+            &ft.name.name,
             &hint,
-            Self::needed_column_indices(&tmeta, needed_col_names).as_deref(),
+            source.needed.as_deref(),
             self.options.meter.as_deref(),
             &mut |rowid, vals| {
                 self.charge_steps(1)?;
-                let row: &[SqlValue] = if slots == 0 {
+                let row: &[SqlValue] = if source.slots == 0 {
                     vals
                 } else {
                     with_rowid.clear();
                     with_rowid.extend_from_slice(vals);
                     let rid = rowid.map_or(SqlValue::Null, SqlValue::Int);
-                    with_rowid.extend(std::iter::repeat_n(rid, slots));
+                    with_rowid.extend(std::iter::repeat_n(rid, source.slots));
                     &with_rowid
                 };
                 let keep = match where_expr {
-                    Some(e) => self.keep_row(&rel, &mut compiled, e, row, outer_scopes, env)?,
+                    Some(e) => {
+                        self.keep_row(&source.rel, &mut compiled, e, row, outer_scopes, env)?
+                    }
                     None => true,
                 };
                 if keep {
-                    online.add(row)?;
+                    visit(row)
+                } else {
+                    Ok(true)
                 }
-                Ok(true)
             },
-        )?;
-        if online.groups.untouched && !validated {
-            validate()?;
-        }
-        let (rows, results) = online.finish()?;
-        Ok(Some((rel, expanded, rows, results)))
+        )
     }
 
     /// The aggregates in a query: in its results, `HAVING`, `ORDER BY` and in `more`.
@@ -1070,17 +1097,9 @@ impl<'p> Having<'p> {
     }
 }
 
-fn charge_steps(options: &QueryOptions, steps: u64) -> SqlResult<()> {
+pub(super) fn charge_steps(options: &QueryOptions, steps: u64) -> SqlResult<()> {
     if let Some(meter) = &options.meter {
         meter.charge_steps(steps)?;
-    }
-    Ok(())
-}
-
-/// Keys can be made up to have hashes that are close to each other.
-fn charge_looks(options: &QueryOptions, looked: u64) -> SqlResult<()> {
-    if looked > FREE_LOOKS {
-        charge_steps(options, looked - FREE_LOOKS)?;
     }
     Ok(())
 }

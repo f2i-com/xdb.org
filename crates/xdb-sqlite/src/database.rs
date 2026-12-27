@@ -1275,7 +1275,9 @@ impl RowCursor {
     /// `CellInfo` construction or `CursorCore::next()` overhead. Falls back cleanly per row
     /// for overflow payloads and columns past [`MAX_FAST_FIELDS`], and falls back to normal
     /// cursor stepping for `WITHOUT ROWID` tables. Both ways charge the same steps for a row.
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    ///
+    /// `visit` may take the values out of the row: all of `cids` are written again for the next.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn visit_sparse_range<E>(
         &mut self,
         buf: &mut [SqlValue],
@@ -1285,7 +1287,7 @@ impl RowCursor {
         meter: Option<&dyn Meter>,
         map_err: fn(SqliteError) -> E,
         map_limit: fn(xdb_core::ResourceLimitError) -> E,
-        visit: &mut dyn FnMut(Option<i64>, &[SqlValue]) -> Result<bool, E>,
+        mut visit: impl FnMut(Option<i64>, &mut [SqlValue]) -> Result<bool, E>,
     ) -> Result<(), E> {
         let positioned = if let Some(l) = lo {
             self.seek(l).map_err(map_err)? != SeekResult::Eof
