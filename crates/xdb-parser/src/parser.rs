@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use xdb_core::Meter;
 
 use crate::actions::{mvalues_append_in_place, run_action, SemVal};
+use literal_rows::LiteralRows;
 use crate::ast::{Expr, Name, SelectStmt, Span, Statement};
 use crate::errors::{ParseResult, SqlParseError, SqlParseErrorKind};
 use crate::lalr_tables::{ActionId, LalrTables, SQLITE_GRAMMAR, XDB_GRAMMAR};
@@ -66,6 +67,8 @@ pub struct ParsedAt {
     pub statement: Option<Statement>,
     pub end: usize,
 }
+
+mod literal_rows;
 
 const INIT_STACK_CAP: usize = 32;
 const MAX_POOLED_STACK_CAP: usize = 64;
@@ -131,6 +134,7 @@ pub struct Parser<'a> {
     pending_mem: u64,
     reserved_stack_mem: u64,
     reserved_ast_mem: u64,
+    literal_rows: LiteralRows,
 
     // Rule currently being reduced
     pub(crate) rs: isize,
@@ -243,6 +247,7 @@ impl<'a> Parser<'a> {
             pending_mem: 0,
             reserved_stack_mem: 0,
             reserved_ast_mem: 0,
+            literal_rows: LiteralRows::default(),
             rs: -1,
             re: -1,
             look_type: 0,
@@ -444,6 +449,12 @@ impl<'a> Parser<'a> {
             self.feed(kind, i, end);
             last = Some(kind);
             i = end;
+            if kind == tk::COMMA && self.at_next_row() {
+                if let Some(row_end) = self.literal_row(i) {
+                    last = Some(tk::RP);
+                    i = row_end;
+                }
+            }
             if let Some(err) = self.err.take() {
                 let _ = self.flush_meters();
                 return Err(err);
@@ -629,6 +640,7 @@ impl<'a> Parser<'a> {
         self.err = None;
         self.done = false;
         self.result = None;
+        self.literal_rows.reset();
         self.dirty = false;
     }
 
@@ -1094,6 +1106,9 @@ impl<'a> Parser<'a> {
         self.state[b] = act;
         self.st[b] = rs;
         self.en[b] = re;
+        if action == ActionId::MvaluesAppend {
+            self.literal_rows.after_row = Some(act);
+        }
         act
     }
 }

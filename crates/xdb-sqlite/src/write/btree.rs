@@ -2126,6 +2126,52 @@ fn table_split_leaf(
     Ok(replaced)
 }
 
+/// Add `cell` at `slot` of an interior page, with `new_pg` as the child to its right, without
+/// rebuilding the page. `false`, with nothing changed, if the gap between the cell pointers and
+/// the cells is too small.
+fn table_insert_interior_cell(
+    pager: &mut WritePager,
+    pgno: u32,
+    slot: usize,
+    cell: &TableInteriorCell,
+    new_pg: u32,
+) -> SqliteResult<bool> {
+    let raw = cell.encode();
+    let usable = pager.usable_size() as usize;
+    let hdr = if pgno == 1 { HEADER_SIZE } else { 0 };
+    let ptrs = hdr + 12;
+    let data = pager.read_page(pgno)?;
+    let n = usize::from(read_u16_be(data, hdr + 3));
+    let content = match usize::from(read_u16_be(data, hdr + 5)) {
+        0 => 65536,
+        at => at,
+    };
+    if data[hdr] != BtreePageType::TableInterior as u8
+        || slot > n
+        || content > usable
+        || ptrs + 2 * (n + 1) + raw.len() > content
+    {
+        return Ok(false);
+    }
+    // The pointer to the child that was split becomes the one to its new right half.
+    let after = match slot {
+        _ if slot == n => hdr + 8,
+        _ => usize::from(read_u16_be(data, ptrs + 2 * slot)),
+    };
+    if after + 4 > usable {
+        return Ok(false);
+    }
+    let buf = pager.write_page_mut(pgno)?;
+    buf[after..after + 4].copy_from_slice(&new_pg.to_be_bytes());
+    let pos = content - raw.len();
+    buf[pos..content].copy_from_slice(&raw);
+    buf.copy_within(ptrs + 2 * slot..ptrs + 2 * n, ptrs + 2 * slot + 2);
+    buf[ptrs + 2 * slot..ptrs + 2 * slot + 2].copy_from_slice(&(pos as u16).to_be_bytes());
+    buf[hdr + 3..hdr + 5].copy_from_slice(&(n as u16 + 1).to_be_bytes());
+    buf[hdr + 5..hdr + 7].copy_from_slice(&(pos as u16).to_be_bytes());
+    Ok(true)
+}
+
 fn table_insert_siblings_into_parent(
     pager: &mut WritePager,
     root_pgno: u32,
@@ -2134,6 +2180,15 @@ fn table_insert_siblings_into_parent(
     siblings: &[(i64, u32)],
 ) -> SqliteResult<()> {
     let (parent_pg, child_slot) = *path.last().expect("path non-empty");
+    if let [(key, new_pg)] = *siblings {
+        let cell = TableInteriorCell {
+            left_child: left_pg,
+            key,
+        };
+        if table_insert_interior_cell(pager, parent_pg, child_slot, &cell, new_pg)? {
+            return Ok(());
+        }
+    }
     let usable = pager.usable_size() as usize;
     let (mut cells, mut right_child) = {
         let data = pager.read_page(parent_pg)?;

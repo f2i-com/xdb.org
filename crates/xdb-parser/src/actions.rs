@@ -313,6 +313,13 @@ fn hex_value(c: u8) -> u8 {
     }
 }
 
+/// The bytes written in hexadecimal between the quotes of a blob literal.
+pub(crate) fn hex_bytes(hex: &[u8]) -> Vec<u8> {
+    hex.chunks_exact(2)
+        .map(|c| (hex_value(c[0]) << 4) | hex_value(c[1]))
+        .collect()
+}
+
 /// Output of [`dequote_number`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DequotedNumber {
@@ -1400,7 +1407,7 @@ fn build_generated_constraint(
     }))
 }
 
-fn variable_number(p: &mut Parser<'_>, z: &str, s: usize, e: usize) -> usize {
+pub(crate) fn variable_number(p: &mut Parser<'_>, z: &str, s: usize, e: usize) -> usize {
     let zb = z.as_bytes();
     let x = if zb.len() == 1 {
         p.n_var += 1;
@@ -3383,16 +3390,9 @@ fn run_action_cold(action: ActionId, p: &mut Parser<'_>, b: usize) -> SemVal {
                     separators: false,
                 }))
             } else {
-                let hex = &p.sql.as_bytes()[s + 2..e - 1];
-                let mut value = Vec::with_capacity(hex.len() >> 1);
-                let mut i = 0;
-                while i + 1 < hex.len() {
-                    value.push((hex_value(hex[i]) << 4) | hex_value(hex[i + 1]));
-                    i += 2;
-                }
                 SemVal::Expr(Expr::Blob(BlobLiteral {
                     span: Span::new(s, e),
-                    value,
+                    value: hex_bytes(&p.sql.as_bytes()[s + 2..e - 1]),
                 }))
             }
         }
