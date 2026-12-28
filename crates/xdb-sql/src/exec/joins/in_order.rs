@@ -29,8 +29,7 @@ struct BatchPlan {
     order: Vec<usize>,
     /// Conjuncts that involve a single leaf, by leaf.
     prefilters: Vec<Vec<usize>>,
-    first_filters: Vec<usize>,
-    steps: Vec<Step>,
+    steps: Steps,
     /// `WHERE` conjuncts that must not run early.
     last_filters: Vec<usize>,
     /// Leaves read as a whole. The others are looked up again for each batch.
@@ -91,7 +90,7 @@ impl JoinRun<'_, '_, '_, '_> {
             })
             .collect();
         let order = self.join_order(driver);
-        let (first_filters, steps) = self.plan_steps(&order);
+        let steps = self.plan_steps(&order);
         let last_filters = (0..self.conjs.len())
             .filter(|&ci| !self.conjs[ci].done && self.conjs[ci].on_of.is_none())
             .collect();
@@ -99,7 +98,6 @@ impl JoinRun<'_, '_, '_, '_> {
             driver,
             order,
             prefilters,
-            first_filters,
             steps,
             last_filters,
             fixed: fixed_before,
@@ -181,6 +179,7 @@ impl JoinRun<'_, '_, '_, '_> {
         for l in 0..n {
             if fixed_before & bit(l) == 0 {
                 self.rows[l] = Vec::new();
+                self.forget_rows(l);
             }
         }
         self.scanned = fixed_before;
@@ -311,7 +310,7 @@ impl JoinRun<'_, '_, '_, '_> {
             self.fetch_leaf(leaf, &hint, &plan.prefilters[leaf])?;
             fresh |= bit(leaf);
         }
-        for step in &mut plan.steps {
+        for step in &mut plan.steps.steps {
             let hashable = self.hashable_keys(&step.keys);
             if fresh & bit(step.leaf) != 0 || hashable != step.hashable {
                 step.table = None;
@@ -333,7 +332,6 @@ impl JoinRun<'_, '_, '_, '_> {
         let may_stop = in_from_order && plan.last_filters.is_empty();
         let tuples = self.run_steps(
             tuples,
-            &plan.first_filters,
             &mut plan.steps,
             if may_stop { want } else { usize::MAX },
         )?;
@@ -360,6 +358,7 @@ impl JoinRun<'_, '_, '_, '_> {
         }
         out.append(&mut self.materialize(&kept, plan.fixed)?);
         self.rows[driver].clear();
+        self.forget_rows(driver);
         Ok(())
     }
 }

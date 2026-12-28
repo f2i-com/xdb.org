@@ -390,12 +390,7 @@ impl QueryExec<'_> {
             let mut exprs = Vec::new();
             collect_and_conjuncts(clause, &mut exprs);
             for e in exprs {
-                let mut facts = ExprFacts {
-                    refs: Vec::new(),
-                    resolved: true,
-                    pure: true,
-                    simple: true,
-                };
+                let mut facts = ExprFacts::new(false);
                 walk_facts(self, &scope, e, n - 1, &mut facts);
                 if !facts.resolved || (on_of.is_some() && !facts.pure) {
                     return Ok(None);
@@ -410,6 +405,8 @@ impl QueryExec<'_> {
                     refs: facts.refs,
                     resolved: true,
                     pure: facts.pure,
+                    waits: false,
+                    known: Vec::new(),
                     edge: None,
                     done: false,
                 });
@@ -638,12 +635,7 @@ impl QueryExec<'_> {
         }
         // Without a value of the tables before it, it would find the same rows every time.
         let uses_join = |e: &Expr| {
-            let mut facts = ExprFacts {
-                refs: Vec::new(),
-                resolved: true,
-                pure: true,
-                simple: true,
-            };
+            let mut facts = ExprFacts::new(false);
             walk_facts(self, scope, e, scope.base.len() - 2, &mut facts);
             !facts.refs.is_empty()
         };

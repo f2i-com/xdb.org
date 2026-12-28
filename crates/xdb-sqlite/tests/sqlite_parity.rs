@@ -11963,3 +11963,125 @@ fn update_subqueries_find_rows_that_move() {
     }
     assert_eq!(run(&mut conn, "PRAGMA integrity_check"), "'ok'");
 }
+
+/// Conditions with subqueries, and others that may fail, are checked while tables are joined.
+#[test]
+fn subqueries_in_conditions_of_joins_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE a(id INTEGER PRIMARY KEY, g INT, x INT, j TEXT)"#,
+        r#"INSERT INTO a VALUES(1, 1, 10, '{"k":1}'), (2, 1, 20, '{"k":2}'), (3, 2, 30, 'no json'), (4, NULL, 40, NULL)"#,
+        r#"CREATE TABLE b(id INTEGER PRIMARY KEY, g INT, y INT)"#,
+        r#"INSERT INTO b VALUES(1, 1, 5), (2, 2, 6), (3, 3, 7), (4, 1, 8)"#,
+        r#"CREATE TABLE c(id INTEGER PRIMARY KEY, g INT, z INT)"#,
+        r#"INSERT INTO c VALUES(1, 1, 1), (2, 2, 2), (3, 2, 3)"#,
+        r#"CREATE TABLE q(k INT, v INT)"#,
+        r#"INSERT INTO q VALUES(10, 1), (30, 2), (5, 3), (7, NULL), (NULL, 1)"#,
+        r#"CREATE INDEX b_g ON b(g)"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT a.id, b.id, c.id FROM a, b, c WHERE EXISTS (SELECT 1 FROM q WHERE q.k = a.x) AND c.id < 2 AND b.y > 6"#,
+            r#"1,3,1; 1,4,1; 3,3,1; 3,4,1"#,
+        ),
+        (
+            r#"SELECT a.id, b.id FROM a, b WHERE NOT EXISTS (SELECT 1 FROM q WHERE q.k = b.y)"#,
+            r#"1,2; 1,4; 2,2; 2,4; 3,2; 3,4; 4,2; 4,4"#,
+        ),
+        (
+            r#"SELECT a.id, b.id FROM a, b WHERE EXISTS (SELECT 1 FROM q WHERE q.k = a.x AND q.v = b.g)"#,
+            r#"1,1; 1,4; 3,2"#,
+        ),
+        (
+            r#"SELECT a.id, b.id FROM a JOIN b ON EXISTS (SELECT 1 FROM q WHERE q.k = a.x AND q.v = b.g)"#,
+            r#"1,1; 1,4; 3,2"#,
+        ),
+        (
+            r#"SELECT a.id, b.id FROM a LEFT JOIN b ON b.g = a.g WHERE NOT EXISTS (SELECT 1 FROM q WHERE q.k = b.y)"#,
+            r#"1,4; 2,4; 3,2; 4,NULL"#,
+        ),
+        (
+            r#"SELECT a.id, b.id FROM a LEFT JOIN b ON b.g = a.g AND EXISTS (SELECT 1 FROM q WHERE q.k = b.y)"#,
+            r#"1,1; 2,1; 3,NULL; 4,NULL"#,
+        ),
+        (
+            r#"SELECT a.id, b.id, c.id FROM a LEFT JOIN b ON b.g = a.g LEFT JOIN c ON c.g = b.g WHERE (SELECT count(*) FROM q WHERE q.k = b.y OR q.v = c.z) = 1"#,
+            r#"3,2,2; 3,2,3"#,
+        ),
+        (
+            r#"SELECT a.id, b.id, c.id FROM a, b, c WHERE a.x < (SELECT sum(k) FROM q WHERE q.v = c.z) AND b.id = 1"#,
+            r#"1,1,2; 2,1,2"#,
+        ),
+        (
+            r#"SELECT a.id, b.id FROM a, b WHERE (a.g, b.g) IN (SELECT v, v FROM q)"#,
+            r#"1,1; 1,4; 2,1; 2,4; 3,2"#,
+        ),
+        (
+            r#"SELECT a.id, b.id FROM a, b WHERE a.x IN (SELECT k FROM q WHERE q.v = b.g)"#,
+            r#"1,1; 1,4; 3,2"#,
+        ),
+        (
+            r#"SELECT a.id, b.id FROM a, b WHERE a.x NOT IN (SELECT k FROM q WHERE q.v < b.g)"#,
+            r#"1,1; 1,4; 2,1; 2,4; 3,1; 3,4; 4,1; 4,4"#,
+        ),
+        (
+            r#"SELECT count(*), sum(c.z) FROM a, b, c WHERE (SELECT v FROM q WHERE q.k = a.x) = c.g"#,
+            r#"12,24"#,
+        ),
+        (
+            r#"SELECT a.id, b.id FROM a JOIN b USING (g) WHERE EXISTS (SELECT 1 FROM q WHERE q.v = g)"#,
+            r#"1,1; 1,4; 2,1; 2,4; 3,2"#,
+        ),
+        (
+            r#"SELECT a.id, b.id FROM a, b WHERE EXISTS (SELECT 1 FROM c WHERE c.g = b.g AND EXISTS (SELECT 1 FROM q WHERE q.k = a.x AND q.v = c.g))"#,
+            r#"1,1; 1,4; 3,2"#,
+        ),
+        (
+            r#"SELECT a.id, b.id FROM a, b WHERE EXISTS (SELECT 1 FROM q WHERE q.k = a.x) ORDER BY b.id DESC, a.id LIMIT 3"#,
+            r#"1,4; 3,4; 1,3"#,
+        ),
+        (
+            r#"SELECT a.id, b.id FROM a, b WHERE EXISTS (SELECT 1 FROM q WHERE v = 9)"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT a.id, b.id FROM a JOIN b ON b.id = a.id WHERE a.id <> 3 AND json_extract(a.j, '$.k') > 0"#,
+            r#"1,1; 2,2"#,
+        ),
+        (
+            r#"SELECT a.id, b.id FROM a JOIN b ON b.id = a.id WHERE json_extract(a.j, '$.k') > 0 AND EXISTS (SELECT 1 FROM q WHERE q.k = a.x)"#,
+            r#"error: malformed JSON"#,
+        ),
+        (
+            r#"SELECT a.id, (SELECT count(*) FROM b, c WHERE EXISTS (SELECT 1 FROM q WHERE q.v = b.g AND q.k = a.x)) FROM a"#,
+            r#"1,6; 2,0; 3,3; 4,0"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
+/// A condition that fails for a row fails the query only if the other conditions let the row
+/// through. (SQLite's plan decides which of them it looks at first.)
+#[test]
+fn conditions_do_not_fail_for_rows_that_are_not_joined() {
+    let mut conn = SqliteConnection::open_in_memory(ConnectionOptions::default()).unwrap();
+    for sql in [
+        "CREATE TABLE a(id INTEGER PRIMARY KEY, kind INT, j TEXT)",
+        r#"INSERT INTO a VALUES (1, 1, '{"k":1}'), (2, 2, 'no json'), (3, 1, '{"k":3}')"#,
+        "CREATE TABLE kinds(id INTEGER PRIMARY KEY, name TEXT)",
+        "INSERT INTO kinds VALUES (1, 'json'), (2, 'text')",
+        "CREATE TABLE c(k INT)",
+        "INSERT INTO c VALUES (1), (2), (3)",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let joined = "SELECT a.id, c.k FROM a, kinds, c
+        WHERE json_extract(a.j, '$.k') = c.k AND EXISTS (SELECT 1 FROM c x WHERE x.k = a.id)";
+    let only_json = format!("{joined} AND kinds.id = a.kind AND kinds.name = 'json'");
+    assert_eq!(run(&mut conn, &only_json), "1,1; 3,3");
+    let error = "error: malformed JSON";
+    assert_eq!(run(&mut conn, joined), error);
+    // `a.kind` rules the row out, though this comes after a table that both conditions are about.
+    let on = "SELECT a.id, c.k FROM c JOIN a ON a.id = c.k AND abs(a.kind) < 2
+        JOIN kinds ON json_extract(a.j, '$.k') = 3";
+    assert_eq!(run(&mut conn, on), "3,3; 3,3");
+}

@@ -16,11 +16,16 @@
 //! until enough rows have come out. `ORDER BY ... LIMIT` may do the same with a table that can be
 //! read in that order, see [`in_order`].
 //!
+//! A condition that may fail, or that has a subquery, waits: joining more tables may leave fewer rows
+//! to check. It waits until there would be more rows after the next table than before. Its result
+//! is kept for each row of a table if it depends on only one. Should it fail, everything starts
+//! again, and it is not checked before the join is complete.
+//!
 //! Dropping a table row early is sound because every predicate used for it rejects `NULL`: a row
 //! that fails the predicate cannot reach the result, and neither can the null-extended row that a
 //! `LEFT JOIN` would produce in its place.
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::sync::Arc;
 
 use super::planner::{
@@ -35,7 +40,7 @@ use super::{
     comparison_collation_name, estimate_row_bytes, eval_expr, expr_affinity, expr_collation, is_valid_schema_name, join_flag,
     resolve_direct_from_col, Affinity, BinaryOp, BuiltinCollation, Collation, CompareOp, EvalEnv,
     EvalScope, Expr, FromSource, LikeOperator, MemoryGuard, OperandCollation, OrderingTerm,
-    QueryExec, Relation, RowExpr, RowOrder, ScopeColumn, SelectCore,
+    QueryExec, Relation, RowExpr, RowOrder, ScopeColumn, SelectCore, SelectStmt,
     SqlError, SqlResult, SqlValue, TableScanHint, TextEncoding,
 };
 use crate::catalog::{IndexMeta, TableMeta};
@@ -53,6 +58,9 @@ const NULL_ROW: u32 = u32::MAX;
 const NIL: u32 = u32::MAX;
 /// Candidate pairs below which comparing directly beats building a hash table.
 const MIN_PAIRS_FOR_HASH: usize = 48;
+/// How many rows of another table there must be for each row to check a subquery for, if that is to
+/// be done before the other table is read.
+const MIN_ROWS_SPARED_PER_CHECK: u64 = 8;
 /// How many rows to expect at most for each value of several columns of an index.
 const MAX_ROWS_PER_LONG_KEY: u64 = 4;
 
@@ -256,16 +264,44 @@ struct Conj<'q, 'e> {
     resolved: bool,
     /// Cannot fail, has no side effects and contains no subquery, so it may run early.
     pure: bool,
+    /// Not `pure`, but gives the same each time, so that it may run once its leaves are joined.
+    waits: bool,
+    /// For a condition that `waits` and refers to one leaf at most: whether each row of it passes,
+    /// as far as that is known. The first is for the null-extended row.
+    known: Vec<Option<bool>>,
     edge: Option<Edge<'e>>,
     done: bool,
 }
 
+/// Conditions that are checked before the join is complete, though they may fail.
+#[derive(Default)]
+struct Early {
+    /// By number, those that did fail for a row, which may have no part in the result.
+    failing: Vec<usize>,
+    /// The next one.
+    failed: Cell<Option<usize>>,
+}
+
 struct ExprFacts {
+    /// Look at what subqueries refer to, instead of taking them to be not resolved.
+    in_subqueries: bool,
     refs: Vec<usize>,
     resolved: bool,
     pure: bool,
     /// Only column references, literals and operators: nothing that needs separate validation.
     simple: bool,
+}
+
+impl ExprFacts {
+    fn new(in_subqueries: bool) -> Self {
+        Self {
+            in_subqueries,
+            refs: Vec::new(),
+            resolved: true,
+            pure: true,
+            simple: true,
+        }
+    }
 }
 
 fn bit(leaf: usize) -> u64 {
@@ -498,6 +534,31 @@ fn walk_facts(exec: &QueryExec<'_>, scope: &JoinScope, e: &Expr, upto: usize, ou
                 walk_facts(exec, scope, &w.then, upto, out);
             }
         }
+        Expr::Vector { items, .. } if out.in_subqueries => {
+            out.pure = false;
+            out.simple = false;
+            for x in items {
+                walk_facts(exec, scope, x, upto, out);
+            }
+        }
+        Expr::Subquery { select, .. } | Expr::Exists { select, .. } => {
+            walk_subquery(exec, scope, select, upto, out);
+        }
+        Expr::InSelect {
+            operand, select, ..
+        } => {
+            walk_facts(exec, scope, operand, upto, out);
+            walk_subquery(exec, scope, select, upto, out);
+        }
+        Expr::InTable {
+            operand,
+            args: None,
+            ..
+        } if out.in_subqueries => {
+            out.pure = false;
+            out.simple = false;
+            walk_facts(exec, scope, operand, upto, out);
+        }
         Expr::Function(f) => {
             out.simple = false;
             let lower = f.name.name.to_ascii_lowercase();
@@ -518,6 +579,31 @@ fn walk_facts(exec: &QueryExec<'_>, scope: &JoinScope, e: &Expr, upto: usize, ou
             }
         }
         _ => opaque(out),
+    }
+}
+
+/// The columns a subquery refers to count as all those of their leaf.
+fn walk_subquery(
+    exec: &QueryExec<'_>,
+    scope: &JoinScope,
+    select: &SelectStmt,
+    upto: usize,
+    out: &mut ExprFacts,
+) {
+    out.pure = false;
+    out.simple = false;
+    if !out.in_subqueries {
+        out.resolved = false;
+        return;
+    }
+    let columns = |leaf: usize| scope.base[leaf]..scope.end_of(leaf);
+    let leaves: Vec<_> = (0..=upto)
+        .map(|leaf| EvalScope::simple(&scope.columns[columns(leaf)], &[]))
+        .collect();
+    let used = exec.scopes_used(select, &leaves);
+    for leaf in (0..=upto).filter(|&leaf| used & bit(leaf) != 0) {
+        let new = columns(leaf).filter(|i| !out.refs.contains(i)).collect::<Vec<_>>();
+        out.refs.extend(new);
     }
 }
 
@@ -708,6 +794,20 @@ struct Step {
     table: Option<RowHash>,
     /// `WHERE` conjuncts to apply to the joined tuples.
     filters: Vec<usize>,
+    /// Those that wait and can be checked from here on, except the ones in `residual`.
+    waiting: Vec<usize>,
+    /// Are there conditions in `residual` or `filters` that may fail, but do not wait? They must
+    /// not see a row that one that waits is going to reject.
+    may_fail: bool,
+}
+
+/// How to join the tables.
+struct Steps {
+    /// Conjuncts to apply to the rows of the first table.
+    first_filters: Vec<usize>,
+    /// Those that wait and need no other table.
+    first_waiting: Vec<usize>,
+    steps: Vec<Step>,
 }
 
 struct JoinRun<'r, 'q, 'x, 'e> {
@@ -724,6 +824,7 @@ struct JoinRun<'r, 'q, 'x, 'e> {
     scanned: u64,
     scratch: Vec<SqlValue>,
     mem: MemoryGuard<'r>,
+    early: Option<&'r Early>,
     /// Set if rows with equal `ORDER BY` keys have to come in another order than `FROM` order.
     ties: Option<in_order::TieOrder>,
 }
@@ -744,6 +845,38 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
     }
 
     fn eval_conj(&mut self, ci: usize, tuple: &[u32]) -> SqlResult<bool> {
+        if !self.conjs[ci].waits {
+            return self.eval_conj_now(ci, tuple);
+        }
+        let mask = self.conjs[ci].mask;
+        let place = match mask.count_ones() {
+            0 => Some(0),
+            1 => {
+                let row = tuple[mask.trailing_zeros() as usize];
+                Some(if row == NULL_ROW { 0 } else { row as usize + 1 })
+            }
+            _ => None,
+        };
+        if let Some(Some(passes)) = place.and_then(|p| self.conjs[ci].known.get(p)) {
+            return Ok(*passes);
+        }
+        let result = self.eval_conj_now(ci, tuple);
+        if let (Err(e), Some(early)) = (&result, self.early) {
+            let is_limit = matches!(e, SqlError::ResourceLimit(_));
+            early.failed.set((!is_limit).then_some(ci));
+        }
+        let passes = result?;
+        if let Some(p) = place {
+            let known = &mut self.conjs[ci].known;
+            if known.len() <= p {
+                known.resize(p + 1, None);
+            }
+            known[p] = Some(passes);
+        }
+        Ok(passes)
+    }
+
+    fn eval_conj_now(&mut self, ci: usize, tuple: &[u32]) -> SqlResult<bool> {
         let c = &self.conjs[ci];
         let Some(expr) = c.expr else {
             return Ok(true);
@@ -1080,7 +1213,51 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
 
     fn read_leaf(&mut self, leaf: usize, hint: &TableScanHint) -> SqlResult<()> {
         let prefilters = self.claim_prefilters(leaf);
-        self.fetch_leaf(leaf, hint, &prefilters)
+        self.fetch_leaf(leaf, hint, &prefilters)?;
+        if self.may_narrow_others(leaf) {
+            let ready: Vec<usize> = (0..self.conjs.len())
+                .filter(|&ci| {
+                    let c = &self.conjs[ci];
+                    c.waits && !c.done && c.mask == bit(leaf) && self.is_filter(c)
+                })
+                .collect();
+            for &ci in &ready {
+                self.conjs[ci].done = true;
+            }
+            self.prefilter(leaf, &ready)?;
+            self.forget_rows(leaf);
+        }
+        Ok(())
+    }
+
+    /// Is there a much larger table to read, of which fewer rows are needed if `leaf` has fewer?
+    fn may_narrow_others(&self, leaf: usize) -> bool {
+        let rows = self.rows[leaf].len() as u64;
+        rows > 0
+            && !self.parts[leaf].left_join
+            && self.conjs.iter().any(|c| {
+                let other = c.mask & !bit(leaf);
+                c.edge.is_some()
+                    && c.mask & bit(leaf) != 0
+                    && other.count_ones() == 1
+                    && other & self.scanned == 0
+                    && {
+                        let other = other.trailing_zeros() as usize;
+                        let table = self.tables[other].as_ref();
+                        self.may_narrow(c, other)
+                            && (table.and_then(|t| t.estimated_rows))
+                                .is_some_and(|n| n / MIN_ROWS_SPARED_PER_CHECK >= rows)
+                    }
+            })
+    }
+
+    /// The rows of `leaf` are others now.
+    fn forget_rows(&mut self, leaf: usize) {
+        for c in &mut self.conjs {
+            if c.mask == bit(leaf) {
+                c.known.clear();
+            }
+        }
     }
 
     fn fetch_leaf(
@@ -1099,6 +1276,7 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
             )?;
         }
         self.scanned |= bit(leaf);
+        self.forget_rows(leaf);
         self.prefilter(leaf, prefilters)?;
         self.compute_keys(leaf)
     }
@@ -1250,7 +1428,7 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
                 if left_join {
                     c.on_of == Some(leaf)
                 } else {
-                    self.is_filter(c) && (c.on_of.is_some() || c.pure)
+                    self.is_filter(c) && !c.waits && (c.on_of.is_some() || c.pure)
                 }
             })
             .collect()
@@ -1263,7 +1441,21 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
             .filter(|&ci| {
                 let c = &self.conjs[ci];
                 let waited = |j| joined & bit(j) != 0 && self.is_filter(c);
-                !c.done && c.mask & !joined == 0 && c.on_of.map_or(c.pure, waited)
+                !c.done && !c.waits && c.mask & !joined == 0 && c.on_of.map_or(c.pure, waited)
+            })
+            .collect();
+        for &ci in &ready {
+            self.conjs[ci].done = true;
+        }
+        ready
+    }
+
+    /// Claim the conditions that wait for some of the leaves in `joined`, but no other.
+    fn claim_waiting(&mut self, joined: u64) -> Vec<usize> {
+        let ready: Vec<usize> = (0..self.conjs.len())
+            .filter(|&ci| {
+                let c = &self.conjs[ci];
+                c.waits && !c.done && c.mask & !joined == 0 && self.is_filter(c)
             })
             .collect();
         for &ci in &ready {
@@ -1273,9 +1465,10 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
     }
 
     /// Assign every conjunct to the earliest step that can check it.
-    fn plan_steps(&mut self, order: &[usize]) -> (Vec<usize>, Vec<Step>) {
+    fn plan_steps(&mut self, order: &[usize]) -> Steps {
         let mut joined = bit(order[0]);
         let first_filters = self.claim_filters(joined);
+        let first_waiting = self.claim_waiting(joined);
         let mut steps = Vec::with_capacity(order.len() - 1);
         for &leaf in &order[1..] {
             let mut keys = Vec::new();
@@ -1293,17 +1486,37 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
                 self.conjs[ci].done = true;
             }
             joined |= bit(leaf);
+            let left_join = self.parts[leaf].left_join;
+            let filters = self.claim_filters(joined);
+            let may_fail = |ci: &usize| !self.conjs[*ci].pure && !self.conjs[*ci].waits;
+            let (last, mut residual): (Vec<_>, Vec<_>) = residual.into_iter().partition(may_fail);
+            let now = !last.is_empty();
+            let may_fail = now || filters.iter().any(may_fail);
+            // Every row of the table is going to be in some tuple if there is no key.
+            let (is_last, is_product) = (steps.len() + 2 == order.len(), keys.is_empty());
+            let (own, waiting) = self.claim_waiting(joined).into_iter().partition(|&ci| {
+                let is_of_leaf = self.conjs[ci].mask == bit(leaf);
+                !left_join && (now || is_last || (is_product && is_of_leaf))
+            });
+            residual.extend::<Vec<_>>(own);
+            residual.extend(last);
             steps.push(Step {
                 leaf,
-                left_join: self.parts[leaf].left_join,
+                left_join,
                 hashable: self.hashable_keys(&keys),
                 keys,
                 residual,
                 table: None,
-                filters: self.claim_filters(joined),
+                filters,
+                waiting,
+                may_fail,
             });
         }
-        (first_filters, steps)
+        Steps {
+            first_filters,
+            first_waiting,
+            steps,
+        }
     }
 
     fn hashable_keys(&self, keys: &[KeyCols]) -> Vec<KeyCols> {
@@ -1323,7 +1536,7 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
         let n = self.leaf_count();
         let order = self.join_order(0);
         let in_order = order.iter().enumerate().all(|(i, &l)| i == l);
-        let (first_filters, mut steps) = self.plan_steps(&order);
+        let mut steps = self.plan_steps(&order);
         let cap = row_cap
             .filter(|_| in_order && self.where_enforced())
             .unwrap_or(usize::MAX);
@@ -1339,7 +1552,7 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
                 t[first] = (start + i) as u32;
             }
             let want = cap - out.len() / n;
-            let tuples = self.run_steps(tuples, &first_filters, &mut steps, want)?;
+            let tuples = self.run_steps(tuples, &mut steps, want)?;
             if out.is_empty() {
                 out = tuples;
             } else {
@@ -1362,23 +1575,54 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
     fn run_steps(
         &mut self,
         mut tuples: Vec<u32>,
-        first_filters: &[usize],
-        steps: &mut [Step],
+        Steps {
+            first_filters,
+            first_waiting,
+            steps,
+        }: &mut Steps,
         want: usize,
     ) -> SqlResult<Vec<u32>> {
         self.filter_tuples(&mut tuples, first_filters)?;
+        let mut waiting = first_waiting.clone();
         let last = steps.len() - 1;
         for (i, step) in steps.iter_mut().enumerate() {
+            let mut joined = None;
+            if step.may_fail {
+                self.filter_tuples(&mut tuples, &waiting)?;
+                waiting.clear();
+            }
+            if !waiting.is_empty() {
+                let more = tuples.len() / self.leaf_count() + 1;
+                let fewer = self.join_step(step, &tuples, more)?;
+                if fewer.len() / self.leaf_count() < more {
+                    joined = Some(fewer);
+                } else {
+                    self.filter_tuples(&mut tuples, &waiting)?;
+                    waiting.clear();
+                }
+            }
+            let is_filtered = [&step.filters, &step.waiting, &waiting]
+                .iter()
+                .any(|f| !f.is_empty());
             // Only the final step may stop early, and only if nothing filters its output.
-            let want = if i == last && step.filters.is_empty() {
+            let want = if i == last && !is_filtered {
                 want
             } else {
                 usize::MAX
             };
-            tuples = self.join_step(step, &tuples, want)?;
+            tuples = match joined {
+                Some(joined) => joined,
+                None => self.join_step(step, &tuples, want)?,
+            };
             self.mem.reserve((tuples.len() as u64).saturating_mul(4))?;
+            waiting.extend_from_slice(&step.waiting);
+            if step.may_fail {
+                self.filter_tuples(&mut tuples, &waiting)?;
+                waiting.clear();
+            }
             self.filter_tuples(&mut tuples, &step.filters)?;
         }
+        self.filter_tuples(&mut tuples, &waiting)?;
         Ok(tuples)
     }
 
@@ -1540,6 +1784,50 @@ impl QueryExec<'_> {
         if !matches!(source, FromSource::Join { .. }) {
             return Ok(None);
         }
+        let plan = |early: Option<&Early>| {
+            self.planned_join(
+                source,
+                where_expr,
+                names_complete,
+                needed_col_names,
+                outer_scopes,
+                env,
+                row_cap,
+                ordered_cap,
+                apart,
+                depth,
+                early,
+            )
+        };
+        if !names_complete || self.validate_only {
+            return plan(None);
+        }
+        let mut early = Early::default();
+        loop {
+            let result = plan(Some(&early));
+            match early.failed.take() {
+                Some(failed) if result.is_err() => early.failing.push(failed),
+                _ => return result,
+            }
+        }
+    }
+
+    /// See [`Self::try_planned_join`].
+    #[allow(clippy::too_many_arguments)]
+    fn planned_join(
+        &self,
+        source: &FromSource,
+        where_expr: Option<&Expr>,
+        names_complete: bool,
+        needed_col_names: Option<&[&str]>,
+        outer_scopes: &[EvalScope<'_>],
+        env: &EvalEnv<'_>,
+        row_cap: Option<usize>,
+        ordered_cap: Option<(&SelectCore, &[OrderingTerm], usize)>,
+        apart: bool,
+        depth: usize,
+        early: Option<&Early>,
+    ) -> SqlResult<Option<PlannedJoin>> {
         let mut parts = Vec::new();
         if !flatten_left_deep(source, &mut parts) || !(2..=63).contains(&parts.len()) {
             return Ok(None);
@@ -1642,6 +1930,8 @@ impl QueryExec<'_> {
                 refs: vec![l, r],
                 resolved: true,
                 pure: true,
+                waits: false,
+                known: Vec::new(),
                 edge: Some(make_edge(EdgeSide::column(&scope, l), EdgeSide::column(&scope, r), env)?),
                 done: false,
             });
@@ -1664,12 +1954,8 @@ impl QueryExec<'_> {
             collect_and_conjuncts(clause, &mut exprs);
             let mut simple = true;
             for e in exprs {
-                let mut facts = ExprFacts {
-                    refs: Vec::new(),
-                    resolved: true,
-                    pure: true,
-                    simple: true,
-                };
+                let may_wait = early.is_some_and(|early| !early.failing.contains(&conjs.len()));
+                let mut facts = ExprFacts::new(may_wait);
                 walk_facts(self, &scope, e, upto, &mut facts);
                 simple &= facts.simple;
                 let mut mask = facts
@@ -1706,6 +1992,12 @@ impl QueryExec<'_> {
                     refs: facts.refs,
                     resolved: facts.resolved,
                     pure: facts.pure,
+                    waits: may_wait
+                        && facts.resolved
+                        && !facts.pure
+                        && edge.is_none()
+                        && self.is_deterministic_expr(e),
+                    known: Vec::new(),
                     edge,
                     done: false,
                 });
@@ -1750,6 +2042,7 @@ impl QueryExec<'_> {
                 scanned: 0,
                 scratch: vec![SqlValue::Null; scope.width()],
                 mem: self.make_mem_guard(),
+                early,
                 ties: None,
             };
             let rows_in_order = match &first_rows {
@@ -1815,12 +2108,7 @@ impl QueryExec<'_> {
         outer_scopes: &[EvalScope<'_>],
     ) -> bool {
         let all = scope.base.len() - 2;
-        let mut facts = ExprFacts {
-            refs: Vec::new(),
-            resolved: true,
-            pure: true,
-            simple: true,
-        };
+        let mut facts = ExprFacts::new(false);
         if j < all {
             walk_facts(self, scope, on, j, &mut facts);
         }
@@ -2170,12 +2458,7 @@ impl QueryExec<'_> {
                     _ => None,
                 };
             }
-            let mut facts = ExprFacts {
-                refs: Vec::new(),
-                resolved: true,
-                pure: true,
-                simple: true,
-            };
+            let mut facts = ExprFacts::new(false);
             walk_facts(self, scope, e, upto, &mut facts);
             let leaf = scope.leaf_of[*facts.refs.first()?];
             let single = facts.refs.iter().all(|&i| scope.leaf_of[i] == leaf);

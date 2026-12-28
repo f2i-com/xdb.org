@@ -3,6 +3,7 @@
 //! One that does not is run once, whatever is in it: all rows get the same `(SELECT random())`, and
 //! an `UPDATE` does not change what `(SELECT sum(x) FROM t)` is for the rows to come.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 
 use xdb_parser::{
@@ -39,10 +40,23 @@ struct Level<'l, 'a> {
 }
 
 /// The rows that a subquery may depend on.
-struct Outer<'o>(&'o [EvalScope<'o>]);
+struct Outer<'o> {
+    scopes: &'o [EvalScope<'o>],
+    /// If all of the subquery is to be looked at: a bit for each scope that it refers to.
+    used: Option<Cell<u64>>,
+}
 
-impl Outer<'_> {
+impl<'o> Outer<'o> {
+    /// The columns of `scopes`, up to the first one that is used.
+    fn any_of(scopes: &'o [EvalScope<'o>]) -> Self {
+        Self { scopes, used: None }
+    }
+
     fn has(&self, c: &ColumnRef) -> bool {
+        self.scopes.iter().any(|scope| Self::is_in(scope, c))
+    }
+
+    fn is_in(scope: &EvalScope<'_>, c: &ColumnRef) -> bool {
         let is_meant = |column: &ScopeColumn| {
             column.is_named(&c.column.name)
                 && c.table.as_ref().is_none_or(|t| {
@@ -50,19 +64,30 @@ impl Outer<'_> {
                     table.is_some_and(|table| table.eq_ignore_ascii_case(&t.name))
                 })
         };
-        self.0.iter().any(|scope| {
-            let mut aliases = scope.aliases.unwrap_or_default().iter();
-            scope.columns.iter().any(is_meant)
-                || c.table.is_none()
-                    && aliases.any(|(alias, ..)| alias.eq_ignore_ascii_case(&c.column.name))
-        })
+        let mut aliases = scope.aliases.unwrap_or_default().iter();
+        scope.columns.iter().any(is_meant)
+            || c.table.is_none()
+                && aliases.any(|(alias, ..)| alias.eq_ignore_ascii_case(&c.column.name))
     }
 
-    /// Is `c`, used at `level`, one of these columns?
-    fn is_meant_by<'a>(&self, c: &ColumnRef, mut level: Option<&Level<'_, 'a>>) -> bool {
-        if !self.has(c) {
+    /// Is `c`, used at `level`, one of these columns, and is that enough to know?
+    fn is_meant_by<'a>(&self, c: &ColumnRef, level: Option<&Level<'_, 'a>>) -> bool {
+        if !self.has(c) || !Self::reaches_out(c, level) {
             return false;
         }
+        let Some(used) = &self.used else {
+            return true;
+        };
+        for (i, scope) in self.scopes.iter().enumerate() {
+            if Self::is_in(scope, c) {
+                used.set(used.get() | 1 << i);
+            }
+        }
+        false
+    }
+
+    /// Does `c`, used at `level`, mean something outside of the subquery?
+    fn reaches_out<'a>(c: &ColumnRef, mut level: Option<&Level<'_, 'a>>) -> bool {
         let name = c.column.name.as_str();
         while let Some(l) = level {
             let table = c.table.as_ref().map(|t| t.name.as_str());
@@ -232,7 +257,18 @@ impl Outer<'_> {
 impl QueryExec<'_> {
     /// Does `select` refer to a column of `outer`? Also true where that is hard to tell.
     pub(super) fn is_correlated(&self, select: &SelectStmt, outer: &[EvalScope<'_>]) -> bool {
-        !outer.is_empty() && Outer(outer).used_in_select(self, select, None)
+        !outer.is_empty() && Outer::any_of(outer).used_in_select(self, select, None)
+    }
+
+    /// Which of up to 64 `scopes` does `select` refer to? Those where that is hard to tell are
+    /// among them. A bit for each.
+    pub(super) fn scopes_used(&self, select: &SelectStmt, scopes: &[EvalScope<'_>]) -> u64 {
+        let outer = Outer {
+            scopes,
+            used: Some(Cell::new(0)),
+        };
+        outer.used_in_select(self, select, None);
+        outer.used.map_or(0, Cell::into_inner)
     }
 
     /// Does `select` give the same every time as long as the database does not change?
