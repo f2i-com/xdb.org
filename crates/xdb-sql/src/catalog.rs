@@ -121,6 +121,12 @@ pub enum TableScanHint {
         index_name: String,
         values: Vec<SqlValue>,
     },
+    /// The leading key columns of an index equal any of these lists of values, which all have the
+    /// same length (`(a, b) IN (VALUES (?, ?), ...)`).
+    IndexInKeys {
+        index_name: String,
+        keys: Vec<Vec<SqlValue>>,
+    },
     /// No row can match (`col = NULL`).
     Empty,
     /// Rows found by any of several point lookups (`a = ? OR b = ?`), without duplicates and in

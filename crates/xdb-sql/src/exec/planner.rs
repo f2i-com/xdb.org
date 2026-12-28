@@ -73,6 +73,9 @@ struct Term<'q> {
     conj: usize,
 }
 
+/// Comparisons of columns with constants.
+pub(super) struct Constants<'q>(Vec<Term<'q>>);
+
 /// A lookup that is the same for every run of a correlated subquery but for the values.
 pub(super) struct FixedSeek {
     pub hint: TableScanHint,
@@ -112,6 +115,7 @@ pub(super) fn hint_rank(hint: &TableScanHint) -> u8 {
         | TableScanHint::IndexEq { .. }
         | TableScanHint::IndexEqRange { .. }
         | TableScanHint::IndexIn { .. }
+        | TableScanHint::IndexInKeys { .. }
         | TableScanHint::Union { .. } => 0,
         TableScanHint::RowidRange {
             low: Bound::Included(a),
@@ -173,6 +177,18 @@ pub(super) fn rowid_equal_to(v: &SqlValue) -> Option<i64> {
         },
         SqlValue::Null | SqlValue::Blob(_) => None,
     }
+}
+
+pub(super) fn sort_dedup_keys(keys: &mut Vec<Vec<SqlValue>>, collations: &[Option<&Collation>]) {
+    let compare = |a: &Vec<SqlValue>, b: &Vec<SqlValue>| {
+        let columns = a.iter().zip(b).zip(collations);
+        columns
+            .map(|((a, b), c)| mem_compare(a, b, *c))
+            .find(|o| *o != Ordering::Equal)
+            .unwrap_or(Ordering::Equal)
+    };
+    keys.sort_by(compare);
+    keys.dedup_by(|a, b| compare(a, b) == Ordering::Equal);
 }
 
 pub(super) fn sort_dedup_values(vals: &mut Vec<SqlValue>, coll: Option<&Collation>) {
@@ -549,6 +565,23 @@ impl SeekTarget<'_> {
         }
     }
 
+    /// The constant that key column `kpos` of `idx` has to be equal to, ready to be looked up.
+    pub(super) fn constant_key(
+        &self,
+        constants: &Constants<'_>,
+        idx: &IndexMeta,
+        kpos: usize,
+    ) -> Option<SqlValue> {
+        let cid = idx.key_columns[kpos]?;
+        constants.0.iter().find_map(|t| match &t.kind {
+            TermKind::Eq(v) if t.col == SeekCol::Column(cid) && !v.value.is_null() => {
+                let aff = self.index_accepts(idx, kpos, cid, v)?;
+                Some(coerce_seek_value(v.value.clone(), aff))
+            }
+            _ => None,
+        })
+    }
+
     /// Is it the rowid or the first column of an index?
     fn leads(&self, col: SeekCol) -> bool {
         self.is_rowid(col)
@@ -565,7 +598,8 @@ impl SeekTarget<'_> {
         rhs: &CachedSelect<'_>,
         env: &EvalEnv<'_>,
     ) -> Option<TableScanHint> {
-        let mut hints = Vec::new();
+        let mut index = None;
+        let mut keys = Vec::new();
         let mut rowids = Vec::new();
         for row in &rhs.rows {
             if row.iter().any(SqlValue::is_null) {
@@ -592,7 +626,15 @@ impl SeekTarget<'_> {
             let of_rowid = columns.iter().position(|c| c.is_some_and(|c| self.is_rowid(c)));
             match of_rowid {
                 Some(i) => rowids.extend(rowid_equal_to(&row[i])),
-                None => hints.push(self.index_eq_hint(&terms, env)?),
+                None => {
+                    let TableScanHint::IndexEq { index_name, values } =
+                        self.index_eq_hint(&terms, env)?
+                    else {
+                        return None;
+                    };
+                    index = Some(index_name);
+                    keys.push(values);
+                }
             }
         }
         if !rowids.is_empty() {
@@ -600,10 +642,9 @@ impl SeekTarget<'_> {
             rowids.dedup();
             return Some(TableScanHint::RowidIn { values: rowids });
         }
-        Some(match hints.len() {
-            0 => TableScanHint::Empty,
-            1 => hints.remove(0),
-            _ => TableScanHint::Union { hints },
+        Some(match index {
+            Some(index_name) => TableScanHint::IndexInKeys { index_name, keys },
+            None => TableScanHint::Empty,
         })
     }
 
@@ -1004,6 +1045,18 @@ impl QueryExec<'_> {
         env: &EvalEnv<'_>,
     ) -> Option<Vec<Term<'q>>> {
         self.seek_terms(target, conjs, outer_scopes, env, false)
+    }
+
+    /// The comparisons with constants among `conjs`; none if one of them can never be true.
+    pub(super) fn constants<'q>(
+        &self,
+        target: &SeekTarget<'_>,
+        conjs: &[TaggedConj<'q>],
+        outer_scopes: &[EvalScope<'_>],
+        env: &EvalEnv<'_>,
+    ) -> Constants<'q> {
+        let terms = self.collect_seek_terms(target, conjs, outer_scopes, env);
+        Constants(terms.unwrap_or_default())
     }
 
     /// With `any_value` the values do not matter: those that are NULL now may be others later.

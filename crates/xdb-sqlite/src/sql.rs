@@ -413,6 +413,7 @@ impl<'a> SqliteSqlCatalog<'a> {
             TableScanHint::IndexEq { .. }
             | TableScanHint::IndexEqRange { .. }
             | TableScanHint::IndexIn { .. }
+            | TableScanHint::IndexInKeys { .. }
             | TableScanHint::IndexRange { .. }
                 if !has_rowid =>
             {
@@ -465,8 +466,17 @@ impl<'a> SqliteSqlCatalog<'a> {
                 }
             }
             TableScanHint::IndexIn { index_name, values } if has_rowid => {
+                let keys = values.iter().map(std::slice::from_ref);
                 if let Some(rows) =
-                    self.try_index_in_scan(reader, index_name, values, stored_cids, shape, meter)?
+                    self.try_index_in_scan(reader, index_name, keys, stored_cids, shape, meter)?
+                {
+                    return Ok(rows);
+                }
+            }
+            TableScanHint::IndexInKeys { index_name, keys } if has_rowid => {
+                let keys = keys.iter().map(Vec::as_slice);
+                if let Some(rows) =
+                    self.try_index_in_scan(reader, index_name, keys, stored_cids, shape, meter)?
                 {
                     return Ok(rows);
                 }
@@ -1156,16 +1166,17 @@ impl<'a> SqliteSqlCatalog<'a> {
         Ok(true)
     }
 
-    fn try_index_in_scan(
+    /// Rows whose leading index columns equal any of `keys`.
+    fn try_index_in_scan<'k>(
         &self,
         reader: &TableReader,
         index_name: &str,
-        values: &[SqlValue],
+        keys: impl ExactSizeIterator<Item = &'k [SqlValue]>,
         scan_opts: &[usize],
         shape: RowShape<'_>,
         meter: Option<&dyn Meter>,
     ) -> SqlResult<Option<RawRowList>> {
-        if values.is_empty() {
+        if keys.len() == 0 {
             return Ok(Some(Vec::new()));
         }
         let Ok(idx_reader) = self.db.index(index_name) else {
@@ -1180,11 +1191,16 @@ impl<'a> SqliteSqlCatalog<'a> {
         };
         let binary_fallback = (key_info.encoding != TextEncoding::Utf8)
             .then(|| Collation::builtin(BuiltinCollation::Binary, key_info.encoding));
-        let lead_coll = key_info
-            .collations
-            .first()
-            .and_then(|c| c.as_ref())
-            .or(binary_fallback.as_ref());
+        let equals = |icur: &mut crate::database::IndexEntryCursor, key: &[SqlValue]| -> SqlResult<bool> {
+            for (k, want) in key.iter().enumerate() {
+                let got = icur.value(k).map_err(map_sqlite_err)?;
+                let collation = key_info.collations[k].as_ref().or(binary_fallback.as_ref());
+                if mem_compare(&got, want, collation) != Ordering::Equal {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
         let mut icur = idx_reader.cursor().map_err(map_sqlite_err)?;
         let width = icur.width();
         if width < 2 {
@@ -1196,9 +1212,11 @@ impl<'a> SqliteSqlCatalog<'a> {
         let mut seen_rowids = HashSet::new();
         let mut mem = ScanMemGuard::new(meter);
 
-        for target in values {
-            let Ok(mut sk) = SearchKey::new(key_info.clone(), std::slice::from_ref(target), 1)
-            else {
+        for key in keys {
+            if key.is_empty() || key.len() > idx_info.key_count {
+                return Ok(None);
+            }
+            let Ok(mut sk) = SearchKey::new(key_info.clone(), key, 1) else {
                 return Ok(None);
             };
             if !icur.seek_key(&mut sk, SeekOp::Ge).map_err(map_sqlite_err)? {
@@ -1208,8 +1226,7 @@ impl<'a> SqliteSqlCatalog<'a> {
                 if let Some(m) = meter {
                     m.charge_steps(1)?;
                 }
-                let k0 = icur.value(0).map_err(map_sqlite_err)?;
-                if mem_compare(&k0, target, lead_coll) != Ordering::Equal {
+                if !equals(&mut icur, key)? {
                     break;
                 }
                 let rid_val = icur.value(rid_col).map_err(map_sqlite_err)?;

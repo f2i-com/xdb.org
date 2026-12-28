@@ -6735,6 +6735,119 @@ fn row_values_in_subqueries_match_sqlite() {
     check(&setup, &cases, None);
 }
 
+/// Joins that know several columns of an index of the inner table look up whole keys.
+#[test]
+fn joins_on_several_key_columns_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE room(id INTEGER PRIMARY KEY, name TEXT)"#,
+        r#"CREATE TABLE member(room INT, usr INT, role TEXT, PRIMARY KEY(room, usr))"#,
+        r#"CREATE TABLE react(msg INT, usr INT, emoji TEXT, PRIMARY KEY(msg, usr, emoji)) WITHOUT ROWID"#,
+        r#"CREATE TABLE msg(id INTEGER PRIMARY KEY, room INT, usr INT, body TEXT)"#,
+        r#"CREATE TABLE tag(a TEXT, b TEXT COLLATE NOCASE, c REAL, v INT)"#,
+        r#"CREATE TABLE pick(a, b, c, w INT)"#,
+        r#"INSERT INTO room WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 12) SELECT i, 'room ' || i FROM c"#,
+        r#"INSERT INTO member WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 600) SELECT i % 20 + 1, i / 20, 'r' || (i % 3) FROM c"#,
+        r#"INSERT INTO msg WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 40) SELECT i, i % 15 + 1, i % 9 + 1, 'm' || i FROM c"#,
+        r#"INSERT INTO react WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 500) SELECT i % 50 + 1, i % 10 + 1, 'e' || (i / 50) FROM c"#,
+        r#"INSERT INTO tag WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 400) SELECT i % 25, CASE i % 3 WHEN 0 THEN 'K' ELSE 'k' END || (i % 7), i % 5, i FROM c"#,
+        r#"INSERT INTO tag VALUES (NULL, 'k1', 1, 901), ('3', NULL, 1, 902)"#,
+        r#"INSERT INTO pick VALUES (3, 'K3', 3, 1), ('3', 'k3', 3.0, 2), (4, 'k4', '4', 3), (NULL, 'k1', 1, 4), (3, NULL, 1, 5), (3, 'k3', 3, 6), (x'33', 'k3', 3, 7)"#,
+        r#"CREATE INDEX tag_abc ON tag(a, b, c)"#,
+        r#"CREATE INDEX tag_ba ON tag(b DESC, a)"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT r.id, m.role FROM room r JOIN member m ON m.room = r.id AND m.usr = 7 ORDER BY 1"#,
+            r#"1,'r2'; 2,'r0'; 3,'r1'; 4,'r2'; 5,'r0'; 6,'r1'; 7,'r2'; 8,'r0'; 9,'r1'; 10,'r2'; 11,'r0'; 12,'r1'"#,
+        ),
+        (
+            r#"SELECT r.id, m.role FROM room r LEFT JOIN member m ON m.room = r.id AND m.usr = 30 ORDER BY 1"#,
+            r#"1,'r0'; 2,NULL; 3,NULL; 4,NULL; 5,NULL; 6,NULL; 7,NULL; 8,NULL; 9,NULL; 10,NULL; 11,NULL; 12,NULL"#,
+        ),
+        (
+            r#"SELECT r.id, m.role FROM room r LEFT JOIN member m ON m.room = r.id AND m.usr = '7' ORDER BY 1"#,
+            r#"1,'r2'; 2,'r0'; 3,'r1'; 4,'r2'; 5,'r0'; 6,'r1'; 7,'r2'; 8,'r0'; 9,'r1'; 10,'r2'; 11,'r0'; 12,'r1'"#,
+        ),
+        (
+            r#"SELECT r.id, m.role FROM room r JOIN member m ON m.room = r.id AND m.usr = NULL"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT g.id, m.role FROM msg g JOIN member m ON m.room = g.room AND m.usr = g.usr ORDER BY 1"#,
+            r#"1,'r2'; 2,'r2'; 3,'r2'; 4,'r2'; 5,'r2'; 6,'r2'; 7,'r2'; 8,'r2'; 9,'r2'; 10,'r2'; 11,'r2'; 12,'r2'; 13,'r2'; 14,'r2'; 15,'r2'; 16,'r2'; 17,'r2'; 18,'r2'; 19,'r2'; 20,'r2'; 21,'r2'; 22,'r2'; 23,'r2'; 24,'r2'; 25,'r2'; 26,'r2'; 27,'r2'; 28,'r2'; 29,'r2'; 30,'r2'; 31,'r2'; 32,'r2'; 33,'r2'; 34,'r2'; 35,'r2'; 36,'r2'; 37,'r2'; 38,'r2'; 39,'r2'; 40,'r2'"#,
+        ),
+        (
+            r#"SELECT g.id, m.role FROM msg g LEFT JOIN member m ON m.usr = g.usr AND m.room = g.room WHERE g.id < 12 ORDER BY 1"#,
+            r#"1,'r2'; 2,'r2'; 3,'r2'; 4,'r2'; 5,'r2'; 6,'r2'; 7,'r2'; 8,'r2'; 9,'r2'; 10,'r2'; 11,'r2'"#,
+        ),
+        (
+            r#"SELECT g.id, m.role FROM msg g, member m WHERE m.room = g.room AND g.usr = m.usr AND g.id % 4 = 0 ORDER BY 1"#,
+            r#"4,'r2'; 8,'r2'; 12,'r2'; 16,'r2'; 20,'r2'; 24,'r2'; 28,'r2'; 32,'r2'; 36,'r2'; 40,'r2'"#,
+        ),
+        (
+            r#"SELECT count(*), min(g.id), max(role) FROM msg g JOIN member USING (room, usr)"#,
+            r#"40,1,'r2'"#,
+        ),
+        (
+            r#"SELECT count(*), sum(g.id) FROM msg g NATURAL JOIN member"#,
+            r#"40,820"#,
+        ),
+        (
+            r#"SELECT g.id, x.emoji FROM msg g JOIN react x ON x.msg = g.id AND x.usr = g.usr ORDER BY 1, 2"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT g.id, x.emoji FROM msg g LEFT JOIN react x ON x.msg = g.id AND x.usr = 5 WHERE g.id < 9 ORDER BY 1, 2"#,
+            r#"1,NULL; 2,NULL; 3,NULL; 4,NULL; 5,'e0'; 5,'e1'; 5,'e2'; 5,'e3'; 5,'e4'; 5,'e5'; 5,'e6'; 5,'e7'; 5,'e8'; 5,'e9'; 6,NULL; 7,NULL; 8,NULL"#,
+        ),
+        (
+            r#"SELECT g.id, x.emoji FROM msg g JOIN react x ON x.msg = g.id AND x.usr = g.id AND x.emoji = 'e3' ORDER BY 1, 2"#,
+            r#"1,'e3'; 2,'e3'; 3,'e3'; 4,'e3'; 5,'e3'; 6,'e3'; 7,'e3'; 8,'e3'; 9,'e3'; 10,'e3'"#,
+        ),
+        (
+            r#"SELECT p.w, t.v FROM pick p JOIN tag t ON t.a = p.a AND t.b = p.b ORDER BY 1, 2"#,
+            r#"2,3; 2,178; 2,353"#,
+        ),
+        (
+            r#"SELECT p.w, t.v FROM pick p JOIN tag t ON t.a = p.a AND t.b = p.b AND t.c = p.c ORDER BY 1, 2"#,
+            r#"2,3; 2,178; 2,353"#,
+        ),
+        (
+            r#"SELECT p.w, t.v FROM pick p LEFT JOIN tag t ON t.a = p.a AND t.b = p.b AND t.c = 3 ORDER BY 1, 2"#,
+            r#"1,NULL; 2,3; 2,178; 2,353; 3,NULL; 4,NULL; 5,NULL; 6,NULL; 7,NULL"#,
+        ),
+        (
+            r#"SELECT p.w, t.v FROM pick p JOIN tag t ON p.a = t.a AND p.b = t.b ORDER BY 1, 2"#,
+            r#"2,178; 2,353"#,
+        ),
+        (
+            r#"SELECT p.w, t.v FROM pick p JOIN tag t ON t.a = p.a AND t.b = p.b COLLATE BINARY ORDER BY 1, 2"#,
+            r#"2,178; 2,353"#,
+        ),
+        (
+            r#"SELECT p.w, t.v FROM pick p LEFT JOIN tag t ON t.a IS p.a AND t.b = p.b ORDER BY 1, 2"#,
+            r#"1,NULL; 2,3; 2,178; 2,353; 3,NULL; 4,901; 5,NULL; 6,NULL; 7,NULL"#,
+        ),
+        (
+            r#"SELECT p.w, t.v FROM pick p JOIN tag t NOT INDEXED ON t.a = p.a AND t.b = p.b ORDER BY 1, 2"#,
+            r#"2,3; 2,178; 2,353"#,
+        ),
+        (
+            r#"SELECT p.w, count(t.v) FROM pick p LEFT JOIN tag t ON t.b = p.b AND t.a = p.a + 1 GROUP BY p.w ORDER BY 1"#,
+            r#"1,2; 2,2; 3,2; 4,0; 5,0; 6,2; 7,2"#,
+        ),
+        (
+            r#"SELECT r.id, g.id, m.role FROM room r JOIN msg g ON g.room = r.id JOIN member m ON m.room = r.id AND m.usr = g.usr WHERE r.id < 5 ORDER BY 1, 2"#,
+            r#"1,15,'r2'; 1,30,'r2'; 2,1,'r2'; 2,16,'r2'; 2,31,'r2'; 3,2,'r2'; 3,17,'r2'; 3,32,'r2'; 4,3,'r2'; 4,18,'r2'; 4,33,'r2'"#,
+        ),
+        (
+            r#"SELECT r.id, g.id, m.role FROM room r LEFT JOIN msg g ON g.room = r.id AND g.usr = 3 LEFT JOIN member m ON m.room = g.room AND m.usr = g.usr ORDER BY 1, 2"#,
+            r#"1,NULL,NULL; 2,NULL,NULL; 3,2,'r2'; 4,NULL,NULL; 5,NULL,NULL; 6,20,'r2'; 7,NULL,NULL; 8,NULL,NULL; 9,38,'r2'; 10,NULL,NULL; 11,NULL,NULL; 12,11,'r2'"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
 /// Steps charged by `sql` on a database of 2,000 users and 6,000 posts.
 fn steps_for(sql: &str) -> u64 {
     let meter = Arc::new(BudgetMeter::new(ResourceLimits::default()));

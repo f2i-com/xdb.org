@@ -3751,6 +3751,7 @@ impl<'a> QueryExec<'a> {
             TableScanHint::IndexEq { .. }
             | TableScanHint::IndexEqRange { .. }
             | TableScanHint::IndexIn { .. }
+            | TableScanHint::IndexInKeys { .. }
             | TableScanHint::IndexRange { .. }
                 if table_order =>
             {

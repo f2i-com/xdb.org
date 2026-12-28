@@ -22,8 +22,8 @@ use crate::sql::{estimate_vals_bytes, map_sqlite_err, RowShape, ScanMemGuard, Sq
 enum Probe<'a> {
     /// Leading key columns equal to these values.
     Prefix(&'a [SqlValue]),
-    /// First key column equal to any of these values.
-    AnyOf(&'a [SqlValue]),
+    /// Leading key columns equal to any of these lists of values.
+    AnyOf(Vec<&'a [SqlValue]>),
     /// Leading key columns equal to these values and the one after them within bounds.
     Range(&'a [SqlValue], &'a Bound, &'a Bound),
 }
@@ -101,7 +101,13 @@ impl SqliteSqlCatalog<'_> {
             TableScanHint::IndexEq { index_name, values } if !values.is_empty() => {
                 (index_name, Probe::Prefix(values))
             }
-            TableScanHint::IndexIn { index_name, values } => (index_name, Probe::AnyOf(values)),
+            TableScanHint::IndexIn { index_name, values } => {
+                let keys = values.iter().map(std::slice::from_ref).collect();
+                (index_name, Probe::AnyOf(keys))
+            }
+            TableScanHint::IndexInKeys { index_name, keys } => {
+                (index_name, Probe::AnyOf(keys.iter().map(Vec::as_slice).collect()))
+            }
             TableScanHint::IndexRange {
                 index_name,
                 low,
@@ -243,24 +249,20 @@ impl SqliteSqlCatalog<'_> {
                     return Ok(None);
                 }
             }
-            Probe::AnyOf(vals) => {
-                let mut seen: Vec<&SqlValue> = Vec::with_capacity(vals.len());
-                for v in vals {
-                    if vals.len() <= 32
-                        && seen
-                            .iter()
-                            .any(|s| compare_key(&key_info, 0, s, v) == Ordering::Equal)
-                    {
-                        continue;
-                    }
-                    seen.push(v);
+            Probe::AnyOf(mut keys) => {
+                if keys.iter().any(|k| k.is_empty() || k.len() > idx.key_count) {
+                    return Ok(None);
                 }
-                if vals.len() > 32 {
-                    seen.sort_by(|a, b| compare_key(&key_info, 0, a, b));
-                    seen.dedup_by(|a, b| compare_key(&key_info, 0, a, b) == Ordering::Equal);
-                }
-                for v in seen {
-                    let key = std::slice::from_ref(v);
+                let compare = |a: &&[SqlValue], b: &&[SqlValue]| {
+                    let columns = a.iter().zip(*b).enumerate();
+                    columns
+                        .map(|(k, (a, b))| compare_key(&key_info, k, a, b))
+                        .find(|o| *o != Ordering::Equal)
+                        .unwrap_or(Ordering::Equal)
+                };
+                keys.sort_by(compare);
+                keys.dedup_by(|a, b| compare(a, b) == Ordering::Equal);
+                for key in keys {
                     if !visit_prefix(&mut cur, &key_info, key, meter, &mut emit)? {
                         return Ok(None);
                     }

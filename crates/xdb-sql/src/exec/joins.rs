@@ -25,7 +25,7 @@ use std::sync::Arc;
 
 use super::planner::{
     coerce_seek_value, hint_rank, index_affinity_ok, rowid_equal_to, seek_list_is_cheaper,
-    sort_dedup_values, SeekCol, SeekTarget, TaggedConj,
+    sort_dedup_keys, sort_dedup_values, SeekCol, SeekTarget, TaggedConj,
 };
 use super::hashing::{finish, hash_text, hash_value};
 use super::ordered::FirstRows;
@@ -53,6 +53,8 @@ const NULL_ROW: u32 = u32::MAX;
 const NIL: u32 = u32::MAX;
 /// Candidate pairs below which comparing directly beats building a hash table.
 const MIN_PAIRS_FOR_HASH: usize = 48;
+/// How many rows to expect at most for each value of several columns of an index.
+const MAX_ROWS_PER_LONG_KEY: u64 = 4;
 
 pub(super) struct PlannedJoin {
     pub rel: Relation,
@@ -223,6 +225,20 @@ struct Edge<'e> {
     coll_name: String,
     /// `coll` when it is a built-in UTF-8 collation, i.e. when equal values can share a hash.
     hash_kind: Option<BuiltinCollation>,
+}
+
+/// A column of a table that has to be equal to a value of a table already read.
+struct JoinedColumn<'j, 'e> {
+    column: usize,
+    /// Where the value is in the rows of the other table.
+    slot: usize,
+    edge: &'j Edge<'e>,
+}
+
+/// What a key column of an index is equal to.
+enum KeyPart<'j, 'e> {
+    Joined(&'j JoinedColumn<'j, 'e>),
+    Constant(SqlValue),
 }
 
 struct Conj<'q, 'e> {
@@ -790,21 +806,29 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
 
     /// Best hint for `leaf` from predicates comparing its columns with constants.
     fn constant_hint(&self, leaf: usize) -> TableScanHint {
-        let Some(t) = &self.tables[leaf] else {
-            return TableScanHint::FullScan;
-        };
-        if t.ft.not_indexed {
-            return TableScanHint::FullScan;
-        }
-        let tagged: Vec<TaggedConj<'_>> = self
+        self.with_seek_target(leaf, |target, conjs| match conjs {
+            [] => TableScanHint::FullScan,
+            _ => self
+                .exec
+                .best_scan_hint(target, conjs, self.outer_scopes, self.env),
+        })
+        .unwrap_or(TableScanHint::FullScan)
+    }
+
+    /// Call `f` with the table of `leaf` and the predicates its rows have to pass, without those
+    /// implied by `USING`. `None` if it is no table that can be read through an index.
+    fn with_seek_target<T>(
+        &self,
+        leaf: usize,
+        f: impl FnOnce(&SeekTarget<'_>, &[TaggedConj<'q>]) -> T,
+    ) -> Option<T> {
+        let t = self.tables[leaf].as_ref().filter(|t| !t.ft.not_indexed)?;
+        let tagged: Vec<TaggedConj<'q>> = self
             .conjs
             .iter()
             .filter(|c| self.may_narrow(c, leaf))
             .filter_map(|c| c.expr.map(|e| (e, c.upto)))
             .collect();
-        if tagged.is_empty() {
-            return TableScanHint::FullScan;
-        }
         let base = self.scope.base[leaf];
         let col = |c: &ColumnRef, upto: usize| match self.scope.resolve(c, upto) {
             Resolved::Col(i) if self.scope.leaf_of[i] == leaf => {
@@ -831,12 +855,12 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
             all_scopes: &all_scopes,
             estimated_rows: t.estimated_rows,
         };
-        self.exec
-            .best_scan_hint(&target, &tagged, self.outer_scopes, self.env)
+        Some(f(&target, &tagged))
     }
 
-    /// `leaf.column IN (values the joined column takes in a table already read)`, when that is a
-    /// short enough list to seek. Returns the hint and its number of seeks.
+    /// The rows of `leaf` that can match those of a table already read, if they are few enough to
+    /// look up: `leaf.column IN (values the joined column takes)`, or the same with several columns
+    /// of an index. Returns the hint and its number of seeks.
     fn narrowing_hint(&self, leaf: usize) -> Option<(TableScanHint, usize)> {
         let t = self.tables[leaf].as_ref()?;
         if t.ft.not_indexed {
@@ -844,90 +868,214 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
         }
         let limit = t.estimated_rows.map_or(1024, |e| e.min(1 << 20) as usize);
         let mut best: Option<(TableScanHint, usize)> = None;
-        for c in &self.conjs {
-            let Some(edge) = &c.edge else { continue };
-            if !self.may_narrow(c, leaf) {
-                continue;
+        let mut offer = |hint: TableScanHint, n: usize, found: usize| {
+            // Each row found takes a lookup of its own, about as slow as the seek.
+            let is_cheap = seek_list_is_cheaper(n, t.estimated_rows)
+                && (n <= 1 || seek_list_is_cheaper(found, t.estimated_rows));
+            if is_cheap && best.as_ref().is_none_or(|(_, prev)| n < *prev) {
+                best = Some((hint, n));
             }
-            let (here, there) = if self.scope.leaf_of[edge.left] == leaf {
-                (edge.left, edge.right)
-            } else if self.scope.leaf_of[edge.right] == leaf {
-                (edge.right, edge.left)
-            } else {
-                continue;
-            };
-            if here >= self.scope.width() {
-                continue;
-            }
-            let from = self.scope.leaf_of[there];
+            is_cheap
+        };
+        for from in 0..self.leaf_count() {
             let source = &self.rows[from];
             if self.scanned & bit(from) == 0 || source.len() > limit.saturating_mul(4) {
                 continue;
             }
-            let col = here - self.scope.base[leaf];
-            let values = source.iter().map(|r| &r[self.scope.slot(there)]);
-            let is_rowid = t.tmeta.has_rowid
-                && (col >= t.tmeta.columns.len() || t.tmeta.ipk_column == Some(col));
-            let (hint, n, found) = if is_rowid {
-                let mut ids: Vec<i64> = values.filter_map(rowid_equal_to).collect();
-                ids.sort_unstable();
-                ids.dedup();
-                let n = ids.len();
-                (TableScanHint::RowidIn { values: ids }, n, n)
-            } else {
-                if col >= t.tmeta.columns.len()
-                    || !index_affinity_ok(edge.aff, t.tmeta.columns[col].affinity)
-                {
-                    continue;
+            let joined = self.joined_columns(leaf, from);
+            for j in &joined {
+                let is_rowid = t.tmeta.has_rowid
+                    && (j.column >= t.tmeta.columns.len()
+                        || t.tmeta.ipk_column == Some(j.column));
+                if is_rowid {
+                    let values = source.iter().map(|r| &r[j.slot]);
+                    let mut ids: Vec<i64> = values.filter_map(rowid_equal_to).collect();
+                    ids.sort_unstable();
+                    ids.dedup();
+                    let n = ids.len();
+                    offer(TableScanHint::RowidIn { values: ids }, n, n);
                 }
-                let Some(idx) = t
-                    .pk
-                    .iter()
-                    .chain(&t.tmeta.indexes)
-                    .filter(|ix| {
-                        !ix.partial
-                            && ix.key_columns.first() == Some(&Some(col))
-                            && ix.key_collations[0].eq_ignore_ascii_case(&edge.coll_name)
-                    })
-                    .min_by_key(|ix| ix.key_columns.len())
-                else {
+            }
+            for (idx, parts) in self.key_lookups(leaf, &joined) {
+                if parts.len() > 1 {
+                    if let Some(keys) = self.distinct_keys(idx, &parts, source) {
+                        let n = keys.len();
+                        let index_name = idx.name.clone();
+                        let hint = TableScanHint::IndexInKeys { index_name, keys };
+                        let per_key = self.rows_per_key(leaf, from, idx, parts.len());
+                        if offer(hint, n, n.saturating_mul(per_key)) {
+                            continue;
+                        }
+                    }
+                }
+                let KeyPart::Joined(j) = &parts[0] else {
                     continue;
                 };
-                let mut vals: Vec<SqlValue> = values
+                let mut vals: Vec<SqlValue> = source
+                    .iter()
+                    .map(|r| &r[j.slot])
                     .filter(|v| !v.is_null())
-                    .map(|v| coerce_seek_value(v.clone(), edge.aff))
+                    .map(|v| coerce_seek_value(v.clone(), j.edge.aff))
                     .collect();
-                sort_dedup_values(&mut vals, edge.coll);
+                sort_dedup_values(&mut vals, j.edge.coll);
                 let n = vals.len();
-                (
-                    TableScanHint::IndexIn {
-                        index_name: idx.name.clone(),
-                        values: vals,
-                    },
-                    n,
-                    n.saturating_mul(self.rows_per_key(leaf, from, idx)),
-                )
-            };
-            // Each row found takes a lookup of its own, about as slow as the seek.
-            if seek_list_is_cheaper(n, t.estimated_rows)
-                && (n <= 1 || seek_list_is_cheaper(found, t.estimated_rows))
-                && best.as_ref().is_none_or(|(_, prev)| n < *prev)
-            {
-                best = Some((hint, n));
+                let per_value = self.rows_per_key(leaf, from, idx, 1);
+                let hint = TableScanHint::IndexIn {
+                    index_name: idx.name.clone(),
+                    values: vals,
+                };
+                offer(hint, n, n.saturating_mul(per_value));
             }
         }
         best
     }
 
-    /// How many rows of `leaf` to expect for each value of an indexed column that is joined to
-    /// table `from`: the usual foreign key has one value for each row there.
-    fn rows_per_key(&self, leaf: usize, from: usize, index: &IndexMeta) -> usize {
+    /// The columns of `leaf` that have to be equal to columns or computed keys of `from`.
+    fn joined_columns(&self, leaf: usize, from: usize) -> Vec<JoinedColumn<'_, 'e>> {
+        let conjs = self.conjs.iter().filter(|c| self.may_narrow(c, leaf));
+        let sides = conjs.filter_map(|c| c.edge.as_ref()).filter_map(|edge| {
+            let leaf_of = &self.scope.leaf_of;
+            if leaf_of[edge.left] == leaf && leaf_of[edge.right] == from {
+                Some((edge, edge.left, edge.right))
+            } else if leaf_of[edge.right] == leaf && leaf_of[edge.left] == from {
+                Some((edge, edge.right, edge.left))
+            } else {
+                None
+            }
+        });
+        sides
+            .filter(|&(_, here, _)| here < self.scope.width())
+            .map(|(edge, here, there)| JoinedColumn {
+                column: here - self.scope.base[leaf],
+                slot: self.scope.slot(there),
+                edge,
+            })
+            .collect()
+    }
+
+    /// The indexes to look up joined rows in, one for each column they start with: the one of which
+    /// most key columns are known, and what these are equal to. At least one of them is joined.
+    fn key_lookups<'j>(
+        &self,
+        leaf: usize,
+        joined: &'j [JoinedColumn<'j, 'e>],
+    ) -> Vec<(&IndexMeta, Vec<KeyPart<'j, 'e>>)> {
+        let Some(t) = self.tables[leaf].as_ref().filter(|_| !joined.is_empty()) else {
+            return Vec::new();
+        };
+        let mut found: Vec<(&IndexMeta, Vec<KeyPart<'j, 'e>>)> = Vec::new();
+        self.with_seek_target(leaf, |target, conjs| {
+            let constants = std::cell::OnceCell::new();
+            for idx in t.pk.iter().chain(&t.tmeta.indexes).filter(|ix| !ix.partial) {
+                let part = |kpos: usize| {
+                    let column = idx.key_columns[kpos]?;
+                    let of_table = joined.iter().find(|j| {
+                        j.column == column
+                            && index_affinity_ok(j.edge.aff, t.tmeta.columns[column].affinity)
+                            && idx.key_collations[kpos].eq_ignore_ascii_case(&j.edge.coll_name)
+                    });
+                    if let Some(j) = of_table {
+                        return Some(KeyPart::Joined(j));
+                    }
+                    let constants = constants.get_or_init(|| {
+                        self.exec
+                            .constants(target, conjs, self.outer_scopes, self.env)
+                    });
+                    target
+                        .constant_key(constants, idx, kpos)
+                        .map(KeyPart::Constant)
+                };
+                let parts: Vec<_> = (0..idx.key_columns.len()).map_while(part).collect();
+                if !parts.iter().any(|p| matches!(p, KeyPart::Joined(_))) {
+                    continue;
+                }
+                let rank = |ix: &IndexMeta, known: usize| {
+                    let is_unique = ix.unique && known == ix.key_columns.len();
+                    (is_unique, known, std::cmp::Reverse(ix.key_columns.len()))
+                };
+                let same_start = found
+                    .iter_mut()
+                    .find(|(other, _)| other.key_columns[0] == idx.key_columns[0]);
+                match same_start {
+                    None => found.push((idx, parts)),
+                    Some(other) => {
+                        if rank(idx, parts.len()) > rank(other.0, other.1.len()) {
+                            *other = (idx, parts);
+                        }
+                    }
+                }
+            }
+        });
+        found
+    }
+
+    /// The keys to look up for the rows of `source`, each once.
+    fn distinct_keys(
+        &self,
+        idx: &IndexMeta,
+        parts: &[KeyPart<'_, 'e>],
+        source: &[Vec<SqlValue>],
+    ) -> Option<Vec<Vec<SqlValue>>> {
+        let names = &idx.key_collations[..parts.len()];
+        let collations: Vec<Option<&Collation>> = names
+            .iter()
+            .map(|name| self.env.lookup_opt_collation(Some(name)).ok())
+            .collect::<Option<_>>()?;
+        let key_of = |row: &Vec<SqlValue>| -> Option<Vec<SqlValue>> {
+            let value = |part: &KeyPart<'_, 'e>| match part {
+                KeyPart::Constant(v) => Some(v.clone()),
+                KeyPart::Joined(j) => Some(&row[j.slot])
+                    .filter(|v| !v.is_null())
+                    .map(|v| coerce_seek_value(v.clone(), j.edge.aff)),
+            };
+            parts.iter().map(value).collect()
+        };
+        let mut keys: Vec<Vec<SqlValue>> = source.iter().filter_map(key_of).collect();
+        sort_dedup_keys(&mut keys, &collations);
+        Some(keys)
+    }
+
+    /// How many rows of `leaf` to expect for each value of the first `known` columns of an index
+    /// that are joined to table `from`: the usual foreign key has one value for each row there, and
+    /// several columns together are seldom shared by many rows.
+    fn rows_per_key(&self, leaf: usize, from: usize, index: &IndexMeta, known: usize) -> usize {
         let rows = |l: usize| self.tables[l].as_ref().and_then(|t| t.estimated_rows);
+        let most = match known {
+            1 => 1 << 20,
+            _ => MAX_ROWS_PER_LONG_KEY,
+        };
         match (rows(leaf), rows(from)) {
-            _ if index.unique && index.key_columns.len() == 1 => 1,
-            (Some(here), Some(there)) => (here / there.max(1)).clamp(1, 1 << 20) as usize,
+            _ if index.unique && index.key_columns.len() == known => 1,
+            (Some(here), Some(there)) => (here / there.max(1)).clamp(1, most) as usize,
             _ => 1,
         }
+    }
+
+    /// Is it cheaper to read all of `small`, and to look up its rows in `large`, than to read all
+    /// of `large`?
+    fn is_better_start(&self, small: usize, large: usize) -> bool {
+        let rows = |l: usize| self.tables[l].as_ref().and_then(|t| t.estimated_rows);
+        let (Some(t), Some(n), Some(all)) = (&self.tables[large], rows(small), rows(large)) else {
+            return false;
+        };
+        if t.ft.not_indexed {
+            return false;
+        }
+        let joined = self.joined_columns(large, small);
+        let is_rowid = |j: &JoinedColumn<'_, '_>| {
+            t.tmeta.has_rowid
+                && (j.column >= t.tmeta.columns.len() || t.tmeta.ipk_column == Some(j.column))
+        };
+        let lookups = self.key_lookups(large, &joined);
+        let per_key = lookups
+            .iter()
+            .map(|(idx, parts)| self.rows_per_key(large, small, idx, parts.len()))
+            .chain(joined.iter().any(is_rowid).then_some(1))
+            .min();
+        per_key.is_some_and(|found| {
+            let seeks = n.saturating_mul(1 + found as u64);
+            seek_list_is_cheaper(usize::try_from(seeks).unwrap_or(usize::MAX), Some(all))
+        })
     }
 
     fn read_leaf(&mut self, leaf: usize, hint: &TableScanHint) -> SqlResult<()> {
@@ -1047,12 +1195,14 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
                         .and_then(|t| t.estimated_rows)
                         .unwrap_or(u64::MAX)
                 };
-                let l = pending
+                let filtered = pending
                     .iter()
                     .copied()
                     .min_by_key(|&l| (!self.has_prefilter(l), est(l), l))
                     .expect("pending is not empty");
-                (l, TableScanHint::FullScan)
+                let small = pending.iter().copied().min_by_key(|&l| (est(l), l));
+                let start = small.filter(|&l| l != filtered && self.is_better_start(l, filtered));
+                (start.unwrap_or(filtered), TableScanHint::FullScan)
             };
             self.read_leaf(leaf, &hint)?;
         }
