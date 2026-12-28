@@ -12,7 +12,7 @@ use super::super::ordered::{hint_in_order, is_rowid, ties_reversed, walk_budget,
 use super::*;
 
 /// Rows a lookup by constants may find in a table for that table to be read before the driver.
-const FEW_ROWS: usize = 64;
+pub(super) const FEW_ROWS: usize = 64;
 /// How much larger each batch is than the one before.
 const BATCH_GROWTH: usize = 4;
 
@@ -257,7 +257,7 @@ impl JoinRun<'_, '_, '_, '_> {
     }
 
     /// Does a lookup by constants find only a few rows?
-    fn finds_few(&self, leaf: usize, hint: &TableScanHint) -> SqlResult<bool> {
+    pub(super) fn finds_few(&self, leaf: usize, hint: &TableScanHint) -> SqlResult<bool> {
         let Some(t) = &self.tables[leaf] else {
             return Ok(false);
         };

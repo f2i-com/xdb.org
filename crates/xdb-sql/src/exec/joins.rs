@@ -43,6 +43,9 @@ use xdb_core::value::number_to_text;
 use xdb_parser::{expr_children, ColumnRef, FromTable, JoinOperator, Name};
 
 mod in_order;
+mod nested;
+
+pub(super) use nested::{NestedJoin, NestedLookups};
 
 /// Tuple slot of a table that a `LEFT JOIN` null-extended.
 const NULL_ROW: u32 = u32::MAX;
@@ -1006,17 +1009,32 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
                 self.read_leaf(l, &TableScanHint::FullScan)?;
             }
         }
+        // With several tables to start with, one that many rows are found in can wait: the others may
+        // narrow it down further.
+        let mut may_wait = 0u64;
+        if hints.iter().filter(|h| hint_rank(h) == 0).count() > 1 {
+            for (l, hint) in hints.iter().enumerate() {
+                if hint_rank(hint) == 0 && self.scanned & bit(l) == 0 && !self.finds_few(l, hint)? {
+                    may_wait |= bit(l);
+                }
+            }
+        }
         loop {
             let pending: Vec<usize> = (0..n).filter(|&l| self.scanned & bit(l) == 0).collect();
             if pending.is_empty() {
                 return Ok(());
             }
-            let of_rank = |r: u8| pending.iter().copied().find(|&l| hint_rank(&hints[l]) == r);
+            let rank = |l: usize| match hint_rank(&hints[l]) {
+                0 if may_wait & bit(l) != 0 => 1,
+                rank => rank,
+            };
+            let of_rank = |r: u8| pending.iter().copied().find(|&l| rank(l) == r);
             let (leaf, hint) = if let Some(l) = of_rank(0) {
                 (l, std::mem::take(&mut hints[l]))
             } else if let Some((l, h, _)) = pending
                 .iter()
                 .filter_map(|&l| self.narrowing_hint(l).map(|(h, seeks)| (l, h, seeks)))
+                .filter(|&(l, _, seeks)| may_wait & bit(l) == 0 || seeks <= in_order::FEW_ROWS)
                 .min_by_key(|&(l, _, seeks)| (seeks, l))
             {
                 (l, h)

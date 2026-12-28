@@ -4423,6 +4423,197 @@ fn correlated_aggregates_match_sqlite() {
     check(&setup, &cases, None);
 }
 
+/// Correlated subqueries on joins, whose tables are looked up one after the other.
+#[test]
+fn correlated_joins_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE u(id INTEGER PRIMARY KEY, name TEXT, k INT)"#,
+        r#"CREATE TABLE p(id INTEGER PRIMARY KEY, uid INT, title TEXT COLLATE NOCASE, at INT)"#,
+        r#"CREATE INDEX p_uid ON p(uid)"#,
+        r#"CREATE TABLE pt(pid INT, tid INT, PRIMARY KEY(pid, tid))"#,
+        r#"CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT)"#,
+        r#"CREATE TABLE l(id INTEGER PRIMARY KEY, pid INT, kind INT)"#,
+        r#"CREATE INDEX l_pid ON l(pid)"#,
+        r#"CREATE INDEX l_kind ON l(kind)"#,
+        r#"INSERT INTO u VALUES (1,'ann',1),(2,'bob',2),(3,'cy',NULL),(4,'di',1),(5,'ed',3),(6,'flo',9)"#,
+        r#"INSERT INTO p VALUES (1,1,'one',50),(2,1,'Two',20),(3,2,'three',20),(4,1,'two',20),(5,4,'five',NULL),(6,5,'six',70),(7,5,'seven',10),(8,NULL,'none',5)"#,
+        r#"INSERT INTO t VALUES (1,'red'),(2,'blue'),(3,'green'),(4,'unused')"#,
+        r#"INSERT INTO pt VALUES (1,1),(1,3),(2,2),(3,1),(4,1),(4,2),(6,3),(7,9),(8,1)"#,
+        r#"INSERT INTO l VALUES (1,4,1),(2,1,2),(3,1,1),(4,3,1),(5,6,2),(6,6,1),(7,2,2),(8,1,1),(9,5,NULL)"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT id, (SELECT count(*) FROM p JOIN l ON l.pid = p.id WHERE p.uid = u.id) FROM u ORDER BY id"#,
+            r#"1,5; 2,1; 3,0; 4,1; 5,2; 6,0"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(DISTINCT p.id) FROM p JOIN l ON l.pid = p.id WHERE p.uid = u.id) FROM u ORDER BY id"#,
+            r#"1,3; 2,1; 3,0; 4,1; 5,1; 6,0"#,
+        ),
+        (
+            r#"SELECT id, (SELECT sum(l.id) FROM p JOIN l ON l.pid = p.id WHERE p.uid = u.id) FROM u ORDER BY id"#,
+            r#"1,21; 2,4; 3,NULL; 4,9; 5,11; 6,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT group_concat(l.id) FROM p JOIN l ON l.pid = p.id WHERE p.uid = u.id) FROM u ORDER BY id"#,
+            r#"1,'2,3,8,7,1'; 2,'4'; 3,NULL; 4,'9'; 5,'5,6'; 6,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT group_concat(p.title || l.kind, '/') FROM p JOIN l ON l.pid = p.id WHERE p.uid = u.id) FROM u ORDER BY id"#,
+            r#"1,'one2/one1/one1/Two2/two1'; 2,'three1'; 3,NULL; 4,NULL; 5,'six2/six1'; 6,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT json_group_array(json_array(p.id, l.kind)) FROM p JOIN l ON l.pid = p.id WHERE p.uid = u.id) FROM u ORDER BY id"#,
+            r#"1,'[[1,2],[1,1],[1,1],[2,2],[4,1]]'; 2,'[[3,1]]'; 3,'[]'; 4,'[[5,null]]'; 5,'[[6,2],[6,1]]'; 6,'[]'"#,
+        ),
+        (
+            r#"SELECT id, (SELECT max(l.id) - min(p.id) FROM p JOIN l ON l.pid = p.id WHERE p.uid = u.id) FROM u ORDER BY id"#,
+            r#"1,7; 2,1; 3,NULL; 4,4; 5,0; 6,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT coalesce(sum(l.kind), 0) || ':' || count(l.kind) FROM p JOIN l ON l.pid = p.id WHERE p.uid = u.id) FROM u ORDER BY id"#,
+            r#"1,'7:5'; 2,'1:1'; 3,'0:0'; 4,'0:0'; 5,'3:2'; 6,'0:0'"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(*) FILTER (WHERE l.kind = 1) FROM p JOIN l ON l.pid = p.id WHERE p.uid = u.id) FROM u ORDER BY id"#,
+            r#"1,3; 2,1; 3,0; 4,0; 5,1; 6,0"#,
+        ),
+        (
+            r#"SELECT id, (SELECT group_concat(t.name) FROM p JOIN pt ON pt.pid = p.id JOIN t ON t.id = pt.tid WHERE p.uid = u.id) FROM u ORDER BY id"#,
+            r#"1,'red,green,blue,red,blue'; 2,'red'; 3,NULL; 4,NULL; 5,'green'; 6,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(DISTINCT t.id) FROM p JOIN pt ON pt.pid = p.id JOIN t ON t.id = pt.tid WHERE p.uid = u.id) FROM u ORDER BY id"#,
+            r#"1,3; 2,1; 3,0; 4,0; 5,1; 6,0"#,
+        ),
+        (
+            r#"SELECT id, (SELECT group_concat(DISTINCT t.name) FROM p JOIN pt ON pt.pid = p.id JOIN t ON t.id = pt.tid WHERE p.uid = u.id AND t.id < 3) FROM u ORDER BY id"#,
+            r#"1,'red,blue'; 2,'red'; 3,NULL; 4,NULL; 5,NULL; 6,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT sum(l.id * p.id) FROM l JOIN p ON p.id = l.pid WHERE p.uid = u.id) FROM u ORDER BY id"#,
+            r#"1,31; 2,12; 3,NULL; 4,45; 5,66; 6,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT max(p.id || '.' || l.id) FROM l, p WHERE p.id = l.pid AND p.uid = u.id) FROM u ORDER BY id"#,
+            r#"1,'4.1'; 2,'3.4'; 3,NULL; 4,'5.9'; 5,'6.6'; 6,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT group_concat(p.id || '.' || coalesce(l.id, '-')) FROM p LEFT JOIN l ON l.pid = p.id AND l.kind = 1 WHERE p.uid = u.id) FROM u ORDER BY id"#,
+            r#"1,'1.3,1.8,2.-,4.1'; 2,'3.4'; 3,NULL; 4,'5.-'; 5,'6.6,7.-'; 6,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(*) || '/' || count(l.id) FROM p LEFT JOIN l ON l.pid = p.id WHERE p.uid = u.id AND l.id IS NULL) FROM u ORDER BY id"#,
+            r#"1,'0/0'; 2,'0/0'; 3,'0/0'; 4,'0/0'; 5,'1/0'; 6,'0/0'"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(l.id) FROM p LEFT JOIN l ON l.pid = p.id WHERE p.uid = u.id AND l.kind > 0) FROM u ORDER BY id"#,
+            r#"1,5; 2,1; 3,0; 4,0; 5,2; 6,0"#,
+        ),
+        (
+            r#"SELECT id, (SELECT group_concat(p.id || coalesce(t.name, '?')) FROM p LEFT JOIN pt ON pt.pid = p.id LEFT JOIN t ON t.id = pt.tid WHERE p.uid = u.id) FROM u ORDER BY id"#,
+            r#"1,'1red,1green,2blue,4red,4blue'; 2,'3red'; 3,NULL; 4,'5?'; 5,'6green,7?'; 6,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT sum(l.id) FROM p JOIN l ON l.pid = p.id AND l.kind = u.k WHERE p.uid = u.id) FROM u ORDER BY id"#,
+            r#"1,12; 2,NULL; 3,NULL; 4,NULL; 5,NULL; 6,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(*) FROM p JOIN l ON l.pid = p.id WHERE p.uid = u.id AND l.id > u.id AND p.at > 10) FROM u ORDER BY id"#,
+            r#"1,4; 2,1; 3,0; 4,0; 5,1; 6,0"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(*) FROM p JOIN l ON l.pid = p.id WHERE p.uid = u.id AND 0) FROM u ORDER BY id"#,
+            r#"1,0; 2,0; 3,0; 4,0; 5,0; 6,0"#,
+        ),
+        (
+            r#"SELECT id, (SELECT sum(p.rowid * l.rowid) FROM p JOIN l ON l.pid = p.id WHERE p.uid = u.id) FROM u ORDER BY id"#,
+            r#"1,31; 2,12; 3,NULL; 4,45; 5,66; 6,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(*) FROM p JOIN l ON l.pid = p.id WHERE p.uid = u.id AND (l.kind = 1 OR p.at = 20)) FROM u ORDER BY id"#,
+            r#"1,4; 2,1; 3,0; 4,0; 5,1; 6,0"#,
+        ),
+        (
+            r#"SELECT id, (SELECT l.id FROM p JOIN l ON l.pid = p.id WHERE p.uid = u.id ORDER BY l.id DESC LIMIT 1) FROM u ORDER BY id"#,
+            r#"1,8; 2,4; 3,NULL; 4,9; 5,6; 6,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT p.title FROM p JOIN l ON l.pid = p.id WHERE p.uid = u.id ORDER BY p.at, l.id DESC LIMIT 1) FROM u ORDER BY id"#,
+            r#"1,'Two'; 2,'three'; 3,NULL; 4,'five'; 5,'six'; 6,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT p.title FROM p JOIN l ON l.pid = p.id WHERE p.uid = u.id ORDER BY p.title DESC, l.id LIMIT 1) FROM u ORDER BY id"#,
+            r#"1,'two'; 2,'three'; 3,NULL; 4,'five'; 5,'six'; 6,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT p.at FROM p JOIN l ON l.pid = p.id WHERE p.uid = u.id ORDER BY p.at NULLS LAST LIMIT 1) FROM u ORDER BY id"#,
+            r#"1,20; 2,20; 3,NULL; 4,NULL; 5,70; 6,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT l.id FROM p JOIN l ON l.pid = p.id WHERE p.uid = u.id AND l.kind = 1 ORDER BY 1) FROM u ORDER BY id"#,
+            r#"1,1; 2,4; 3,NULL; 4,NULL; 5,6; 6,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT name FROM p JOIN l ON l.pid = p.id JOIN t ON t.id = l.kind WHERE p.uid = u.id ORDER BY t.id DESC, p.id, l.id LIMIT 1) FROM u ORDER BY id"#,
+            r#"1,'blue'; 2,'red'; 3,NULL; 4,NULL; 5,'blue'; 6,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT name FROM t JOIN pt ON pt.tid = t.id WHERE pt.pid = u.id AND t.id = 1) FROM u ORDER BY id"#,
+            r#"1,'red'; 2,NULL; 3,'red'; 4,'red'; 5,NULL; 6,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT kind FROM p JOIN l ON l.pid = p.id WHERE p.uid = u.id AND l.id = 5) FROM u ORDER BY id"#,
+            r#"1,NULL; 2,NULL; 3,NULL; 4,NULL; 5,2; 6,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT sum(kind) FROM p JOIN l ON p.id = pid WHERE uid = u.id) FROM u ORDER BY id"#,
+            r#"1,7; 2,1; 3,NULL; 4,NULL; 5,3; 6,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(*) FROM p AS u2 JOIN l ON l.pid = u2.id WHERE u2.uid = u.id) FROM u ORDER BY id"#,
+            r#"1,5; 2,1; 3,0; 4,1; 5,2; 6,0"#,
+        ),
+        (
+            r#"SELECT id, (SELECT (SELECT count(*) FROM p JOIN l ON l.pid = p.id WHERE p.uid = x.uid) FROM p AS x WHERE x.id = u.id) FROM u ORDER BY id"#,
+            r#"1,5; 2,5; 3,1; 4,5; 5,1; 6,2"#,
+        ),
+        (
+            r#"SELECT id, (SELECT nope FROM p JOIN l ON l.pid = p.id WHERE p.uid = u.id) FROM u ORDER BY id"#,
+            r#"error: no such column: nope"#,
+        ),
+        (
+            r#"SELECT id, (SELECT id FROM p JOIN l ON l.pid = p.id WHERE p.uid = u.id) FROM u ORDER BY id"#,
+            r#"error: ambiguous column name: id"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(*) FROM p JOIN l ON l.pid = p.id WHERE p.uid = u.id AND json(p.title) IS NULL) FROM u ORDER BY id"#,
+            r#"error: malformed JSON"#,
+        ),
+        (
+            r#"SELECT id FROM u WHERE EXISTS (SELECT 1 FROM p JOIN l ON l.pid = p.id WHERE p.uid = u.id AND l.kind = 2) ORDER BY id"#,
+            r#"1; 5"#,
+        ),
+        (
+            r#"SELECT id FROM u WHERE NOT EXISTS (SELECT * FROM p JOIN l ON l.pid = p.id WHERE p.uid = u.id) ORDER BY id"#,
+            r#"3; 6"#,
+        ),
+        (
+            r#"SELECT id FROM u WHERE EXISTS (SELECT max(l.id) FROM p JOIN l ON l.pid = p.id WHERE p.uid = u.id) ORDER BY id"#,
+            r#"1; 2; 3; 4; 5; 6"#,
+        ),
+        (
+            r#"SELECT id FROM u ORDER BY (SELECT count(*) FROM p JOIN l ON l.pid = p.id WHERE p.uid = u.id) DESC, id"#,
+            r#"1; 5; 2; 4; 3; 6"#,
+        ),
+        (
+            r#"SELECT id FROM u WHERE (SELECT count(*) FROM p LEFT JOIN l ON l.pid = p.id WHERE p.uid = u.id) > 1 ORDER BY id"#,
+            r#"1; 5"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
 /// Steps charged by `sql` on a database of 2,000 users and 6,000 posts.
 fn steps_for(sql: &str) -> u64 {
     let meter = Arc::new(BudgetMeter::new(ResourceLimits::default()));
@@ -4917,5 +5108,44 @@ fn correlated_ranges_do_not_read_whole_groups() {
         assert_eq!(rows[0][0].as_i64(), Some(expected), "{sql}");
         let steps = meter.usage().steps - before;
         assert!(steps < 3000 * 100, "{steps} steps for {sql}");
+    }
+}
+
+/// Joins find the rows of each table by those of the others, not by a condition that many rows meet.
+#[test]
+fn joins_look_up_rows_by_their_keys() {
+    let meter = Arc::new(BudgetMeter::new(ResourceLimits::default()));
+    let mut conn = SqliteConnection::open_in_memory(ConnectionOptions {
+        meter: Some(meter.clone()),
+        ..ConnectionOptions::default()
+    })
+    .unwrap();
+    for sql in [
+        "CREATE TABLE u(id INTEGER PRIMARY KEY)",
+        "CREATE TABLE p(id INTEGER PRIMARY KEY, uid INT)",
+        "CREATE INDEX p_uid ON p(uid)",
+        "CREATE TABLE l(id INTEGER PRIMARY KEY, pid INT, kind INT)",
+        "CREATE INDEX l_kind ON l(kind)",
+        "CREATE INDEX l_pid ON l(pid)",
+        "INSERT INTO u WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200) SELECT i FROM n",
+        "INSERT INTO p SELECT id, id FROM u",
+        "INSERT INTO l WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 4000) \
+         SELECT i, i % 200 + 1, i / 200 % 2 FROM n",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    for (sql, expected, limit) in [
+        ("SELECT count(*) FROM p JOIN l ON l.pid = p.id WHERE p.uid = 7 AND l.kind = 1", 10, 1500),
+        ("SELECT count(l.id) FROM p LEFT JOIN l ON l.pid = p.id AND l.kind = 1 WHERE p.uid = 7", 10, 1500),
+        ("SELECT sum((SELECT count(*) FROM p JOIN l ON l.pid = p.id AND l.kind = 1 WHERE p.uid = u.id)) FROM u", 2000, 100_000),
+        ("SELECT sum((SELECT count(l.id) FROM p LEFT JOIN l ON l.pid = p.id AND l.kind = 1 WHERE p.uid = u.id)) FROM u", 2000, 100_000),
+        ("SELECT sum((SELECT l.kind FROM p JOIN l ON l.pid = p.id WHERE p.uid = u.id ORDER BY l.id LIMIT 1)) FROM u", 1, 100_000),
+        ("SELECT count(*) FROM u WHERE EXISTS (SELECT 1 FROM l JOIN p ON p.id = l.pid WHERE p.uid = u.id AND l.kind = 1)", 200, 100_000),
+    ] {
+        let before = meter.usage().steps;
+        let rows = conn.execute(sql).unwrap().rows;
+        assert_eq!(rows[0][0].as_i64(), Some(expected), "{sql}");
+        let steps = meter.usage().steps - before;
+        assert!(steps < limit, "{steps} steps for {sql}");
     }
 }

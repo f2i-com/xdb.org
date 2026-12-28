@@ -1,8 +1,8 @@
-//! Correlated subqueries on one table, prepared for the many rows of the enclosing query.
+//! Correlated subqueries on one table or a join, prepared for the many rows of the enclosing query.
 //!
 //! `EXISTS (SELECT ... FROM t WHERE t.k = outer.k ...)` and `(SELECT sum(x) FROM t WHERE ...)` run
 //! once per row. Names, affinities, collations and the index to use are the same every time, so a
-//! [`TableProbe`] works them out once and then only takes the values of the current outer row.
+//! [`Prepared`] works them out once and then only takes the values of the current outer row.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -12,13 +12,14 @@ use std::sync::Arc;
 
 use super::aliases::rewrite_columns;
 use super::distinct::RowDedup;
+use super::joins::{NestedJoin, NestedLookups};
 use super::ordered::hint_in_order;
 use super::planner::{
     coerce_seek_value, expr_is_seek_const, narrow_bounds, rowid_equal_to, FixedSeek,
 };
 use super::*;
 use xdb_core::value::boolean_value_enc;
-use xdb_parser::ColumnRef;
+use xdb_parser::{ColumnRef, FromTable};
 
 use crate::catalog::{PreparedLookup, TableMeta, VisitRow};
 use crate::eval::{
@@ -55,6 +56,12 @@ struct Call<'x> {
     ctx: FunctionContext<'x>,
 }
 
+impl Call<'_> {
+    fn only_counts(&self) -> bool {
+        self.call.name.name.eq_ignore_ascii_case("count")
+    }
+}
+
 /// The state of a [`Call`].
 struct Running<'x> {
     acc: Box<dyn AggregateAcc>,
@@ -86,15 +93,15 @@ enum Source {
 }
 
 /// A scan hint with other values for each row of the enclosing query.
-struct Seek<'x> {
-    hint: TableScanHint,
+pub(super) struct Seek<'x> {
+    pub(super) hint: TableScanHint,
     /// See [`FixedSeek`].
     keys: Vec<(usize, Source, Affinity)>,
     bounds: Vec<(BinaryOp, Source, Affinity)>,
     collation: Option<&'x Collation>,
 }
 
-enum Ready {
+pub(super) enum Ready {
     Yes,
     /// No row can pass.
     NoRows,
@@ -112,12 +119,24 @@ enum Access<'x> {
 }
 
 impl Seek<'_> {
-    /// Put the values for the current outer row in the hint.
-    fn renew(&mut self, scopes: &[EvalScope<'_>], env: &EvalEnv<'_>) -> Ready {
+    /// Put the values for the current outer row in the hint. `joined` is a row of the join that the
+    /// table belongs to, which counts as one more enclosing query, with the tables before it.
+    pub(super) fn renew(
+        &mut self,
+        scopes: &[EvalScope<'_>],
+        joined: (&[ScopeColumn], &[SqlValue]),
+        env: &EvalEnv<'_>,
+    ) -> Ready {
         let value = |source: &Source| match source {
+            Source::Outer(at) if at.scope == scopes.len() => Some(joined.1[at.col].clone()),
             Source::Outer(at) => Some(at.value(scopes).clone()),
             Source::Constant(v) => Some(v.clone()),
-            Source::Expr(e) => eval_expr(e, scopes, env).ok(),
+            Source::Expr(e) if joined.0.is_empty() => eval_expr(e, scopes, env).ok(),
+            Source::Expr(e) => {
+                let mut scopes = scopes.to_vec();
+                scopes.push(EvalScope::simple(joined.0, joined.1));
+                eval_expr(e, &scopes, env).ok()
+            }
         };
         for (i, source, aff) in &self.keys {
             let Some(v) = value(source) else {
@@ -190,6 +209,8 @@ struct Best {
     /// The first key of the first row found.
     first_key: Option<SqlValue>,
     value: Option<SqlValue>,
+    /// `ORDER BY` leaves it open which of several rows with different values is the first.
+    tied: bool,
 }
 
 impl Order<'_> {
@@ -231,7 +252,11 @@ impl Order<'_> {
         let order = (0..n)
             .map(|i| self.compare(i, self.key(i, &rowid, row), &best.keys[i]))
             .find(|o| o.is_ne());
+        if order.is_none() {
+            best.tied |= !best.value.as_ref().is_some_and(|b| is_same(b, &value));
+        }
         if order == Some(Ordering::Less) {
+            best.tied = false;
             best.value = Some(value);
             for (i, key) in best.keys.iter_mut().enumerate() {
                 key.clone_from(self.key(i, &rowid, row));
@@ -241,7 +266,25 @@ impl Order<'_> {
     }
 }
 
-struct State<'x> {
+/// Can the values not be told apart?
+fn is_same(a: &SqlValue, b: &SqlValue) -> bool {
+    std::mem::discriminant(a) == std::mem::discriminant(b)
+        && mem_compare(a, b, None) == Ordering::Equal
+}
+
+/// Where the rows come from.
+enum Rows<'x> {
+    Table(Box<TableRows<'x>>),
+    Join(Box<NestedLookups<'x>>),
+}
+
+struct TableRows<'x> {
+    schema: Option<String>,
+    table: String,
+    alias: String,
+    tmeta: Arc<TableMeta>,
+    condition: Expr,
+    needed: Vec<usize>,
     filter: CompiledRowPred<'static, 'x>,
     access: Access<'x>,
 }
@@ -253,22 +296,27 @@ struct OuterColumn {
     width: usize,
 }
 
-pub(super) struct TableProbe<'x, 'a> {
+impl OuterColumn {
+    fn new(at: OuterRef, scopes: &[EvalScope<'_>]) -> Self {
+        let columns = scopes[at.scope].columns;
+        Self {
+            at,
+            column: columns[at.col].clone(),
+            width: columns.len(),
+        }
+    }
+}
+
+struct Prepared<'x, 'a> {
     exec: &'x QueryExec<'a>,
     env: EvalEnv<'x>,
-    schema: Option<String>,
-    table: String,
-    alias: String,
-    tmeta: Arc<TableMeta>,
-    condition: Expr,
-    needed: Vec<usize>,
     columns: Vec<ScopeColumn>,
     outer: Vec<OuterColumn>,
     depth: usize,
     answer: Answer<'x>,
     order: Option<Order<'x>>,
     affinity: Option<Affinity>,
-    state: RefCell<State<'x>>,
+    rows: RefCell<Rows<'x>>,
 }
 
 fn has_aliases(scope: &EvalScope<'_>) -> bool {
@@ -309,7 +357,7 @@ impl<'a> QueryExec<'a> {
         terms.iter().map(key).collect()
     }
 
-    fn seek_of<'x>(
+    pub(super) fn seek_of<'x>(
         &'x self,
         fixed: FixedSeek,
         outer_scopes: &[EvalScope<'_>],
@@ -417,11 +465,11 @@ impl<'a> QueryExec<'a> {
     }
 
     /// `None` if `stmt` is not of the simple kind.
-    pub(super) fn table_probe<'x>(
+    fn prepare<'x>(
         &'x self,
         stmt: &SelectStmt,
         outer_scopes: &[EvalScope<'_>],
-    ) -> SqlResult<Option<TableProbe<'x, 'a>>> {
+    ) -> SqlResult<Option<Prepared<'x, 'a>>> {
         let SelectBody::Core(core) = &stmt.body else {
             return Ok(None);
         };
@@ -436,33 +484,87 @@ impl<'a> QueryExec<'a> {
             || core.windows.is_some()
             || core.from_first
             || outer_scopes.iter().any(has_aliases)
-        {
-            return Ok(None);
-        }
-        let (Some(FromSource::Table(ft)), Some(condition)) = (&core.from, &core.where_clause)
-        else {
-            return Ok(None);
-        };
-        let schema = ft.schema.as_ref().map(|n| n.name.as_str());
-        if ft.not_indexed
-            || ft.indexed_by.is_some()
-            || (schema.is_none() && self.ctes.contains_key(&ft.name.name.to_ascii_lowercase()))
-            || !is_valid_schema_name(schema)
-            || !is_row_local(condition, self.options)
             || self.expand_aliases(core, None, outer_scopes)?.is_some()
         {
             return Ok(None);
         }
-        let Some(tmeta) = self.catalog.get_table_arc(schema, &ft.name.name)? else {
+        match &core.from {
+            Some(FromSource::Table(ft)) => self.prepare_table(stmt, core, ft, outer_scopes),
+            Some(FromSource::Join { .. }) => self.prepare_join(stmt, core, outer_scopes),
+            _ => Ok(None),
+        }
+    }
+
+    fn prepare_join<'x>(
+        &'x self,
+        stmt: &SelectStmt,
+        core: &SelectCore,
+        outer_scopes: &[EvalScope<'_>],
+    ) -> SqlResult<Option<Prepared<'x, 'a>>> {
+        let env = self.make_env();
+        let terms = stmt.order_by.as_deref().unwrap_or(&[]);
+        let Some(join) = self.nested_join(core, terms, outer_scopes, &env)? else {
             return Ok(None);
         };
-        let alias = ft.alias.as_ref().unwrap_or(&ft.name).name.clone();
-        let columns = Self::build_table_rel_meta(&tmeta, &alias).columns;
+        let NestedJoin {
+            columns,
+            items,
+            order_by,
+            outer,
+            lookups,
+        } = join;
+        let Some(answer) = self.answer(&items, &columns, outer_scopes, &env)? else {
+            return Ok(None);
+        };
+        let mut order = None;
+        if !terms.is_empty() {
+            if !matches!(answer, Answer::First(_)) {
+                return Ok(None);
+            }
+            let key = |(t, column): (&OrderingTerm, usize)| {
+                let explicit = self.order_term(core, t)?.collation;
+                let own = columns[column].collation.as_str();
+                Some(SortKey {
+                    column: Some(column),
+                    dir: t.order.unwrap_or(SortOrder::Asc),
+                    nulls: t.nulls,
+                    collation: self.options.collations.find(explicit.unwrap_or(own))?,
+                })
+            };
+            let Some(keys) = terms.iter().zip(order_by).map(key).collect() else {
+                return Ok(None);
+            };
+            order = Some(Order {
+                keys,
+                walked: false,
+                exact: false,
+            });
+        }
+        let outer = outer.into_iter();
+        Ok(Some(Prepared {
+            exec: self,
+            env,
+            columns,
+            outer: outer.map(|at| OuterColumn::new(at, outer_scopes)).collect(),
+            depth: outer_scopes.len(),
+            affinity: self.affinity_of(stmt, &answer, outer_scopes)?,
+            answer,
+            order,
+            rows: RefCell::new(Rows::Join(Box::new(lookups))),
+        }))
+    }
 
-        let env = self.make_env();
-        let mut answer = match core.columns.as_slice() {
+    /// What a subquery with these result columns returns, if that can be worked out row by row.
+    fn answer<'x>(
+        &'x self,
+        items: &[ResultColumn],
+        columns: &[ScopeColumn],
+        outer_scopes: &[EvalScope<'_>],
+        env: &EvalEnv<'x>,
+    ) -> SqlResult<Option<Answer<'x>>> {
+        Ok(Some(match items {
             [ResultColumn::Expr(re)] if is_row_local(&re.expr, self.options) => {
-                Answer::First(Term::new(&re.expr, &columns))
+                Answer::First(Term::new(&re.expr, columns))
             }
             [ResultColumn::Expr(re)] if expr_contains_aggregate(&re.expr, self.options) => {
                 let counts_rows = matches!(&re.expr, Expr::Function(f)
@@ -475,7 +577,7 @@ impl<'a> QueryExec<'a> {
                 if counts_rows {
                     Answer::CountRows
                 } else {
-                    match self.aggregates_in(&re.expr, &columns, outer_scopes, &env)? {
+                    match self.aggregates_in(&re.expr, columns, outer_scopes, env)? {
                         Some(aggregates) => Answer::Aggregates(aggregates),
                         None => return Ok(None),
                     }
@@ -494,6 +596,51 @@ impl<'a> QueryExec<'a> {
                 }
                 Answer::Any
             }
+        }))
+    }
+
+    fn affinity_of(
+        &self,
+        stmt: &SelectStmt,
+        answer: &Answer<'_>,
+        outer_scopes: &[EvalScope<'_>],
+    ) -> SqlResult<Option<Affinity>> {
+        if matches!(answer, Answer::Any) {
+            return Ok(None);
+        }
+        let checker = self.child_with_ctes(self.ctes.clone()).with_validate_only();
+        let meta = checker.execute_select_stmt_meta(stmt, outer_scopes)?;
+        Ok(split_column_meta(meta).1.first().copied().flatten())
+    }
+
+    fn prepare_table<'x>(
+        &'x self,
+        stmt: &SelectStmt,
+        core: &SelectCore,
+        ft: &FromTable,
+        outer_scopes: &[EvalScope<'_>],
+    ) -> SqlResult<Option<Prepared<'x, 'a>>> {
+        let Some(condition) = &core.where_clause else {
+            return Ok(None);
+        };
+        let schema = ft.schema.as_ref().map(|n| n.name.as_str());
+        if ft.not_indexed
+            || ft.indexed_by.is_some()
+            || (schema.is_none() && self.ctes.contains_key(&ft.name.name.to_ascii_lowercase()))
+            || !is_valid_schema_name(schema)
+            || !is_row_local(condition, self.options)
+        {
+            return Ok(None);
+        }
+        let Some(tmeta) = self.catalog.get_table_arc(schema, &ft.name.name)? else {
+            return Ok(None);
+        };
+        let alias = ft.alias.as_ref().unwrap_or(&ft.name).name.clone();
+        let columns = Self::build_table_rel_meta(&tmeta, &alias).columns;
+
+        let env = self.make_env();
+        let Some(mut answer) = self.answer(&core.columns, &columns, outer_scopes, &env)? else {
+            return Ok(None);
         };
 
         // Every name has to be a column, of the table or of an enclosing query.
@@ -533,12 +680,7 @@ impl<'a> QueryExec<'a> {
                 match OuterRef::resolve(c, outer_scopes) {
                     Some(at) if !is_rowid && c.schema.is_none() => {
                         if !outer.iter().any(|o| o.at == at) {
-                            let columns = outer_scopes[at.scope].columns;
-                            outer.push(OuterColumn {
-                                at,
-                                column: columns[at.col].clone(),
-                                width: columns.len(),
-                            });
+                            outer.push(OuterColumn::new(at, outer_scopes));
                         }
                     }
                     _ => all_known = false,
@@ -633,34 +775,30 @@ impl<'a> QueryExec<'a> {
         if order.is_some() && !matches!(access, Access::Lookup(..)) {
             return Ok(None);
         }
-        let affinity = if matches!(answer, Answer::Any) {
-            None
-        } else {
-            let checker = self.child_with_ctes(self.ctes.clone()).with_validate_only();
-            let meta = checker.execute_select_stmt_meta(stmt, outer_scopes)?;
-            split_column_meta(meta).1.first().copied().flatten()
-        };
-        Ok(Some(TableProbe {
+        Ok(Some(Prepared {
             exec: self,
             env,
-            schema: schema.map(str::to_string),
-            table: ft.name.name.clone(),
-            alias,
-            tmeta,
-            condition: condition.clone(),
-            needed,
             columns,
             outer,
             depth: outer_scopes.len(),
+            affinity: self.affinity_of(stmt, &answer, outer_scopes)?,
             answer,
             order,
-            affinity,
-            state: RefCell::new(State { filter, access }),
+            rows: RefCell::new(Rows::Table(Box::new(TableRows {
+                schema: schema.map(str::to_string),
+                table: ft.name.name.clone(),
+                alias,
+                tmeta,
+                condition: condition.clone(),
+                needed,
+                filter,
+                access,
+            }))),
         }))
     }
 }
 
-impl<'x> TableProbe<'x, '_> {
+impl<'x> Prepared<'x, '_> {
     /// Are these the scopes the probe was made for, with other values?
     fn suits(&self, scopes: &[EvalScope<'_>]) -> bool {
         scopes.len() == self.depth
@@ -805,16 +943,31 @@ impl<'x> TableProbe<'x, '_> {
     }
 
     /// Call `f` for the rows that pass the condition until it returns false. The result is false if
-    /// the probe cannot be used for this outer row.
+    /// this cannot be used for this outer row. `ordered`: it matters which rows come first.
     fn for_each_row(
         &self,
         outer_scopes: &[EvalScope<'_>],
-        state: &mut State<'x>,
+        rows: &mut Rows<'x>,
+        ordered: bool,
         f: &mut VisitRow<'_>,
     ) -> SqlResult<bool> {
-        let State { filter, access } = state;
+        let TableRows {
+            schema,
+            table,
+            alias,
+            tmeta,
+            condition,
+            needed,
+            filter,
+            access,
+        } = match rows {
+            Rows::Table(t) => t.as_mut(),
+            Rows::Join(j) => {
+                return j.visit(self.exec, &self.env, outer_scopes, &self.columns, ordered, f);
+            }
+        };
         if let Access::Seek(seek) | Access::Lookup(_, seek) = access {
-            match seek.renew(outer_scopes, &self.env) {
+            match seek.renew(outer_scopes, (&[], &[]), &self.env) {
                 Ready::Yes => {}
                 Ready::NoRows => return Ok(true),
                 Ready::Failed => return Ok(false),
@@ -829,6 +982,7 @@ impl<'x> TableProbe<'x, '_> {
             f(rowid, row)
         };
         let meter = self.exec.options.meter.as_deref();
+        let schema = schema.as_deref();
         let planned;
         let hint = match access {
             Access::Lookup(lookup, seek) => {
@@ -838,10 +992,10 @@ impl<'x> TableProbe<'x, '_> {
             Access::Seek(seek) => &seek.hint,
             Access::Plan => {
                 planned = self.exec.extract_scan_hint(
-                    self.schema.as_deref(),
-                    &self.tmeta,
-                    &self.alias,
-                    &self.condition,
+                    schema,
+                    tmeta,
+                    alias,
+                    condition,
                     true,
                     outer_scopes,
                     &self.env,
@@ -849,19 +1003,13 @@ impl<'x> TableProbe<'x, '_> {
                 &planned
             }
         };
-        self.exec.catalog.visit_table(
-            self.schema.as_deref(),
-            &self.table,
-            hint,
-            Some(&self.needed),
-            meter,
-            &mut visit,
-        )?;
+        let catalog = self.exec.catalog;
+        catalog.visit_table(schema, table, hint, Some(needed), meter, &mut visit)?;
         Ok(true)
     }
 }
 
-impl Probe for TableProbe<'_, '_> {
+impl Probe for Prepared<'_, '_> {
     fn affinity(&self) -> Option<Affinity> {
         self.affinity
     }
@@ -874,7 +1022,7 @@ impl Probe for TableProbe<'_, '_> {
         {
             return Ok(Probed::Unsuited);
         }
-        let Ok(mut state) = self.state.try_borrow_mut() else {
+        let Ok(mut rows) = self.rows.try_borrow_mut() else {
             return Ok(Probed::Unsuited);
         };
         self.exec.charge_steps(1)?;
@@ -882,17 +1030,18 @@ impl Probe for TableProbe<'_, '_> {
             Answer::First(term) if self.order.is_some() && !exists => {
                 let mut best = Best::default();
                 let order = self.order.as_ref().expect("there is an order");
-                let usable = self.for_each_row(outer_scopes, &mut state, &mut |rowid, row| {
+                let usable = self.for_each_row(outer_scopes, &mut rows, false, &mut |rowid, row| {
                     order.offer(&mut best, rowid, row, || self.value(term, row, outer_scopes))
                 })?;
-                if !usable {
+                // The join planner knows which row comes first.
+                if !usable || (best.tied && matches!(*rows, Rows::Join(_))) {
                     return Ok(Probed::Unsuited);
                 }
                 Ok(best.value.map_or(Probed::NoRow, Probed::Row))
             }
             Answer::Any | Answer::First(_) => {
                 let mut found = Probed::NoRow;
-                let usable = self.for_each_row(outer_scopes, &mut state, &mut |_, row| {
+                let usable = self.for_each_row(outer_scopes, &mut rows, !exists, &mut |_, row| {
                     found = Probed::Row(match &self.answer {
                         Answer::First(term) if !exists => self.value(term, row, outer_scopes)?,
                         _ => SqlValue::Null,
@@ -903,7 +1052,7 @@ impl Probe for TableProbe<'_, '_> {
             }
             Answer::CountRows => {
                 let mut n = 0;
-                let usable = self.for_each_row(outer_scopes, &mut state, &mut |_, _| {
+                let usable = self.for_each_row(outer_scopes, &mut rows, false, &mut |_, _| {
                     n += 1;
                     Ok(true)
                 })?;
@@ -919,7 +1068,8 @@ impl Probe for TableProbe<'_, '_> {
                     .map(|call| self.start(call))
                     .collect::<SqlResult<Vec<_>>>()?;
                 let mut mem = self.exec.make_mem_guard();
-                let usable = self.for_each_row(outer_scopes, &mut state, &mut |_, row| {
+                let ordered = !calls.iter().all(Call::only_counts);
+                let usable = self.for_each_row(outer_scopes, &mut rows, ordered, &mut |_, row| {
                     for (call, state) in calls.iter().zip(&mut running) {
                         self.step(call, state, &mut mem, row, outer_scopes)?;
                     }
@@ -941,7 +1091,7 @@ impl QueryExec<'_> {
         stmt: &SelectStmt,
         outer_scopes: &[EvalScope<'_>],
     ) -> Option<Rc<dyn Probe + '_>> {
-        let probe = self.table_probe(stmt, outer_scopes).ok()??;
+        let probe = self.prepare(stmt, outer_scopes).ok()??;
         Some(Rc::new(probe))
     }
 }
