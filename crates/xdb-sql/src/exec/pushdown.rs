@@ -557,7 +557,7 @@ impl<'a> QueryExec<'a> {
         {
             return None;
         }
-        let mut aggregate = core.having.is_some();
+        let mut aggregate = core.having.is_some() || self.has_aggregates_to_lift(core);
         for rc in &core.columns {
             if let ResultColumn::Expr(re) = rc {
                 if expr_contains_window(&re.expr) {

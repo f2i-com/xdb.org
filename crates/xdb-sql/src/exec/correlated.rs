@@ -7,11 +7,12 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use xdb_parser::{
-    ColumnRef, Expr, FromSource, LikeOperator, ResultColumn, SelectBody, SelectCore, SelectStmt,
-    WindowSpec,
+    ColumnRef, Expr, FromSource, FunctionExpr, LikeOperator, ResultColumn, SelectBody, SelectCore,
+    SelectStmt, Span, WindowSpec,
 };
 
 use super::names::{Found, Sources};
+use super::outer_aggregates::columns_of;
 use super::QueryExec;
 use crate::eval::{any_in_expr, any_in_select, EvalScope, OuterRef, Part, ScopeColumn};
 
@@ -48,6 +49,20 @@ struct Outer<'o> {
     used: Option<Cell<u64>>,
     /// The columns of `scopes` that it refers to, or `None` once there is something else.
     columns: Option<RefCell<Option<Vec<OuterRef>>>>,
+    calls: Option<Calls<'o>>,
+}
+
+/// Looks for aggregates in subqueries that belong to the query with the subqueries.
+struct Calls<'o> {
+    is_aggregate: &'o dyn Fn(&FunctionExpr) -> bool,
+    /// Looks for a column in that query.
+    find: &'o dyn Fn(&ColumnRef) -> Found,
+    found: RefCell<Vec<Span>>,
+    /// Can the part that is looked at have aggregates? `WHERE` can if the subquery itself has some
+    /// in its results, or `GROUP BY`.
+    are_allowed: Cell<bool>,
+    /// Does the subquery that is looked at have aggregates of its own?
+    has_own: Cell<bool>,
 }
 
 impl<'o> Outer<'o> {
@@ -57,6 +72,7 @@ impl<'o> Outer<'o> {
             scopes,
             used: None,
             columns: None,
+            calls: None,
         }
     }
 
@@ -120,6 +136,30 @@ impl<'o> Outer<'o> {
         }
     }
 
+    /// Is `call`, used at `level`, an aggregate or window function, while looking for such? Then its
+    /// arguments cannot have another one.
+    fn is_noted<'a>(&self, call: &FunctionExpr, level: Option<&Level<'_, 'a>>) -> bool {
+        let Some(calls) = &self.calls else {
+            return false;
+        };
+        if !(calls.is_aggregate)(call) {
+            return call.over.is_some();
+        }
+        let columns = columns_of(call).unwrap_or_default();
+        if columns.is_empty() || columns.iter().any(|c| !Self::reaches_out(c, level)) {
+            calls.has_own.set(true);
+            return true;
+        }
+        let found: Vec<Found> = columns.into_iter().map(calls.find).collect();
+        if calls.are_allowed.get()
+            && !found.contains(&Found::Unknown)
+            && found.iter().any(|&found| found != Found::Nothing)
+        {
+            calls.found.borrow_mut().push(call.span);
+        }
+        true
+    }
+
     fn names(c: &ColumnRef, column: &ScopeColumn) -> bool {
         column.is_named(&c.column.name)
             && c.table.as_ref().is_none_or(|t| {
@@ -175,7 +215,7 @@ impl<'o> Outer<'o> {
             let offset = limit.offset.as_deref();
             std::iter::once(limit.count.as_ref()).chain(offset)
         });
-        if limit.any(|e| self.used_in(e, exec, around)) {
+        if self.allowing(false, || limit.any(|e| self.used_in(e, exec, around))) {
             return true;
         }
         let mut order_by = select.order_by.iter().flatten().map(|term| &term.expr);
@@ -197,7 +237,7 @@ impl<'o> Outer<'o> {
             SelectBody::Core(core) => self.used_in_core(exec, core, std::iter::empty(), around),
             SelectBody::Values(values) => {
                 let mut items = values.rows.iter().flat_map(|row| &row.items);
-                items.any(|e| self.used_in(e, exec, around))
+                self.allowing(true, || items.any(|e| self.used_in(e, exec, around)))
             }
             SelectBody::Compound { left, right, .. } => {
                 self.used_in_body(exec, left, around) || self.used_in_body(exec, right, around)
@@ -226,22 +266,42 @@ impl<'o> Outer<'o> {
                 replaced.any(|r| self.used_in(&r.expr, exec, Some(&level)))
             }
         };
-        if core.columns.iter().any(in_result) {
+        let had_own = self.calls.as_ref().map(|c| c.has_own.replace(false));
+        if self.allowing(true, || core.columns.iter().any(in_result)) {
             return true;
         }
+        let is_aggregate = core.group_by.is_some()
+            || core.group_by_all
+            || self.calls.as_ref().is_some_and(|c| c.has_own.get());
         if let Some(from) = &core.from {
-            if self.used_in_from(from, &level) {
+            if self.allowing(is_aggregate, || self.used_in_from(from, &level)) {
                 return true;
             }
             level.results = &core.columns;
         }
-        let mut others = (core.where_clause.iter())
-            .chain(core.group_by.iter().flatten())
-            .chain(&core.having)
-            .chain(order_by);
+        let used_in = |e: &Expr| self.used_in(e, exec, Some(&level));
+        let mut group_by = core.group_by.iter().flatten();
+        let mut after_grouping = core.having.iter().chain(order_by);
         let mut windows = core.windows.iter().flatten();
-        others.any(|e| self.used_in(e, exec, Some(&level)))
-            || windows.any(|w| self.used_in_window(&w.window, &level))
+        let is_used = self.allowing(is_aggregate, || core.where_clause.iter().any(used_in))
+            || self.allowing(false, || group_by.any(used_in))
+            || self.allowing(true, || after_grouping.any(used_in))
+            || windows.any(|w| self.used_in_window(&w.window, &level));
+        if let (Some(calls), Some(had_own)) = (&self.calls, had_own) {
+            calls.has_own.set(had_own);
+        }
+        is_used
+    }
+
+    /// Look at parts of a subquery that can have aggregates or not.
+    fn allowing(&self, are_allowed: bool, look: impl FnOnce() -> bool) -> bool {
+        let Some(calls) = &self.calls else {
+            return look();
+        };
+        let before = calls.are_allowed.replace(are_allowed);
+        let result = look();
+        calls.are_allowed.set(before);
+        result
     }
 
     fn used_in_window<'a>(&self, window: &WindowSpec, level: &Level<'_, 'a>) -> bool {
@@ -288,6 +348,7 @@ impl<'o> Outer<'o> {
             Expr::InSelect {
                 operand, select, ..
             } => self.used_in(operand, exec, level) || self.used_in_select(exec, select, level),
+            Expr::Function(call) if self.is_noted(call, level) => false,
             _ => {
                 let mut children = xdb_parser::expr_children(expr).into_iter();
                 children.any(|e| self.used_in(e, exec, level))
@@ -309,6 +370,7 @@ impl QueryExec<'_> {
             scopes,
             used: Some(Cell::new(0)),
             columns: None,
+            calls: None,
         };
         outer.used_in_select(self, select, None);
         outer.used.map_or(0, Cell::into_inner)
@@ -325,9 +387,35 @@ impl QueryExec<'_> {
             scopes,
             used: None,
             columns: Some(RefCell::new(Some(Vec::new()))),
+            calls: None,
         };
         outer.used_in_select(self, select, None);
         outer.columns?.into_inner()
+    }
+
+    /// Where in the subqueries of `expr` are aggregates that only use columns from outside of them,
+    /// among these some that `find` knows?
+    pub(super) fn calls_with_columns(
+        &self,
+        expr: &Expr,
+        is_aggregate: &dyn Fn(&FunctionExpr) -> bool,
+        find: &dyn Fn(&ColumnRef) -> Found,
+    ) -> Vec<Span> {
+        let outer = Outer {
+            scopes: &[],
+            used: None,
+            columns: None,
+            calls: Some(Calls {
+                is_aggregate,
+                find,
+                found: RefCell::default(),
+                // Those that are not in a subquery are where they belong.
+                are_allowed: Cell::new(false),
+                has_own: Cell::new(false),
+            }),
+        };
+        outer.used_in(expr, self, None);
+        outer.calls.map_or(Vec::new(), |c| c.found.into_inner())
     }
 
     /// Does `select` give the same every time as long as the database does not change?

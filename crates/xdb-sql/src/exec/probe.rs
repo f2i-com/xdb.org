@@ -610,6 +610,7 @@ impl<'a> QueryExec<'a> {
             || core.from_first
             || outer_scopes.iter().any(has_aliases)
             || self.expand_aliases(core, None, outer_scopes)?.is_some()
+            || self.has_aggregates_to_lift(core)
         {
             return Ok(None);
         }

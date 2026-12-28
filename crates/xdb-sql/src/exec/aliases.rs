@@ -29,7 +29,10 @@ pub(super) fn rewrite_columns(
 
 /// Visit every part outside nested subqueries. `f` says whether it is done with a part, whose own
 /// parts are visited otherwise.
-fn rewrite(expr: &mut Expr, f: &mut dyn FnMut(&mut Expr) -> SqlResult<bool>) -> SqlResult<()> {
+pub(super) fn rewrite(
+    expr: &mut Expr,
+    f: &mut dyn FnMut(&mut Expr) -> SqlResult<bool>,
+) -> SqlResult<()> {
     if f(expr)? {
         return Ok(());
     }

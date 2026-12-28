@@ -25,6 +25,7 @@ use crate::errors::{SqlError, SqlResult};
 use crate::eval::{
     collect_aggregates, collect_windows, eval_expr, expr_affinity, expr_collation,
     expr_contains_aggregate, expr_contains_non_window_aggregate, expr_contains_window,
+    lifted_parts, with_values_of,
     is_valid_schema_name, reject_aggregates_and_windows, reject_windows, resolve_column, check_likelihood, truth_keyword, CompiledRowPred, EvalEnv, EvalScope, ExprCollation, RowExpr,
     ScopeColumn, SelectWithMeta, SubqueryRunner, TableRowsWithMeta,
 };
@@ -47,6 +48,7 @@ mod joins;
 mod memo;
 mod names;
 mod ordered;
+mod outer_aggregates;
 mod planner;
 mod probe;
 mod pushdown;
@@ -567,28 +569,36 @@ impl<'a> QueryExec<'a> {
     ) -> SqlResult<SelectRowsMeta> {
         match &stmt.body {
             SelectBody::Core(core) => {
-                // Keep FROM-scope info available for ORDER BY resolution in single-core queries,
-                // and pass outer LIMIT/ORDER BY ALL so eligible single-table scans can push down
-                // RowidOrder / IndexOrder / TopK directly into storage.
-                let (out_cols, out_expl, out_rows, order_ctx) = self.execute_select_core(
-                    core,
-                    outer_scopes,
-                    stmt.order_by.as_deref(),
-                    stmt.order_by_all.as_ref(),
-                    stmt.limit.as_ref(),
-                    reader_cap,
-                )?;
-                let final_rows = self.apply_order_and_limit(
-                    &out_cols,
-                    out_rows,
-                    Some(&order_ctx),
-                    None,
-                    stmt.order_by.as_deref(),
-                    stmt.order_by_all.as_ref(),
-                    stmt.limit.as_ref(),
-                    outer_scopes,
-                )?;
-                Ok((out_cols, out_expl, final_rows))
+                let order_by = stmt.order_by.as_deref();
+                let lifted = self.lift_aggregates(core, order_by)?;
+                let (rewritten, order_by) = match &lifted {
+                    Some((core, order_by)) => (core, order_by.as_deref()),
+                    None => (&**core, order_by),
+                };
+                self.with_rewritten(Some(core), Some(rewritten), || {
+                    // Keep FROM-scope info available for ORDER BY resolution in single-core queries,
+                    // and pass outer LIMIT/ORDER BY ALL so eligible single-table scans can push down
+                    // RowidOrder / IndexOrder / TopK directly into storage.
+                    let (out_cols, out_expl, out_rows, order_ctx) = self.execute_select_core(
+                        rewritten,
+                        outer_scopes,
+                        order_by,
+                        stmt.order_by_all.as_ref(),
+                        stmt.limit.as_ref(),
+                        reader_cap,
+                    )?;
+                    let final_rows = self.apply_order_and_limit(
+                        &out_cols,
+                        out_rows,
+                        Some(&order_ctx),
+                        None,
+                        order_by,
+                        stmt.order_by_all.as_ref(),
+                        stmt.limit.as_ref(),
+                        outer_scopes,
+                    )?;
+                    Ok((out_cols, out_expl, final_rows))
+                })
             }
             SelectBody::Values(_) => {
                 let (out_cols, out_expl, out_rows) =
@@ -647,8 +657,12 @@ impl<'a> QueryExec<'a> {
         self.check_depth(depth)?;
         match body {
             SelectBody::Core(core) => {
+                let lifted = self.lift_aggregates(core, None)?;
+                let rewritten = lifted.as_ref().map_or(&**core, |(core, _)| core);
                 let (cols, expl, rows, _) =
-                    self.execute_select_core(core, outer_scopes, None, None, None, None)?;
+                    self.with_rewritten(Some(core), Some(rewritten), || {
+                        self.execute_select_core(rewritten, outer_scopes, None, None, None, None)
+                    })?;
                 if let Some(b) = &mut branches {
                     b.push(self.compound_branch(&cols, Some(core)));
                 }
@@ -7418,6 +7432,15 @@ impl<'a> QueryExec<'a> {
                 Ok(())
             }
             Expr::Function(f) => {
+                if let Some((calls, e)) = lifted_parts(f) {
+                    let value = |call: &Expr| {
+                        self.validate_expr_subqueries_depth(call, scopes, depth)?;
+                        Ok((SqlValue::Null, false))
+                    };
+                    return with_values_of(calls, scopes, value, |scopes| {
+                        self.validate_expr_subqueries_depth(e, scopes, depth)
+                    });
+                }
                 check_likelihood(f, self.options)?;
                 self.options.functions.validate_function_call(
                     &f.name.name,
@@ -8501,6 +8524,14 @@ fn validate_expr_columns(expr: &Expr, scopes: &[EvalScope<'_>], dqs: bool) -> Sq
             Ok(())
         }
         Expr::Function(f) => {
+            if let Some((calls, e)) = lifted_parts(f) {
+                let value = |call: &Expr| {
+                    validate_expr_columns(call, scopes, dqs)?;
+                    Ok((SqlValue::Null, false))
+                };
+                let check = |scopes: &[EvalScope<'_>]| validate_expr_columns(e, scopes, dqs);
+                return with_values_of(calls, scopes, value, check);
+            }
             for a in &f.args {
                 validate_expr_columns(a, scopes, dqs)?;
             }

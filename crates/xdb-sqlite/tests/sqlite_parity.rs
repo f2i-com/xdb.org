@@ -12658,3 +12658,107 @@ fn operands_with_subqueries_wait_like_in_sqlite() {
     ];
     check(&setup, &cases, None);
 }
+
+/// An aggregate belongs to the innermost query that has one of the columns in its arguments.
+#[test]
+fn aggregates_in_subqueries_belong_to_the_query_of_their_columns() {
+    let setup = [
+        r#"CREATE TABLE o(id INTEGER PRIMARY KEY, n INT, k TEXT COLLATE NOCASE, j TEXT)"#,
+        r#"INSERT INTO o VALUES(1, 1, 'a', '[1]'), (2, 1, 'b', '[2]'), (3, 2, 'c', '{}'), (4, 2, NULL, NULL), (5, 2, 'e', '[3]'), (6, 3, 'f', '4')"#,
+        r#"CREATE TABLE a(id INTEGER PRIMARY KEY, v INT, s TEXT)"#,
+        r#"INSERT INTO a VALUES(1, 1, 'x'), (2, 2, 'y'), (3, 3, 'B'), (4, 5, NULL)"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT n, (SELECT count(o.id)), (SELECT max(o.id) FROM a) FROM o GROUP BY n"#,
+            r#"1,2,2; 2,3,5; 3,1,6"#,
+        ),
+        (r#"SELECT (SELECT max(o.n)) FROM o"#, r#"3"#),
+        (r#"SELECT (SELECT sum(o.n) FROM a) FROM o"#, r#"11"#),
+        (
+            r#"SELECT (SELECT max(o.id)), (SELECT avg(o.id)) FROM o WHERE 0"#,
+            r#"NULL,NULL"#,
+        ),
+        (
+            r#"SELECT n, (SELECT count(*) FROM a WHERE a.v <= min(o.id)), (SELECT count(*) FROM a WHERE a.v <= count(o.id) + o.n), max(o.id) FROM o GROUP BY n"#,
+            r#"1,1,3,2; 2,3,4,5; 3,4,3,6"#,
+        ),
+        (
+            r#"SELECT n FROM o GROUP BY n HAVING (SELECT max(o.id) FROM a) > 2"#,
+            r#"2; 3"#,
+        ),
+        (
+            r#"SELECT n FROM o GROUP BY n ORDER BY (SELECT v FROM a WHERE a.v = 1 ORDER BY count(o.id)), (SELECT count(o.id) FROM a), n DESC"#,
+            r#"3; 1; 2"#,
+        ),
+        (
+            r#"SELECT n, (SELECT count(a.id) + count(o.id) FROM a), (SELECT sum(a.v + o.n) FROM a) FROM o GROUP BY n"#,
+            r#"1,6,15; 2,7,19; 3,5,23"#,
+        ),
+        (
+            r#"SELECT n, (SELECT (SELECT count(o.id) + a.v) FROM a WHERE a.id = o.n) FROM o GROUP BY n"#,
+            r#"1,3; 2,5; 3,4"#,
+        ),
+        (
+            r#"SELECT n, (SELECT max(q) FROM (SELECT sum(o.id) AS q FROM a)), (WITH w AS (SELECT min(o.id) AS q) SELECT q FROM w), (VALUES (max(o.id))) FROM o GROUP BY n"#,
+            r#"1,3,1,2; 2,12,3,5; 3,6,6,6"#,
+        ),
+        (
+            r#"SELECT n, (SELECT count(o.id) UNION SELECT 9 ORDER BY 1 DESC LIMIT 1), 4 IN (SELECT a.v + count(o.id) FROM a) FROM o GROUP BY n"#,
+            r#"1,9,1; 2,9,1; 3,9,1"#,
+        ),
+        (
+            r#"SELECT n, (SELECT count(DISTINCT o.k) FROM a), (SELECT count(o.id) FILTER (WHERE o.k > 'b') FROM a), (SELECT group_concat(o.k, '-' ORDER BY o.id DESC)) FROM o GROUP BY n"#,
+            r#"1,2,0,'b-a'; 2,2,2,'e-c'; 3,1,1,'f'"#,
+        ),
+        (
+            r#"SELECT n, (SELECT max(o.k) = 'B'), (SELECT count(*) FROM a WHERE a.s = max(o.k) GROUP BY a.v), (SELECT json_array(json_group_array(o.id))) FROM o GROUP BY n"#,
+            r#"1,0,NULL,'[[1,2]]'; 2,0,NULL,'[[3,4,5]]'; 3,0,NULL,'[[6]]'"#,
+        ),
+        (
+            r#"SELECT n, (SELECT count(*)), (SELECT max(1) FROM a), (SELECT count(k) FROM a), (SELECT count(v) FROM a) FROM o GROUP BY n"#,
+            r#"1,1,1,2,4; 2,1,1,2,4; 3,1,1,1,4"#,
+        ),
+        (
+            r#"SELECT n, sum((SELECT count(o.id))) OVER (ORDER BY n) FROM o GROUP BY n"#,
+            r#"1,2; 2,5; 3,6"#,
+        ),
+        (
+            r#"SELECT * FROM (SELECT n, row_number() OVER (ORDER BY (SELECT count(o.id)), n) AS i FROM o GROUP BY n) ORDER BY i"#,
+            r#"3,1; 1,2; 2,3"#,
+        ),
+        (
+            r#"SELECT v, (SELECT (SELECT max(o.id) + a.v) FROM o WHERE o.n = a.v) FROM a"#,
+            r#"1,3; 2,7; 3,9; 5,NULL"#,
+        ),
+        (
+            r#"SELECT v FROM a WHERE EXISTS (SELECT (SELECT count(o.id)) FROM o WHERE o.n = a.v AND 0)"#,
+            r#"1; 2; 3; 5"#,
+        ),
+        (
+            r#"SELECT * FROM (SELECT (SELECT max(o.id)) AS m FROM o) WHERE m > 5"#,
+            r#"6"#,
+        ),
+        (
+            r#"SELECT * FROM (SELECT (SELECT max(o.id)) AS m FROM o) WHERE m > 6"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT n, (max(id), 1) = (SELECT max(o.id), 1) FROM o GROUP BY n"#,
+            r#"1,1; 2,1; 3,1"#,
+        ),
+        (
+            r#"SELECT n, (SELECT count(*) FROM a WHERE a.v < count(o.id)) FROM o GROUP BY n"#,
+            r#"1,1; 2,2; 3,0"#,
+        ),
+        (
+            r#"SELECT (SELECT s FROM a WHERE v = max(o.n)) FROM o"#,
+            r#"error: misuse of aggregate function max()"#,
+        ),
+        (
+            r#"SELECT n, (SELECT count(o.nope) FROM a) FROM o GROUP BY n"#,
+            r#"error: no such column: o.nope"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}

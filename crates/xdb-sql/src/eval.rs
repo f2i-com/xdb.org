@@ -28,6 +28,8 @@ use crate::functions::{
 };
 use crate::utf8::{text_bytes_of, MemoryGuard};
 
+mod lifted;
+pub(crate) use lifted::{lifted_column, lifted_parts, with_lifted, with_values_of};
 mod membership;
 mod operands;
 use membership::{Membership, SortedRows};
@@ -1205,6 +1207,7 @@ pub fn expr_affinity(expr: &Expr, scopes: &[EvalScope<'_>]) -> Option<Affinity> 
             }
             None
         }
+        Expr::Function(f) => lifted_parts(f).and_then(|(_, e)| expr_affinity(e, scopes)),
         _ => None,
     }
 }
@@ -1260,6 +1263,9 @@ fn expr_collation_ref<'a>(expr: &'a Expr, scopes: &[EvalScope<'a>]) -> BorrowedC
             BorrowedCollation::NONE
         }
         Expr::Function(f) => {
+            if let Some((_, e)) = lifted_parts(f) {
+                return expr_collation_ref(e, scopes);
+            }
             for a in &f.args {
                 let ac = expr_collation_ref(a, scopes);
                 if ac.explicit {
@@ -1703,6 +1709,11 @@ pub fn eval_expr_tagged(
             }
         }
         Expr::Function(f) => {
+            if let Some((calls, e)) = lifted_parts(f) {
+                let value = |call: &Expr| eval_expr_tagged(call, scopes, env);
+                let run = |scopes: &[EvalScope<'_>]| eval_expr_tagged(e, scopes, env);
+                return with_values_of(calls, scopes, value, run);
+            }
             if f.over.is_some() {
                 return Err(SqlError::runtime(format!(
                     "misuse of window function {}()",
