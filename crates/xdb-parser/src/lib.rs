@@ -25,7 +25,7 @@ pub use ast::*;
 pub use errors::{ParseResult, SqlParseError, SqlParseErrorKind};
 pub use parser::{ParseOptions, ParsedAt, Parser};
 pub use schema::{
-    build_index, build_table, declared_type, expr_children, get_int32_token,
+    any_child, build_index, build_table, declared_type, expr_children, get_int32_token,
     is_constant_or_function, BuildOptions, CheckDefinition, ColumnDefinition, ColumnHidden,
     DeclaredType, ForeignKeyDefinition, IndexColumnDefinition, IndexDefinition, IndexOrigin,
     OnError, PrimaryKeyColumn, TableDefinition,

@@ -302,7 +302,7 @@ struct SimpleTerm {
     distinct: bool,
     from: Relation,
     filter: Option<Expr>,
-    items: Vec<ProjectedItem>,
+    items: Vec<ProjectedItem<'static>>,
 }
 
 /// A result of a [`SimpleTerm`].
@@ -1065,10 +1065,11 @@ impl<'a> QueryExec<'a> {
         let alias = ft.alias.as_ref().unwrap_or(&ft.name).name.as_str();
         let from = CteTable::new(columns.to_vec(), Vec::new(), Rest::Done, MemoryGuard::new(None))
             .relation(alias)?;
+        let items = expand_result_columns(checker, core, &from)?;
         Ok(Some(SimpleTerm {
             distinct: term.distinct,
             filter: core.where_clause.clone(),
-            items: expand_result_columns(checker, core, &from)?,
+            items: items.into_iter().map(ProjectedItem::into_owned).collect(),
             from,
         }))
     }

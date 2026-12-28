@@ -995,7 +995,7 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
             pk: t.pk.as_ref(),
             col: &col,
             outer: &outer,
-            all_scopes: &all_scopes,
+            all_scopes: &|| &all_scopes,
             estimated_rows: t.estimated_rows,
         };
         Some(f(&target, &tagged))

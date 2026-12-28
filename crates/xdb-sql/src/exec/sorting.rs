@@ -143,7 +143,7 @@ impl QueryExec<'_> {
         &self,
         terms: &[OrderingTerm],
         wanted: usize,
-        items: &[ProjectedItem],
+        items: &[ProjectedItem<'_>],
         out_cols: &[ScopeColumn],
         from: FromNames<'_>,
         rows: &mut Vec<Vec<SqlValue>>,

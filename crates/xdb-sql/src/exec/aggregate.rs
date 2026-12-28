@@ -147,7 +147,7 @@ struct Plan<'p, 'env> {
     env: &'p EvalEnv<'env>,
     core: &'p SelectCore,
     rel: &'p Relation,
-    expanded: &'p [ProjectedItem],
+    expanded: &'p [ProjectedItem<'p>],
     outer_scopes: &'p [EvalScope<'p>],
     keys: Vec<(Input<'p, 'env>, Equality<'env>)>,
     /// Each different aggregate once.
@@ -206,14 +206,14 @@ impl QueryExec<'_> {
     /// The groups of a query with aggregates on a single table, whose rows are not collected.
     /// `None`, before any is read, if there is no such way.
     #[allow(clippy::type_complexity)]
-    pub(super) fn try_streaming_aggregate(
+    pub(super) fn try_streaming_aggregate<'q>(
         &self,
-        core: &SelectCore,
+        core: &'q SelectCore,
         outer_order_by: Option<&[OrderingTerm]>,
         needed_col_names: Option<&[&str]>,
         outer_scopes: &[EvalScope<'_>],
         env: &EvalEnv<'_>,
-    ) -> SqlResult<Option<(Relation, Vec<ProjectedItem>, Vec<Vec<SqlValue>>, Vec<PrecomputedRow>)>>
+    ) -> SqlResult<Option<(Relation, Vec<ProjectedItem<'q>>, Vec<Vec<SqlValue>>, Vec<PrecomputedRow>)>>
     {
         if !self.is_aggregate_query(core) || core.windows.is_some() || core.from_first {
             return Ok(None);
@@ -224,7 +224,7 @@ impl QueryExec<'_> {
         let rel = &source.rel;
         let expanded = expand_result_columns(self, core, rel)?;
         let order_by = outer_order_by.unwrap_or(&[]).iter().map(|t| &t.expr);
-        let evaluated = expanded.iter().map(|p| &p.expr).chain(&core.having);
+        let evaluated = expanded.iter().map(|p| &*p.expr).chain(&core.having);
         if evaluated.chain(order_by).any(expr_contains_window) {
             return Ok(None);
         }
@@ -598,7 +598,7 @@ impl QueryExec<'_> {
     pub(super) fn aggregate_calls<'p>(
         &self,
         core: &'p SelectCore,
-        expanded: &'p [ProjectedItem],
+        expanded: &'p [ProjectedItem<'p>],
         outer_order_by: Option<&'p [OrderingTerm]>,
         more: &[&'p Expr],
     ) -> SqlResult<AggregateCalls<'p>> {
@@ -646,7 +646,7 @@ impl QueryExec<'_> {
         &self,
         core: &SelectCore,
         rel: &Relation,
-        expanded: &[ProjectedItem],
+        expanded: &[ProjectedItem<'_>],
         outer_scopes: &[EvalScope<'_>],
         env: &EvalEnv<'_>,
     ) -> SqlResult<Grouping> {
@@ -654,7 +654,7 @@ impl QueryExec<'_> {
         let mut terms: Vec<Expr> = Vec::new();
         if core.group_by_all {
             let plain = |e: &&Expr| !is_aggregate(e) && !expr_contains_window(e);
-            terms.extend(expanded.iter().map(|p| &p.expr).filter(plain).cloned());
+            terms.extend(expanded.iter().map(|p| &*p.expr).filter(plain).cloned());
         }
         let listed = core.group_by.as_deref().filter(|_| !core.group_by_all);
         for (i, term) in listed.unwrap_or(&[]).iter().enumerate() {
@@ -685,7 +685,7 @@ impl QueryExec<'_> {
                 return Err(SqlError::runtime(AGGREGATE_IN_GROUP_BY));
             }
             reject_windows(&item.expr)?;
-            let item = item.expr.clone();
+            let item = Expr::clone(&item.expr);
             terms.push(match collation {
                 Some(name) => Expr::Collate {
                     span: term.span(),
@@ -753,7 +753,7 @@ impl QueryExec<'_> {
         &self,
         core: &SelectCore,
         rel: &Relation,
-        expanded: &[ProjectedItem],
+        expanded: &[ProjectedItem<'_>],
         grouping: &Grouping,
         calls: &AggregateCalls<'_>,
         outer_scopes: &[EvalScope<'_>],
@@ -796,7 +796,7 @@ impl QueryExec<'_> {
         &'p self,
         core: &'p SelectCore,
         rel: &'p Relation,
-        expanded: &'p [ProjectedItem],
+        expanded: &'p [ProjectedItem<'p>],
         outer_order_by: Option<&'p [OrderingTerm]>,
         calls: &AggregateCalls<'p>,
         grouping: &'p Grouping,
@@ -821,7 +821,7 @@ impl QueryExec<'_> {
                 inner = operand;
             }
             let alias_of = |name: &str| {
-                let is_named = |p: &&ProjectedItem| {
+                let is_named = |p: &&ProjectedItem<'_>| {
                     let alias = p.explicit_alias.as_deref();
                     alias.is_some_and(|a| a.eq_ignore_ascii_case(name))
                 };
@@ -1434,7 +1434,7 @@ impl<'p> Having<'p> {
     pub(super) fn new(
         core: &'p SelectCore,
         rel: &'p Relation,
-        expanded: &'p [ProjectedItem],
+        expanded: &'p [ProjectedItem<'p>],
         outer_scopes: &'p [EvalScope<'p>],
     ) -> Self {
         let mut names = HashSet::new();
@@ -1443,7 +1443,7 @@ impl<'p> Having<'p> {
         }
         let named = expanded
             .iter()
-            .filter_map(|p| Some((p.explicit_alias.as_deref()?, &p.expr)))
+            .filter_map(|p| Some((p.explicit_alias.as_deref()?, &*p.expr)))
             .filter(|(alias, _)| names.contains(&alias.to_ascii_lowercase()))
             .collect();
         Self {
@@ -1510,14 +1510,14 @@ fn type_of(e: &Expr, scopes: &[EvalScope<'_>]) -> (Affinity, SharedStr) {
 
 /// The names given to results with `AS`, for a scope to check expressions in.
 fn aliases_without_values<'p>(
-    items: impl Iterator<Item = &'p ProjectedItem>,
+    items: impl Iterator<Item = &'p ProjectedItem<'p>>,
     scopes: &[EvalScope<'_>],
 ) -> Aliases {
     items
         .filter_map(|p| {
-            let alias = p.explicit_alias.as_ref()?;
+            let alias = p.explicit_alias.clone()?;
             let (affinity, collation) = type_of(&p.expr, scopes);
-            Some((alias.into(), SqlValue::Null, affinity, collation))
+            Some((alias, SqlValue::Null, affinity, collation))
         })
         .collect()
 }
@@ -1545,9 +1545,9 @@ fn same_expr(a: &Expr, b: &Expr) -> bool {
 pub(super) fn group_key_items<'p>(
     core: &SelectCore,
     rel: &Relation,
-    expanded: &'p [ProjectedItem],
+    expanded: &'p [ProjectedItem<'p>],
 ) -> Vec<(usize, &'p Expr)> {
-    let item_of = |term: &Expr| -> Option<&'p ProjectedItem> {
+    let item_of = |term: &Expr| -> Option<&'p ProjectedItem<'p>> {
         if let Some((position, _)) = integer_ordinal_with_collation(term) {
             return expanded.get(position.wrapping_sub(1));
         }
@@ -1571,7 +1571,7 @@ pub(super) fn group_key_items<'p>(
     };
     let terms = core.group_by.iter().flatten().enumerate();
     terms
-        .filter_map(|(i, term)| Some((i, &item_of(term)?.expr)))
+        .filter_map(|(i, term)| Some((i, &*item_of(term)?.expr)))
         .filter(|(_, e)| !is_column(e))
         .collect()
 }

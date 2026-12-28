@@ -3,6 +3,7 @@
 //! stored in an index B-tree with an unpacked search key.
 
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 use xdb_core::value::collation::{
     compare_bytes_binary, compare_bytes_nocase_utf8, compare_bytes_rtrim_utf8, BuiltinCollation,
@@ -99,6 +100,30 @@ pub fn make_key_info(
     })
 }
 
+/// [`key_info_for_index`], which `index` keeps for the next time unless the connection has
+/// collations of its own.
+pub(crate) fn kept_key_info(
+    index: &IndexInfo,
+    encoding: TextEncoding,
+    registry: Option<&CollationRegistry>,
+) -> SqliteResult<Arc<KeyInfo>> {
+    let make = || Ok(Arc::new(key_info_for_index(index, encoding, registry)?));
+    if !registry.is_none_or(|r| r.is_built_in() && r.encoding() == encoding) {
+        return make();
+    }
+    let kept = match index.kept.key_info.get() {
+        Some(kept) => kept,
+        None => {
+            let made = make()?;
+            index.kept.key_info.get_or_init(|| made)
+        }
+    };
+    match kept.encoding == encoding {
+        true => Ok(Arc::clone(kept)),
+        false => make(),
+    }
+}
+
 /// `sqlite3KeyInfoOfIndex` for an [`IndexInfo`] (or WITHOUT ROWID primary-key B-tree).
 pub fn key_info_for_index(
     index: &IndexInfo,
@@ -136,7 +161,8 @@ enum PreparedField {
     Real(f64),
     Text {
         stored_bytes: Vec<u8>,
-        utf8_bytes: Vec<u8>,
+        /// `None` if the stored bytes are UTF-8.
+        utf8_bytes: Option<Vec<u8>>,
     },
     Blob(Vec<u8>),
 }
@@ -167,7 +193,7 @@ fn ord_to_i32(o: Ordering) -> i32 {
 /// An unpacked search key (SQLite's `UnpackedRecord`) for [`crate::btree::IndexCursor`].
 #[derive(Debug, Clone)]
 pub struct SearchKey {
-    pub key_info: KeyInfo,
+    pub key_info: Arc<KeyInfo>,
     pub default_rc: i8,
     pub corrupt: bool,
     pub eq_seen: bool,
@@ -175,9 +201,13 @@ pub struct SearchKey {
 }
 
 impl SearchKey {
-    pub fn new(key_info: KeyInfo, values: &[SqlValue], default_rc: i8) -> SqliteResult<Self> {
+    pub fn new(
+        key_info: impl Into<Arc<KeyInfo>>,
+        values: &[SqlValue],
+        default_rc: i8,
+    ) -> SqliteResult<Self> {
         let mut key = Self {
-            key_info,
+            key_info: key_info.into(),
             default_rc,
             corrupt: false,
             eq_seen: false,
@@ -206,7 +236,7 @@ impl SearchKey {
                 SqlValue::Real(r) => PreparedField::Real(*r),
                 SqlValue::Text(b) => PreparedField::Text {
                     stored_bytes: encode_utf8_to_stored_text(b, enc),
-                    utf8_bytes: b.to_vec(),
+                    utf8_bytes: (enc != TextEncoding::Utf8).then(|| b.to_vec()),
                 },
                 SqlValue::Blob(b) => PreparedField::Blob(b.to_vec()),
             };
@@ -377,7 +407,8 @@ impl RecordKey for SearchKey {
                         rc = match &self.key_info.collations[i] {
                             None => ord_to_i32(compare_bytes_binary(&rec_slice, stored_bytes)),
                             Some(coll) => {
-                                self.compare_collated(coll, &rec_slice, stored_bytes, utf8_bytes)
+                                let utf8 = utf8_bytes.as_ref().unwrap_or(stored_bytes);
+                                self.compare_collated(coll, &rec_slice, stored_bytes, utf8)
                             }
                         };
                     }

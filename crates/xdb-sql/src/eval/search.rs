@@ -23,7 +23,7 @@ pub fn any_in_expr(expr: &Expr, test: Test<'_>) -> bool {
             operand, select, ..
         } => any(operand) || any_in_select(select, test),
         Expr::Subquery { select, .. } | Expr::Exists { select, .. } => any_in_select(select, test),
-        _ => xdb_parser::expr_children(expr).into_iter().any(any),
+        _ => xdb_parser::any_child(expr, any),
     }
 }
 

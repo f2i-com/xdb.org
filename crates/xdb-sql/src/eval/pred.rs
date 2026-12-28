@@ -12,7 +12,7 @@ use xdb_core::value::{
 };
 use xdb_core::{Affinity, SqlValue, TextEncoding};
 use xdb_parser::{
-    expr_children, BinaryOp, ColumnRef, Expr, LikeOperator, NumberLiteral, SelectStmt, UnaryOp,
+    any_child, BinaryOp, ColumnRef, Expr, LikeOperator, NumberLiteral, SelectStmt, UnaryOp,
 };
 
 use super::{
@@ -339,7 +339,7 @@ fn constant(expr: &Expr, env: &EvalEnv<'_>) -> Option<SqlValue> {
 }
 
 fn mentions_column(expr: &Expr) -> bool {
-    matches!(expr, Expr::Column(_)) || expr_children(expr).into_iter().any(mentions_column)
+    matches!(expr, Expr::Column(_)) || any_child(expr, mentions_column)
 }
 
 /// Does `expr` depend on nothing but its row (and the connection)?

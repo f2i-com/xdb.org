@@ -3,7 +3,7 @@
 //! and the `db->init.busy` paths of `build.c`, `trigger.c`, and `vtab.c`).
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use xdb_core::{Affinity, SqlValue, TextEncoding};
 use xdb_parser::{
@@ -14,7 +14,9 @@ use xdb_parser::{
     TriggerEventKind, TriggerTime,
 };
 
+use crate::access::KeyInfo;
 use crate::btree::Btree;
+use crate::database::IndexPlan;
 use crate::errors::{SqliteError, SqliteResult};
 use crate::format::RawDbHeader;
 use crate::schema::default_value::column_default_value;
@@ -101,6 +103,21 @@ pub struct IndexInfo {
     pub key_count: usize,
     pub columns: Vec<IndexColumnInfo>,
     pub definition: IndexDefinition,
+    pub(crate) kept: Kept,
+}
+
+/// What reading an index needs to know, worked out from its [`IndexInfo`] the first time. A copy
+/// starts without it.
+#[derive(Debug, Default)]
+pub(crate) struct Kept {
+    pub key_info: OnceLock<Arc<KeyInfo>>,
+    pub plan: OnceLock<Arc<IndexPlan>>,
+}
+
+impl Clone for Kept {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -193,7 +210,7 @@ impl SchemaCatalog {
         let lookup = if key == "sqlite_schema" {
             "sqlite_master"
         } else {
-            key.as_str()
+            &*key
         };
         self.objects.get(lookup)
     }
@@ -206,7 +223,7 @@ impl SchemaCatalog {
     }
 
     pub fn index(&self, name: &str) -> Option<&Arc<IndexInfo>> {
-        self.index_map.get(&ascii_fold(name))
+        self.index_map.get(&*ascii_fold(name))
     }
 
     pub fn view(&self, name: &str) -> Option<&Arc<ViewInfo>> {
@@ -217,7 +234,7 @@ impl SchemaCatalog {
     }
 
     pub fn trigger(&self, name: &str) -> Option<&Arc<TriggerInfo>> {
-        self.trigger_map.get(&ascii_fold(name))
+        self.trigger_map.get(&*ascii_fold(name))
     }
 
     pub fn virtual_table(&self, name: &str) -> Option<&Arc<VirtualTableInfo>> {
@@ -450,7 +467,7 @@ impl<'a> SchemaLoader<'a> {
             Some(n) => n,
             None => return Err(self.corrupt("")),
         };
-        let Some(&idx_id) = self.indexes_by_name.get(&ascii_fold(name)) else {
+        let Some(&idx_id) = self.indexes_by_name.get(&*ascii_fold(name)) else {
             return Err(self.corrupt("orphan index"));
         };
         let t = get_u32(root_text);
@@ -551,7 +568,7 @@ impl<'a> SchemaLoader<'a> {
         let lookup = if key == "sqlite_schema" {
             "sqlite_master"
         } else {
-            key.as_str()
+            &*key
         };
         self.tables_by_name.get(lookup).copied()
     }
@@ -585,7 +602,7 @@ impl<'a> SchemaLoader<'a> {
             }
             return Ok(None);
         }
-        if self.indexes_by_name.contains_key(&ascii_fold(&z_name)) {
+        if self.indexes_by_name.contains_key(&*ascii_fold(&z_name)) {
             return Err(self.corrupt(format!("there is already an index named {z_name}")));
         }
         Ok(Some(z_name))
@@ -618,7 +635,7 @@ impl<'a> SchemaLoader<'a> {
         let mut idx_ids = Vec::with_capacity(def.indexes.len());
         for d in &def.indexes {
             let key = ascii_fold(&d.name);
-            if self.indexes_by_name.contains_key(&key) {
+            if self.indexes_by_name.contains_key(&*key) {
                 return Err(SqliteError::corrupt(format!(
                     "schema: automatic index {} of table {z_name} collides with an existing index",
                     d.name
@@ -638,7 +655,7 @@ impl<'a> SchemaLoader<'a> {
                 table_id,
             });
             idx_ids.push(idx_id);
-            self.indexes_by_name.insert(key, idx_id);
+            self.indexes_by_name.insert(key.into_owned(), idx_id);
         }
         self.table_arena.push(TableRec {
             kind: TableKind::Table,
@@ -650,7 +667,7 @@ impl<'a> SchemaLoader<'a> {
             view: None,
             vtab: None,
         });
-        self.tables_by_name.insert(ascii_fold(&z_name), table_id);
+        self.tables_by_name.insert(ascii_fold(&z_name).into_owned(), table_id);
         self.created.push((TableKind::Table, table_id));
         Ok(())
     }
@@ -691,7 +708,7 @@ impl<'a> SchemaLoader<'a> {
             view: Some(view),
             vtab: None,
         });
-        self.tables_by_name.insert(ascii_fold(&z_name), table_id);
+        self.tables_by_name.insert(ascii_fold(&z_name).into_owned(), table_id);
         self.created.push((TableKind::View, table_id));
         Ok(())
     }
@@ -733,7 +750,7 @@ impl<'a> SchemaLoader<'a> {
             view: None,
             vtab: Some(vtab),
         });
-        self.tables_by_name.insert(ascii_fold(&z_name), table_id);
+        self.tables_by_name.insert(ascii_fold(&z_name).into_owned(), table_id);
         self.created.push((TableKind::Virtual, table_id));
         Ok(())
     }
@@ -764,7 +781,7 @@ impl<'a> SchemaLoader<'a> {
             };
             return Err(self.corrupt(format!("there is already a {kind_word} named {z_name}")));
         }
-        if self.indexes_by_name.contains_key(&ascii_fold(&z_name)) {
+        if self.indexes_by_name.contains_key(&*ascii_fold(&z_name)) {
             let msg = if stmt.if_not_exists {
                 String::new()
             } else {
@@ -796,7 +813,7 @@ impl<'a> SchemaLoader<'a> {
             return Err(self.corrupt("invalid rootpage"));
         }
         self.table_arena[table_id].indexes.insert(0, idx_id);
-        self.indexes_by_name.insert(ascii_fold(&z_name), idx_id);
+        self.indexes_by_name.insert(ascii_fold(&z_name).into_owned(), idx_id);
         Ok(())
     }
 
@@ -818,7 +835,7 @@ impl<'a> SchemaLoader<'a> {
         let z_name = stmt.name.name.clone();
         let t_z_name = self.table_arena[table_id].z_name.clone();
         self.check_object_name(&z_name, "trigger", &t_z_name)?;
-        if self.triggers_by_name.contains_key(&ascii_fold(&z_name)) {
+        if self.triggers_by_name.contains_key(&*ascii_fold(&z_name)) {
             let msg = if stmt.if_not_exists {
                 String::new()
             } else {
@@ -860,7 +877,7 @@ impl<'a> SchemaLoader<'a> {
         };
         let id = self.trigger_list.len();
         self.trigger_list.push(info);
-        self.triggers_by_name.insert(ascii_fold(&z_name), id);
+        self.triggers_by_name.insert(ascii_fold(&z_name).into_owned(), id);
         Ok(())
     }
 
@@ -1029,6 +1046,7 @@ impl<'a> SchemaLoader<'a> {
                     key_count: d.key_count,
                     columns,
                     definition: d.clone(),
+                    kept: Kept::default(),
                 })
             })
             .collect();
@@ -1145,21 +1163,21 @@ impl<'a> SchemaLoader<'a> {
             SchemaObject::Table(schema_table.clone()),
         );
         for t in &tables {
-            objects.insert(ascii_fold(&t.name), SchemaObject::Table(t.clone()));
+            objects.insert(ascii_fold(&t.name).into_owned(), SchemaObject::Table(t.clone()));
         }
         for v in &views {
-            objects.insert(ascii_fold(&v.name), SchemaObject::View(v.clone()));
+            objects.insert(ascii_fold(&v.name).into_owned(), SchemaObject::View(v.clone()));
         }
         for vt in &virtual_tables {
-            objects.insert(ascii_fold(&vt.name), SchemaObject::VirtualTable(vt.clone()));
+            objects.insert(ascii_fold(&vt.name).into_owned(), SchemaObject::VirtualTable(vt.clone()));
         }
         let mut index_map = HashMap::new();
         for idx in &indexes {
-            index_map.insert(ascii_fold(&idx.name), idx.clone());
+            index_map.insert(ascii_fold(&idx.name).into_owned(), idx.clone());
         }
         let mut trigger_map = HashMap::new();
         for tr in &triggers {
-            trigger_map.insert(ascii_fold(&tr.name), tr.clone());
+            trigger_map.insert(ascii_fold(&tr.name).into_owned(), tr.clone());
         }
 
         SchemaCatalog {

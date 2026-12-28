@@ -273,7 +273,7 @@ impl<'a> SqliteSqlCatalog<'a> {
         visit: &mut VisitRow<'_>,
     ) -> SqlResult<bool> {
         let has_rowid = !reader.info().without_rowid;
-        let mut buf = vec![SqlValue::Null; reader.info().columns.len()];
+        let new_buf = || vec![SqlValue::Null; reader.info().columns.len()];
         match hint {
             TableScanHint::IndexRange {
                 index_name,
@@ -281,6 +281,7 @@ impl<'a> SqliteSqlCatalog<'a> {
                 high,
             } if has_rowid => {
                 let mut visited = false;
+                let mut buf = new_buf();
                 let done = self.walk_index_range(
                     reader,
                     index_name,
@@ -314,6 +315,7 @@ impl<'a> SqliteSqlCatalog<'a> {
                 }
             }
             TableScanHint::IndexEqRange { .. } if has_rowid => {
+                let mut buf = new_buf();
                 let done = self.walk_eq_range(reader, hint, stored_cids, meter, &mut |rid, row| {
                     row.read_into(&mut buf, stored_cids)?;
                     visit(Some(rid), &buf)
@@ -367,6 +369,9 @@ impl<'a> SqliteSqlCatalog<'a> {
         };
         let total_cols = info.columns.len();
         let has_rowid = !info.without_rowid;
+        if self.visit_by_index(reader, hint, &stored_cids, meter, visit)? {
+            return Ok(());
+        }
         let mut buf = vec![SqlValue::Null; total_cols];
 
         match hint {
@@ -416,9 +421,6 @@ impl<'a> SqliteSqlCatalog<'a> {
                 return Ok(());
             }
             _ => {}
-        }
-        if self.visit_by_index(reader, hint, &stored_cids, meter, visit)? {
-            return Ok(());
         }
 
         // Fallback for remaining hints (RowidIn, IndexRange, RowidOrder, IndexOrder, TopK)
@@ -2763,11 +2765,11 @@ impl SqlCatalog for SqliteSqlCatalog<'_> {
 fn stored_columns(info: &TableInfo, needed: Option<&[usize]>) -> Option<Vec<usize>> {
     let is_virtual = |cid: usize| info.columns[cid].hidden == ColumnHiddenKind::Virtual;
     let cids: Vec<usize> = match needed {
-        Some(cids) => cids
-            .iter()
-            .copied()
-            .filter(|&cid| cid < info.columns.len())
-            .collect(),
+        Some(needed) => {
+            let mut cids = Vec::with_capacity(needed.len());
+            cids.extend(needed.iter().filter(|&&cid| cid < info.columns.len()));
+            cids
+        }
         None => (0..info.columns.len()).collect(),
     };
     (!cids.iter().any(|&cid| is_virtual(cid))).then_some(cids)

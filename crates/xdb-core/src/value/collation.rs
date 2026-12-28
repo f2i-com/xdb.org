@@ -335,6 +335,11 @@ impl CollationRegistry {
             .is_some_and(|m| m.remove(&key).is_some())
     }
 
+    /// Are the built-in collations all there are?
+    pub fn is_built_in(&self) -> bool {
+        self.custom.as_ref().is_none_or(HashMap::is_empty)
+    }
+
     /// Return the names of all registered custom collations (excluding built-ins).
     pub fn custom_names(&self) -> Vec<String> {
         let Some(ref custom) = self.custom else {

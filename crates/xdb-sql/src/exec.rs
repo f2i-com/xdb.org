@@ -1,5 +1,6 @@
 //! Full SQLite 3.54.1 + XDB dialect `SELECT` query planner and executor.
 
+use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -1433,7 +1434,7 @@ impl<'a> QueryExec<'a> {
             && outer_scopes.is_empty()
             && expanded.iter().all(|p| {
                 p.direct_col.is_some()
-                    || matches!(&p.expr, Expr::Function(f) if f.over.is_some())
+                    || matches!(&*p.expr, Expr::Function(f) if f.over.is_some())
             });
         if has_windows {
             if use_columnar_windows {
@@ -1508,7 +1509,7 @@ impl<'a> QueryExec<'a> {
                         .clone()
                         .unwrap_or(SharedStr::BINARY);
                     let source_table = if p.explicit_alias.is_none() {
-                        if let Expr::Column(c) = &p.expr {
+                        if let Expr::Column(c) = &*p.expr {
                             c.table.as_ref().map(|t| SharedStr::from(&t.name)).or_else(|| {
                                 rel.columns
                                     .iter()
@@ -1623,7 +1624,7 @@ impl<'a> QueryExec<'a> {
                 for p in &expanded {
                     if let Some(didx) = p.direct_col {
                         col_use_count[didx] += 1;
-                    } else if let Expr::Function(f) = &p.expr {
+                    } else if let Expr::Function(f) = &*p.expr {
                         if let Some(widx) = win_cols.iter().position(|wc| {
                             wc.span_start == f.span.start && wc.span_end == f.span.end
                         }) {
@@ -1639,7 +1640,7 @@ impl<'a> QueryExec<'a> {
                         } else {
                             proj_plan.push(WinProj::ColClone(didx));
                         }
-                    } else if let Expr::Function(f) = &p.expr {
+                    } else if let Expr::Function(f) = &*p.expr {
                         let widx = win_cols
                             .iter()
                             .position(|wc| {
@@ -1718,7 +1719,7 @@ impl<'a> QueryExec<'a> {
                     };
                     let sslice = [sc];
                     if compiled.is_empty() && !has_pre {
-                        compiled = compile_all(expanded.iter().map(|p| &p.expr), &sslice, &env);
+                        compiled = compile_all(expanded.iter().map(|p| &*p.expr), &sslice, &env);
                     }
                     for (i, p) in expanded.iter().enumerate() {
                         out_row.push(if let Some(didx) = p.direct_col {
@@ -2210,7 +2211,7 @@ impl<'a> QueryExec<'a> {
                 proj_items.push(WinStreamProj::Col(didx));
                 continue;
             }
-            let Expr::Function(wcall) = &p.expr else {
+            let Expr::Function(wcall) = &*p.expr else {
                 return Ok(None);
             };
             let Some(WindowRef::Spec(spec)) = &wcall.over else {
@@ -5258,7 +5259,7 @@ impl<'a> QueryExec<'a> {
         core: &SelectCore,
         rel: &mut Relation,
         mut joined: Option<JoinedRows>,
-        expanded: &[ProjectedItem],
+        expanded: &[ProjectedItem<'_>],
         outer_order_by: Option<&[OrderingTerm]>,
         outer_scopes: &[EvalScope<'_>],
     ) -> SqlResult<(Vec<Vec<SqlValue>>, Vec<PrecomputedRow>)> {
@@ -5325,7 +5326,7 @@ impl<'a> QueryExec<'a> {
         }
         let named_items: Vec<(&str, &Expr)> = expanded
             .iter()
-            .filter_map(|p| Some((p.explicit_alias.as_deref()?, &p.expr)))
+            .filter_map(|p| Some((p.explicit_alias.as_deref()?, &*p.expr)))
             .filter(|(alias, e)| {
                 names.contains(&alias.to_ascii_lowercase())
                     && !expr_contains_aggregate(e, self.options)
@@ -5784,7 +5785,7 @@ impl<'a> QueryExec<'a> {
         source_ids: &[u32],
         rows: &[Vec<SqlValue>],
         sink: &mut WindowSink<'_>,
-        expanded: &[ProjectedItem],
+        expanded: &[ProjectedItem<'_>],
         outer_order_by: Option<&[OrderingTerm]>,
         outer_scopes: &[EvalScope<'_>],
     ) -> SqlResult<()> {
@@ -7958,10 +7959,10 @@ struct OrderEvalContext {
     is_sorted: bool,
 }
 
-struct ProjectedItem {
-    expr: Expr,
+struct ProjectedItem<'q> {
+    expr: Cow<'q, Expr>,
     output_name: SharedStr,
-    explicit_alias: Option<String>,
+    explicit_alias: Option<SharedStr>,
     /// When `Some(idx)`, projects `rel.rows[r][idx]` directly by position (from `*` / `t.*`),
     /// avoiding name-lookup ambiguity on duplicate column names or self-joins.
     direct_col: Option<usize>,
@@ -7969,18 +7970,25 @@ struct ProjectedItem {
     from_star: bool,
 }
 
-impl ProjectedItem {
+impl ProjectedItem<'_> {
+    fn into_owned(self) -> ProjectedItem<'static> {
+        ProjectedItem {
+            expr: Cow::Owned(self.expr.into_owned()),
+            ..self
+        }
+    }
+
     /// Can `ORDER BY` use its name before any table's columns are considered?
     fn is_named(&self) -> bool {
         self.from_star || self.explicit_alias.is_some()
     }
 }
 
-fn expand_result_columns(
+fn expand_result_columns<'q>(
     exec: &QueryExec<'_>,
-    core: &SelectCore,
+    core: &'q SelectCore,
     rel: &Relation,
-) -> SqlResult<Vec<ProjectedItem>> {
+) -> SqlResult<Vec<ProjectedItem<'q>>> {
     // XDB dialect FROM-first query with omitted SELECT list implies `SELECT *`.
     if core.columns.is_empty() && core.from_first {
         return expand_star(None, None, None, rel);
@@ -8018,9 +8026,9 @@ fn expand_result_columns(
                     _ => None,
                 };
                 out.push(ProjectedItem {
-                    expr: re.expr.clone(),
+                    expr: Cow::Borrowed(&re.expr),
+                    explicit_alias: re.alias.as_ref().map(|_| output_name.clone()),
                     output_name,
-                    explicit_alias: re.alias.as_ref().map(|a| a.name.clone()),
                     direct_col,
                     from_star: false,
                 });
@@ -8030,12 +8038,12 @@ fn expand_result_columns(
     Ok(out)
 }
 
-fn expand_star(
+fn expand_star<'q>(
     table_filter: Option<&str>,
     exclude: Option<&[xdb_parser::Name]>,
-    replace: Option<&[xdb_parser::StarReplacement]>,
+    replace: Option<&'q [xdb_parser::StarReplacement]>,
     rel: &Relation,
-) -> SqlResult<Vec<ProjectedItem>> {
+) -> SqlResult<Vec<ProjectedItem<'q>>> {
     let mut out = Vec::new();
     let mut matched_table = table_filter.is_none();
 
@@ -8063,10 +8071,11 @@ fn expand_star(
                 .iter()
                 .find(|r| r.name.name.eq_ignore_ascii_case(&col.name))
             {
+                let name = SharedStr::from(&rep.name.name);
                 out.push(ProjectedItem {
-                    expr: rep.expr.clone(),
-                    output_name: SharedStr::from(&rep.name.name),
-                    explicit_alias: Some(rep.name.name.clone()),
+                    expr: Cow::Borrowed(&rep.expr),
+                    output_name: name.clone(),
+                    explicit_alias: Some(name),
                     direct_col: None,
                     from_star: true,
                 });
@@ -8088,7 +8097,7 @@ fn expand_star(
             },
         });
         out.push(ProjectedItem {
-            expr: col_ref,
+            expr: Cow::Owned(col_ref),
             output_name: col.name.clone(),
             explicit_alias: None,
             direct_col: Some(idx),
@@ -8478,7 +8487,7 @@ pub fn may_leave_parts_out(e: &Expr) -> bool {
             .any(|n| f.name.name.eq_ignore_ascii_case(n)),
         _ => false,
     };
-    lazy || xdb_parser::expr_children(e).into_iter().any(may_leave_parts_out)
+    lazy || xdb_parser::any_child(e, may_leave_parts_out)
 }
 
 /// Dry-run validation of all column references inside `expr` for 0-row queries so
@@ -8834,7 +8843,7 @@ impl QueryExec<'_> {
 }
 
 fn collect_referenced_window_names(
-    expanded: &[ProjectedItem],
+    expanded: &[ProjectedItem<'_>],
     outer_order_by: Option<&[OrderingTerm]>,
     defs: &[WindowDefinition],
 ) -> HashSet<String> {

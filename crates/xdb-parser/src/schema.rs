@@ -636,6 +636,12 @@ pub fn expr_children(e: &Expr) -> Vec<&Expr> {
     out
 }
 
+/// Is `test` true for any direct sub-expression of `e`?
+pub fn any_child(e: &Expr, mut test: impl FnMut(&Expr) -> bool) -> bool {
+    let mut stop_at = |c: &Expr| if test(c) { Err(()) } else { Ok(()) };
+    try_for_each_child(e, &mut stop_at).is_err()
+}
+
 /// `sqlite3GetInt32` (`util.c:1310`) on an unsigned `INTEGER` token: its value when it fits
 /// in a non-negative `i32` (`0..=2147483647`), else `None`.
 pub fn get_int32_token(text: &str) -> Option<i32> {

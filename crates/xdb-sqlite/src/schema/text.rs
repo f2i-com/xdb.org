@@ -1,14 +1,19 @@
 //! Text helpers for the SQLite schema loader (`sqlite3UpperToLower`,
 //! `sqlite3_column_text`, `sqlite3GetUInt32`).
 
+use std::borrow::Cow;
+
 use xdb_core::value::utf::decode_stored_text_to_utf8;
 use xdb_core::value::number_to_text;
 use xdb_core::{SqlValue, TextEncoding};
 
 /// ASCII-only lower case (`sqlite3UpperToLower`): the key of SQLite's case-insensitive name hashes.
 #[inline]
-pub fn ascii_fold(s: &str) -> String {
-    s.to_ascii_lowercase()
+pub fn ascii_fold(s: &str) -> Cow<'_, str> {
+    match s.bytes().any(|b| b.is_ascii_uppercase()) {
+        true => Cow::Owned(s.to_ascii_lowercase()),
+        false => Cow::Borrowed(s),
+    }
 }
 
 /// `sqlite3_stricmp(a, b) == 0`, including its NULL rules (`None` equals only `None`).

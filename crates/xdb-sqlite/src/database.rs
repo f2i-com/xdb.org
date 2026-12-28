@@ -15,7 +15,7 @@ use xdb_core::value::apply_affinity;
 use xdb_core::{Affinity, Meter, SqlValue, TextEncoding, Vfs};
 use xdb_sql::column_tests::{ColumnCheck, ColumnTest};
 
-use crate::access::{key_info_for_index, KeyInfo};
+use crate::access::{kept_key_info, KeyInfo};
 use crate::btree::{
     Btree, BtreeOptions, IndexCursor, RecordKey, RecordView, SeekOp, SeekResult, TableCursor,
 };
@@ -430,22 +430,56 @@ impl SqliteDatabase {
 
 // ───────────────────────────── row decoding ─────────────────────────────
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ValueSrc {
-    Rowid,
-    Field,
+/// Where a [`ScanPlan`] gets the value of a column from.
+#[derive(Debug, Clone)]
+struct ColumnRead {
+    /// The field of the record, or `None` for the rowid.
+    field: Option<usize>,
+    /// Integers are read as real numbers.
+    real_back: bool,
+    /// The value in records that end before the field.
+    dflt: SqlValue,
+}
+
+impl ColumnRead {
+    const ROWID: Self = Self {
+        field: None,
+        real_back: false,
+        dflt: SqlValue::Null,
+    };
+
+    fn of(column: &ColumnInfo) -> Self {
+        if column.rowid_alias {
+            return Self::ROWID;
+        }
+        Self {
+            field: Some(column.storage_index.expect("stored column has storage_index")),
+            real_back: column.affinity == Affinity::Real,
+            dflt: column.default_value.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 struct ScanPlan {
     columns: Vec<ColumnInfo>,
-    src: Vec<ValueSrc>,
-    field: Vec<usize>,
-    real_back: Vec<bool>,
-    dflt: Vec<SqlValue>,
+    reads: Vec<ColumnRead>,
     needs_rowid: bool,
     any_field: bool,
     max_field: usize,
+}
+
+impl ScanPlan {
+    fn new(columns: Vec<ColumnInfo>, reads: Vec<ColumnRead>) -> Self {
+        let last = reads.iter().filter_map(|read| read.field).max();
+        Self {
+            needs_rowid: reads.iter().any(|read| read.field.is_none()),
+            any_field: last.is_some(),
+            max_field: last.unwrap_or(0),
+            columns,
+            reads,
+        }
+    }
 }
 
 /// Handle for reading rows from one SQLite table.
@@ -537,51 +571,9 @@ impl TableReader {
             )));
         }
 
-        let n = cols.len() + usize::from(with_rowid);
-        let mut src = Vec::with_capacity(n);
-        let mut field = Vec::with_capacity(n);
-        let mut real_back = Vec::with_capacity(n);
-        let mut dflt = Vec::with_capacity(n);
-        let mut needs_rowid = with_rowid;
-
-        if with_rowid {
-            src.push(ValueSrc::Rowid);
-            field.push(0);
-            real_back.push(false);
-            dflt.push(SqlValue::Null);
-        }
-        let mut any_field = false;
-        let mut max_field = 0usize;
-        for c in &cols {
-            if c.rowid_alias {
-                src.push(ValueSrc::Rowid);
-                field.push(0);
-                real_back.push(false);
-                dflt.push(SqlValue::Null);
-                needs_rowid = true;
-            } else {
-                let f = c.storage_index.expect("stored column has storage_index");
-                src.push(ValueSrc::Field);
-                field.push(f);
-                real_back.push(c.affinity == Affinity::Real);
-                dflt.push(c.default_value.clone());
-                any_field = true;
-                if f > max_field {
-                    max_field = f;
-                }
-            }
-        }
-
-        Ok(ScanPlan {
-            columns: cols,
-            src,
-            field,
-            real_back,
-            dflt,
-            needs_rowid,
-            any_field,
-            max_field,
-        })
+        let rowid = with_rowid.then_some(ColumnRead::ROWID);
+        let reads = rowid.into_iter().chain(cols.iter().map(ColumnRead::of)).collect();
+        Ok(ScanPlan::new(cols, reads))
     }
 
     /// Open an internal forward cursor over specific stored column indices `cids` without
@@ -589,14 +581,7 @@ impl TableReader {
     pub(crate) fn cursor_cids(&self, cids: &[usize]) -> SqliteResult<RowCursor> {
         self.check_open()?;
         let all = &self.info.columns;
-        let n = cids.len();
-        let mut src = Vec::with_capacity(n);
-        let mut field = Vec::with_capacity(n);
-        let mut real_back = Vec::with_capacity(n);
-        let mut dflt = Vec::with_capacity(n);
-        let mut needs_rowid = false;
-        let mut any_field = false;
-        let mut max_field = 0usize;
+        let mut reads = Vec::with_capacity(cids.len());
         for &cid in cids {
             let Some(c) = all.get(cid) else {
                 return Err(SqliteError::misuse(format!(
@@ -607,34 +592,9 @@ impl TableReader {
             if c.hidden == ColumnHiddenKind::Virtual {
                 return Err(SqliteError::virtual_column(&self.info.name, &c.name));
             }
-            if c.rowid_alias {
-                src.push(ValueSrc::Rowid);
-                field.push(0);
-                real_back.push(false);
-                dflt.push(SqlValue::Null);
-                needs_rowid = true;
-            } else {
-                let f = c.storage_index.expect("stored column has storage_index");
-                src.push(ValueSrc::Field);
-                field.push(f);
-                real_back.push(c.affinity == Affinity::Real);
-                dflt.push(c.default_value.clone());
-                any_field = true;
-                if f > max_field {
-                    max_field = f;
-                }
-            }
+            reads.push(ColumnRead::of(c));
         }
-        let plan = ScanPlan {
-            columns: Vec::new(),
-            src,
-            field,
-            real_back,
-            dflt,
-            needs_rowid,
-            any_field,
-            max_field,
-        };
+        let plan = ScanPlan::new(Vec::new(), reads);
         let cur = if self.info.without_rowid {
             RowCursorInner::WithoutRowid(Box::new(self.btree.index_cursor(self.info.root_page)?))
         } else {
@@ -715,16 +675,15 @@ fn decode_value(
     rec: &mut RecordView,
     rowid: i64,
 ) -> SqliteResult<SqlValue> {
-    if plan.src[j] == ValueSrc::Rowid {
+    let read = &plan.reads[j];
+    let Some(f) = read.field else {
         return Ok(SqlValue::Int(rowid));
-    }
-    let f = plan.field[j];
-    let d = &plan.dflt[j];
-    if !d.is_null() && rec.serial_type(f)?.is_none() {
-        return Ok(d.clone());
+    };
+    if !read.dflt.is_null() && rec.serial_type(f)?.is_none() {
+        return Ok(read.dflt.clone());
     }
     let v = rec.value(f)?;
-    Ok(if plan.real_back[j] {
+    Ok(if read.real_back {
         real_read_back(v)
     } else {
         v
@@ -732,7 +691,7 @@ fn decode_value(
 }
 
 fn decode_row(plan: &ScanPlan, rec: &mut RecordView, rowid: i64) -> SqliteResult<Vec<SqlValue>> {
-    let n = plan.src.len();
+    let n = plan.reads.len();
     let mut out = Vec::with_capacity(n);
     for j in 0..n {
         out.push(decode_value(plan, j, rec, rowid)?);
@@ -931,7 +890,7 @@ impl RowCursor {
     }
 
     pub fn width(&self) -> usize {
-        self.plan.src.len()
+        self.plan.reads.len()
     }
 
     /// Advance to the next row (the first on the first call); `false` at EOF.
@@ -1029,13 +988,13 @@ impl RowCursor {
     /// Decode the `j`-th projected value of the current row lazily.
     pub fn value(&mut self, j: usize) -> SqliteResult<SqlValue> {
         self.check_open()?;
-        if j >= self.plan.src.len() {
+        if j >= self.plan.reads.len() {
             return Err(SqliteError::misuse(format!(
                 "no value {j} (row width {})",
-                self.plan.src.len()
+                self.plan.reads.len()
             )));
         }
-        if matches!(self.plan.src[j], ValueSrc::Rowid) {
+        if self.plan.reads[j].field.is_none() {
             return Ok(SqlValue::Int(self.rowid()?));
         }
         let rec = match &mut self.cur {
@@ -1085,7 +1044,7 @@ impl RowCursor {
     /// `SqlValue` allocation on local rowid-table integer fields!).
     #[inline]
     fn peek_key_fast_checked(&mut self, j: usize) -> SqliteResult<FastPeekVal> {
-        if matches!(self.plan.src[j], ValueSrc::Rowid) {
+        if self.plan.reads[j].field.is_none() {
             return Ok(FastPeekVal::Int(self.rowid()?));
         }
         if let RowCursorInner::Rowid(ref mut tc) = self.cur {
@@ -1108,8 +1067,14 @@ impl RowCursor {
         j: usize,
         tc: &mut TableCursor,
     ) -> SqliteResult<Option<(FastPeekVal, u64)>> {
-        let target_f = plan.field[j];
-        let real_back = plan.real_back[j];
+        let ColumnRead {
+            field: Some(target_f),
+            real_back,
+            ref dflt,
+        } = plan.reads[j]
+        else {
+            return Ok(None);
+        };
         if target_f < MAX_FAST_FIELDS {
             if let Some((_rid, payload, enc)) = tc.current_local_payload()? {
                 if !payload.is_empty() {
@@ -1168,8 +1133,8 @@ impl RowCursor {
                         }
                         if ok && hpos == hdr_len && boff == payload.len() && col <= target_f {
                             // Column past record end -> default value (matches `decode_value`).
-                            let steps = u64::from(plan.dflt[j].is_null());
-                            let peeked = match plan.dflt[j].clone() {
+                            let steps = u64::from(dflt.is_null());
+                            let peeked = match dflt.clone() {
                                 SqlValue::Int(iv) => FastPeekVal::Int(iv),
                                 other => FastPeekVal::Other(other),
                             };
@@ -1336,19 +1301,18 @@ impl RowCursor {
         cids: &[usize],
     ) -> u64 {
         let mut steps = 0;
-        for (j, &cid) in cids.iter().enumerate() {
-            if plan.src[j] == ValueSrc::Rowid {
+        for (read, &cid) in plan.reads.iter().zip(cids) {
+            let Some(f) = read.field else {
                 buf[cid] = SqlValue::Int(rid);
+                continue;
+            };
+            if f < col {
+                steps += 1;
+                let (st, s_off, e_off) = slots[f];
+                decode_field(&mut buf[cid], payload, st, s_off, e_off, enc, read.real_back);
             } else {
-                let f = plan.field[j];
-                if f < col {
-                    steps += 1;
-                    let (st, s_off, e_off) = slots[f];
-                    decode_field(&mut buf[cid], payload, st, s_off, e_off, enc, plan.real_back[j]);
-                } else {
-                    steps += u64::from(plan.dflt[j].is_null());
-                    buf[cid] = plan.dflt[j].clone();
-                }
+                steps += u64::from(read.dflt.is_null());
+                buf[cid] = read.dflt.clone();
             }
         }
         steps
@@ -1365,7 +1329,7 @@ impl RowCursor {
         let is_utf8 = tc.text_encoding() == TextEncoding::Utf8;
         let field_test = |test: &'t ColumnTest| {
             let at = cids.iter().position(|&cid| cid == test.column)?;
-            let field = (self.plan.src[at] != ValueSrc::Rowid).then_some(self.plan.field[at]);
+            let field = self.plan.reads[at].field;
             Some(FieldTest {
                 field,
                 check: &test.check,
@@ -1520,7 +1484,7 @@ impl RowCursor {
 
         let tests = self.field_tests(tests, cids);
         // The steps for the values of a row that has all of them.
-        let steps_for_values = self.plan.src.iter().filter(|src| **src != ValueSrc::Rowid).count();
+        let steps_for_values = self.plan.reads.iter().filter(|read| read.field.is_some()).count();
         if let RowCursorInner::Rowid(ref mut tc) = self.cur {
             let mut batch_ready = tc.current_leaf_batch();
             // `row` steps are for the query's meter and `storage` steps for that of the pages,
@@ -1735,29 +1699,14 @@ enum IxRead {
 }
 
 #[derive(Debug, Clone)]
-struct IndexPlan {
+pub(crate) struct IndexPlan {
     read: Vec<IxRead>,
     aff: Vec<Affinity>,
     dflt: Vec<SqlValue>,
 }
 
-/// Handle for reading entries from one SQLite index.
-#[derive(Debug, Clone)]
-pub struct IndexReader {
-    btree: Arc<Btree>,
-    closed: Arc<AtomicBool>,
-    info: Arc<IndexInfo>,
-    table: Arc<TableInfo>,
-    plan: Arc<IndexPlan>,
-}
-
-impl IndexReader {
-    fn new(
-        btree: Arc<Btree>,
-        closed: Arc<AtomicBool>,
-        info: Arc<IndexInfo>,
-        table: Arc<TableInfo>,
-    ) -> Self {
+impl IndexPlan {
+    fn new(info: &IndexInfo, table: &TableInfo) -> Self {
         let n = info.columns.len();
         let mut read = vec![IxRead::Raw; n];
         let mut aff = vec![Affinity::Blob; n];
@@ -1777,12 +1726,34 @@ impl IndexReader {
                 dflt[i] = col.default_value.clone();
             }
         }
+        Self { read, aff, dflt }
+    }
+}
+
+/// Handle for reading entries from one SQLite index.
+#[derive(Debug, Clone)]
+pub struct IndexReader {
+    btree: Arc<Btree>,
+    closed: Arc<AtomicBool>,
+    info: Arc<IndexInfo>,
+    table: Arc<TableInfo>,
+    plan: Arc<IndexPlan>,
+}
+
+impl IndexReader {
+    fn new(
+        btree: Arc<Btree>,
+        closed: Arc<AtomicBool>,
+        info: Arc<IndexInfo>,
+        table: Arc<TableInfo>,
+    ) -> Self {
+        let plan = info.kept.plan.get_or_init(|| Arc::new(IndexPlan::new(&info, &table)));
         Self {
+            plan: Arc::clone(plan),
             btree,
             closed,
             info,
             table,
-            plan: Arc::new(IndexPlan { read, aff, dflt }),
         }
     }
 
@@ -1807,8 +1778,8 @@ impl IndexReader {
     }
 
     /// Build a [`KeyInfo`] for seeking this index with [`crate::access::SearchKey`].
-    pub fn key_info(&self, registry: Option<&CollationRegistry>) -> SqliteResult<KeyInfo> {
-        key_info_for_index(&self.info, self.btree.info().text_encoding, registry)
+    pub fn key_info(&self, registry: Option<&CollationRegistry>) -> SqliteResult<Arc<KeyInfo>> {
+        kept_key_info(&self.info, self.btree.info().text_encoding, registry)
     }
 
     /// Open a forward cursor over index entries in B-tree order.

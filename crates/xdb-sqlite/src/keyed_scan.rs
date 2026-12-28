@@ -5,16 +5,16 @@
 //! then used to find the row.
 
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 use xdb_core::value::{mem_compare, BuiltinCollation, Collation, TextEncoding};
 use xdb_core::{Affinity, Meter, SqlValue};
 use xdb_sql::{Bound, QueryOptions, ScannedRow, SqlResult, TableScanHint};
 
-use crate::access::{KeyInfo, SearchKey};
+use crate::access::{kept_key_info, KeyInfo, SearchKey};
 use crate::btree::SeekOp;
 use crate::database::{IndexEntryCursor, RowCursor, SqliteDatabase, TableReader};
 use crate::errors::SqliteResult;
-use crate::key_info_for_index;
 use crate::schema::{real_read_back, IndexInfo};
 use crate::sql::{estimate_vals_bytes, map_sqlite_err, RowShape, ScanMemGuard, SqliteSqlCatalog};
 
@@ -75,7 +75,7 @@ pub(crate) fn index_has_key(
     if idx.partial || key.is_empty() || key.len() > idx.key_count {
         return Ok(None);
     }
-    let Ok(key_info) = key_info_for_index(idx, db.encoding(), Some(&options.collations)) else {
+    let Ok(key_info) = kept_key_info(idx, db.encoding(), Some(&options.collations)) else {
         return Ok(None);
     };
     let mut cur = if idx.without_rowid_primary_key {
@@ -173,8 +173,8 @@ impl SqliteSqlCatalog<'_> {
         let encoding = self.db.encoding();
         let registry = Some(&self.options.collations);
         let (Ok(key_info), Ok(pk_info)) = (
-            key_info_for_index(idx, encoding, registry),
-            key_info_for_index(pk, encoding, registry),
+            kept_key_info(idx, encoding, registry),
+            kept_key_info(pk, encoding, registry),
         ) else {
             return Ok(None);
         };
@@ -337,7 +337,7 @@ impl SqliteSqlCatalog<'_> {
             return Ok(None);
         };
         let Ok(pk_info) =
-            key_info_for_index(pk, self.db.encoding(), Some(&self.options.collations))
+            kept_key_info(pk, self.db.encoding(), Some(&self.options.collations))
         else {
             return Ok(None);
         };
@@ -393,7 +393,7 @@ fn charge(meter: Option<&dyn Meter>) -> SqlResult<()> {
 /// Visit entries whose leading columns equal `prefix`. `false` if such a key cannot be built.
 fn visit_prefix(
     cur: &mut KeyCursor,
-    info: &KeyInfo,
+    info: &Arc<KeyInfo>,
     prefix: &[SqlValue],
     meter: Option<&dyn Meter>,
     emit: &mut dyn FnMut(&mut KeyCursor) -> SqlResult<()>,
@@ -420,7 +420,7 @@ fn visit_prefix(
 /// `NULL` never does.
 fn visit_range(
     cur: &mut KeyCursor,
-    info: &KeyInfo,
+    info: &Arc<KeyInfo>,
     prefix: &[SqlValue],
     low: &Bound,
     high: &Bound,

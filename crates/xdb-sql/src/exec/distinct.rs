@@ -98,15 +98,15 @@ impl QueryExec<'_> {
     ///
     /// The scan ends as soon as there are `cap` rows.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    pub(super) fn try_distinct_scan(
+    pub(super) fn try_distinct_scan<'q>(
         &self,
-        core: &SelectCore,
+        core: &'q SelectCore,
         order_by: Option<&[OrderingTerm]>,
         cap: Option<usize>,
         needed_col_names: Option<&[&str]>,
         outer_scopes: &[EvalScope<'_>],
         env: &EvalEnv<'_>,
-    ) -> SqlResult<Option<(Relation, Vec<ProjectedItem>, Vec<Vec<SqlValue>>, Vec<PrecomputedRow>)>>
+    ) -> SqlResult<Option<(Relation, Vec<ProjectedItem<'q>>, Vec<Vec<SqlValue>>, Vec<PrecomputedRow>)>>
     {
         if core.group_by.is_some()
             || core.group_by_all
@@ -122,7 +122,7 @@ impl QueryExec<'_> {
         let rel = &source.rel;
         let expanded = expand_result_columns(self, core, rel)?;
         let order_by = order_by.unwrap_or(&[]).iter().map(|t| &t.expr);
-        if expanded.iter().map(|p| &p.expr).chain(order_by).any(|e| {
+        if expanded.iter().map(|p| &*p.expr).chain(order_by).any(|e| {
             expr_contains_aggregate(e, self.options) || expr_contains_window(e)
         }) {
             return Ok(None);

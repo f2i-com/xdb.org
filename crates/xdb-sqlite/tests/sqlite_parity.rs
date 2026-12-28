@@ -14413,3 +14413,44 @@ fn joins_check_conditions_of_a_table_as_they_read_it_like_sqlite() {
     ];
     check(&setup, &cases, None);
 }
+
+/// How the entries of an index compare is worked out once for the built-in collations. A query that
+/// brings collations of its own under the same names must neither use nor change that.
+#[test]
+fn a_query_with_its_own_collations_does_not_affect_others() {
+    let mut conn = SqliteConnection::open_in_memory(ConnectionOptions::default()).unwrap();
+    conn.execute(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT COLLATE NOCASE);
+         CREATE INDEX tk ON t(k);
+         INSERT INTO t(k) VALUES ('Apple'), ('avocado'), ('banana'), ('apple');",
+    )
+    .unwrap();
+    let image = conn.to_bytes();
+    let open = || {
+        let options = xdb_sqlite::OpenOptions::default();
+        xdb_sqlite::open_database_from_bytes(&image, None, None, options).unwrap()
+    };
+    let usual = xdb_sqlite::QueryOptions::default();
+    let mut own = xdb_sqlite::QueryOptions::default();
+    let first_letter = |s: &[u8]| s.first().map(u8::to_ascii_lowercase);
+    let same_letter = move |a: &[u8], b: &[u8]| first_letter(a).cmp(&first_letter(b));
+    own.collations.register("NOCASE", Arc::new(same_letter));
+
+    let ids = |db: &xdb_sqlite::SqliteDatabase, options: &xdb_sqlite::QueryOptions| {
+        let sql = "SELECT id FROM t INDEXED BY tk WHERE k = 'APPLE' ORDER BY id";
+        let params = xdb_sqlite::QueryParams::empty();
+        let rows = db.query_with_options(sql, &params, options).unwrap().rows;
+        rows.iter()
+            .map(|row| row[0].as_i64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    for own_first in [false, true] {
+        let db = open();
+        for own_turn in [own_first, !own_first, own_first, !own_first] {
+            match own_turn {
+                true => assert_eq!(ids(&db, &own), [1, 2, 4]),
+                false => assert_eq!(ids(&db, &usual), [1, 4]),
+            }
+        }
+    }
+}

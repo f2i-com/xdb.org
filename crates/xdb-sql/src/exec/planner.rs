@@ -3,12 +3,14 @@
 //! A hint only ever *narrows* the rows a scan returns to a superset of the rows its predicate
 //! accepts. Callers still evaluate the predicate itself, so a missed hint costs time, never rows.
 
+use std::cell::OnceCell;
+
 use super::{
     apply_affinity, apply_numeric_affinity, collect_and_conjuncts, comparison_affinity,
     comparison_collation_name, eval_expr, expr_affinity, expr_collation, flip_cmp, mem_compare,
     real_to_exact_i64, tighten_high_bound, tighten_low_bound, Affinity, BinaryOp, Bound,
     CatalogSubqueryRunner, Collation, EvalEnv, EvalScope, Expr, ExprCollation, FromSource,
-    truth_keyword, OperandCollation, Ordering, QueryExec, QueryOptions, ScopeColumn, SelectBody, SelectStmt,
+    truth_keyword, OperandCollation, Ordering, QueryExec, QueryOptions, SelectBody, SelectStmt,
     SqlResult, SqlValue, TableScanHint,
 };
 use crate::catalog::{IndexMeta, ScannedRow, TableMeta};
@@ -50,7 +52,7 @@ pub(super) struct SeekTarget<'x> {
     /// is fixed for the whole scan (it belongs to an enclosing query).
     pub outer: &'x dyn Fn(&ColumnRef, usize) -> bool,
     /// Enclosing scopes plus a value-less scope for the current `FROM` clause.
-    pub all_scopes: &'x [EvalScope<'x>],
+    pub all_scopes: &'x dyn Fn() -> &'x [EvalScope<'x>],
     pub estimated_rows: Option<u64>,
 }
 
@@ -1019,9 +1021,17 @@ impl QueryExec<'_> {
                     .iter()
                     .any(|m| m.name.eq_ignore_ascii_case(name))
         };
-        let local_cols: Vec<ScopeColumn> = Self::build_table_rel_meta(tmeta, alias).columns;
-        let mut all_scopes = outer_scopes.to_vec();
-        all_scopes.push(EvalScope::simple(&local_cols, &[]));
+        // Few conditions need them.
+        let (local, scopes) = (OnceCell::new(), OnceCell::new());
+        let all_scopes = || {
+            let scopes = scopes.get_or_init(|| {
+                let local = local.get_or_init(|| Self::build_table_rel_meta(tmeta, alias));
+                let mut scopes = outer_scopes.to_vec();
+                scopes.push(EvalScope::simple(&local.columns, &[]));
+                scopes
+            });
+            scopes.as_slice()
+        };
         let pk = if tmeta.has_rowid {
             None
         } else {
@@ -1456,7 +1466,7 @@ impl QueryExec<'_> {
                     if !columns.iter().flatten().any(|&c| target.leads(c)) || is_too_long() {
                         continue;
                     }
-                    let Ok(Some(rhs)) = env.get_cached_select(select, target.all_scopes, false)
+                    let Ok(Some(rhs)) = env.get_cached_select(select, (target.all_scopes)(), false)
                     else {
                         continue;
                     };
@@ -1481,7 +1491,7 @@ impl QueryExec<'_> {
             if !seekable || is_too_long() {
                 continue;
             }
-            let Ok(Some(rhs)) = env.cached_select_column(select, target.all_scopes) else {
+            let Ok(Some(rhs)) = env.cached_select_column(select, (target.all_scopes)()) else {
                 continue;
             };
             if rhs.explicit_collation || !seek_list_is_cheaper(rhs.values.len(), Some(est)) {
