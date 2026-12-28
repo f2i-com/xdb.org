@@ -952,6 +952,44 @@ impl RowCursor {
         Ok(res)
     }
 
+    /// Go to the row with `rowid` and decode the columns `cids` into `buf`. Returns false if there is
+    /// no such row; the cursor is nowhere then.
+    pub(crate) fn read_row_at(
+        &mut self,
+        rowid: i64,
+        buf: &mut [SqlValue],
+        cids: &[usize],
+    ) -> SqliteResult<bool> {
+        self.check_open()?;
+        self.started = true;
+        self.valid = false;
+        let RowCursorInner::Rowid(rows) = &mut self.cur else {
+            return Err(SqliteError::misuse("a WITHOUT ROWID table has no rowid"));
+        };
+        let Some((order, mut steps)) = rows.go_to(rowid)? else {
+            return Ok(false);
+        };
+        let mut is_read = order != 0;
+        if !is_read {
+            if let Some((rowid, payload, enc)) = rows.current_local_payload()? {
+                let slots = &mut self.fast_slots;
+                let read = Self::decode_local_payload_into_sparse(
+                    &self.plan, slots, rowid, payload, enc, buf, cids,
+                );
+                if let Some(more) = read {
+                    steps += more;
+                    is_read = true;
+                }
+            }
+        }
+        rows.charge_moved(steps)?;
+        self.valid = order == 0;
+        if !is_read {
+            self.decode_into_sparse_buf(buf, cids)?;
+        }
+        Ok(self.valid)
+    }
+
     /// Seek by primary key (`WITHOUT ROWID` tables only).
     pub(crate) fn seek_key(&mut self, key: &mut dyn RecordKey, op: SeekOp) -> SqliteResult<bool> {
         self.check_open()?;

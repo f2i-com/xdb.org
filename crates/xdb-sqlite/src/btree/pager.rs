@@ -261,7 +261,38 @@ impl Pager {
     }
 
     /// [`Self::get_btree_page`], and the steps that the caller has to charge for it.
+    #[inline]
     pub(crate) fn find_btree_page(
+        &self,
+        pgno: u32,
+        what: &str,
+    ) -> SqliteResult<(Arc<BtreePage>, u64)> {
+        match self.recent_page(pgno) {
+            Some(page) => Ok((page, 1)),
+            None => self.find_any_btree_page(pgno, what),
+        }
+    }
+
+    /// A page that is in the cache, is parsed and need not be marked as used again. Otherwise
+    /// nothing has happened.
+    fn recent_page(&self, pgno: u32) -> Option<Arc<BtreePage>> {
+        if pgno > self.page_count() {
+            return None;
+        }
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        let entry = inner.cache.get(pgno)?;
+        let page = entry.btree.as_ref()?;
+        let tick = inner.tick + 1;
+        if tick.saturating_sub(entry.tick) > (inner.capacity >> 1).max(1) as u64 {
+            return None;
+        }
+        inner.tick = tick;
+        inner.stats.hits += 1;
+        Some(page.clone())
+    }
+
+    fn find_any_btree_page(
         &self,
         pgno: u32,
         what: &str,

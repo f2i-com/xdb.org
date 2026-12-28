@@ -104,13 +104,7 @@ impl IndexedRows {
                 }
                 Ok(true)
             }
-            Self::Table(cursor) => {
-                if cursor.seek(rowid).map_err(map_sqlite_err)? != SeekResult::Exact {
-                    return Ok(false);
-                }
-                cursor.read_into(buf, cids)?;
-                Ok(true)
-            }
+            Self::Table(cursor) => cursor.read_row_at(rowid, buf, cids).map_err(map_sqlite_err),
         }
     }
 

@@ -112,6 +112,18 @@ pub(crate) struct RowidPlace {
     pub not_before: usize,
 }
 
+/// Where a rowid is below an interior page.
+pub(crate) struct WayDown {
+    /// The first cell whose rowid is not less.
+    pub place: usize,
+    /// Is it the same?
+    pub is_there: bool,
+    /// The page to go to.
+    pub child: u32,
+    /// The largest rowid that can be on the page before that.
+    pub below: i64,
+}
+
 /// After this many searches of an interior page its rowids are worth decoding all at once.
 const SEARCHES_BEFORE_KEYS: u32 = 8;
 
@@ -159,17 +171,20 @@ pub struct BtreePage {
 #[derive(Debug)]
 struct SortedKeys {
     keys: Box<[i64]>,
+    /// The page below for each cell.
+    children: Box<[u32]>,
     /// How many cells there are for a distance of one.
     cells_per_key: f64,
 }
 
 impl SortedKeys {
-    fn new(keys: Box<[i64]>) -> Option<Self> {
+    fn new(keys: Box<[i64]>, children: Box<[u32]>) -> Option<Self> {
         let (first, last) = (*keys.first()?, *keys.last()?);
         let distance = last.saturating_sub(first).max(1);
         Some(Self {
             cells_per_key: (keys.len() - 1) as f64 / distance as f64,
             keys,
+            children,
         })
     }
 
@@ -657,6 +672,37 @@ impl BtreePage {
         }
     }
 
+    /// Search for `rowid` among the cells of an interior page of a table, if it is searched often.
+    /// `None` also if `rowid` comes before or after what is known to be below this page.
+    #[inline]
+    pub(crate) fn way_down(&self, rowid: i64) -> Option<WayDown> {
+        let sorted = self.decoded.keys.get()?.as_ref()?;
+        let (place, is_there) = sorted.first_not_before(rowid);
+        let below = *sorted.keys.get(place.checked_sub(1)?)?;
+        let child = *sorted.children.get(place)?;
+        Some(WayDown {
+            place,
+            is_there,
+            child,
+            below,
+        })
+    }
+
+    /// How many cells a binary search looks at that ends at `not_before`.
+    #[inline]
+    pub(crate) fn looks_to(&self, not_before: usize, is_there: bool) -> u64 {
+        end_of_search(self.n_cell, not_before, is_there).1
+    }
+
+    /// [`Self::child_at`] for an interior page of a table.
+    #[inline]
+    pub(crate) fn child_of(&self, i: usize) -> SqliteResult<u32> {
+        match self.decoded.keys.get() {
+            Some(Some(sorted)) if i < sorted.children.len() => Ok(sorted.children[i]),
+            _ => self.child_at(i),
+        }
+    }
+
     /// [`Self::rowid_at`] for an interior page.
     #[inline]
     pub(crate) fn key_at(&self, i: usize) -> SqliteResult<i64> {
@@ -673,7 +719,8 @@ impl BtreePage {
             return None;
         }
         let keys = || (0..self.n_cell).map(|i| self.rowid_at(i).ok()).collect::<Option<_>>();
-        let sorted = || keys().and_then(SortedKeys::new);
+        let children = || (0..self.n_cell).map(|i| self.child_at(i).ok()).collect::<Option<_>>();
+        let sorted = || SortedKeys::new(keys()?, children()?);
         self.decoded.keys.get_or_init(sorted).as_ref()
     }
 
@@ -813,7 +860,7 @@ mod tests {
                         key
                     })
                     .collect();
-                let sorted = SortedKeys::new(keys.clone().into()).unwrap();
+                let sorted = SortedKeys::new(keys.clone().into(), [].into()).unwrap();
                 let around = keys.iter().flat_map(|&key| [key - 1, key, key + 1]);
                 for rowid in around.chain([i64::MIN, 0, i64::MAX]) {
                     let (not_before, is_there) = sorted.first_not_before(rowid);
@@ -825,7 +872,7 @@ mod tests {
                 }
             }
         }
-        let ends = SortedKeys::new([i64::MIN, 0, i64::MAX].into()).unwrap();
+        let ends = SortedKeys::new([i64::MIN, 0, i64::MAX].into(), [].into()).unwrap();
         assert_eq!(ends.first_not_before(i64::MIN), (0, true));
         assert_eq!(ends.first_not_before(1), (2, false));
         assert_eq!(ends.first_not_before(i64::MAX), (2, true));
