@@ -7024,6 +7024,9 @@ impl<'a> QueryExec<'a> {
         e: &Expr,
         scopes: &[EvalScope<'_>],
     ) -> SqlResult<()> {
+        if self.options.names_checked {
+            return Ok(());
+        }
         validate_expr_columns(e, scopes, self.options.dqs)?;
         self.validate_expr_subqueries_depth(e, scopes, 0)
     }
@@ -9968,7 +9971,7 @@ fn select_stmt_is_uncorrelated_depth(
     ) {
         return false;
     }
-    let mut top_inner: Vec<(String, HashSet<String>)> = Vec::new();
+    let mut top_inner: Vec<InnerTable<'_>> = Vec::new();
     if let SelectBody::Core(core) = &stmt.body {
         if let Some(ref from) = core.from {
             collect_inner_table_cols(from, catalog, ctes, &mut top_inner);
@@ -10028,7 +10031,7 @@ fn select_body_is_uncorrelated_depth(
 ) -> bool {
     match body {
         SelectBody::Core(core) => {
-            let mut inner_tables: Vec<(String, HashSet<String>)> = Vec::new();
+            let mut inner_tables: Vec<InnerTable<'_>> = Vec::new();
             if let Some(ref from) = core.from {
                 if !from_source_is_uncorrelated(
                     from,
@@ -10152,7 +10155,7 @@ fn select_body_is_uncorrelated_depth(
 
 fn window_spec_is_uncorrelated_depth(
     ws: &WindowSpec,
-    inner_tables: &[(String, HashSet<String>)],
+    inner_tables: &[InnerTable<'_>],
     outer_scopes: &[EvalScope<'_>],
     catalog: &dyn SqlCatalog,
     ctes: &CteMap<'_>,
@@ -10233,56 +10236,66 @@ fn view_is_deterministic(
     select_stmt_is_uncorrelated_depth(&sel, &[], catalog, &HashMap::new(), options, depth + 1)
 }
 
-fn collect_inner_table_cols(
-    src: &FromSource,
+/// A table in the `FROM` of a subquery, with the names of its columns.
+struct InnerTable<'a> {
+    alias: &'a str,
+    columns: Vec<InnerColumns>,
+}
+
+enum InnerColumns {
+    Of(std::sync::Arc<crate::catalog::TableMeta>),
+    Named(Vec<String>),
+}
+
+impl InnerTable<'_> {
+    fn has(&self, name: &str) -> bool {
+        self.columns.iter().any(|columns| match columns {
+            InnerColumns::Of(table) => {
+                let mut columns = table.columns.iter();
+                (table.has_rowid && planner::is_rowid_name(name))
+                    || columns.any(|c| c.name.eq_ignore_ascii_case(name))
+            }
+            InnerColumns::Named(names) => names.iter().any(|n| n.eq_ignore_ascii_case(name)),
+        })
+    }
+}
+
+fn collect_inner_table_cols<'a>(
+    src: &'a FromSource,
     catalog: &dyn SqlCatalog,
     ctes: &CteMap<'_>,
-    out: &mut Vec<(String, HashSet<String>)>,
+    out: &mut Vec<InnerTable<'a>>,
 ) {
     match src {
         FromSource::Table(ft) => {
             let schema = ft.schema.as_ref().map(|n| n.name.as_str());
-            let alias = ft
-                .alias
-                .as_ref()
-                .unwrap_or(&ft.name)
-                .name
-                .to_ascii_lowercase();
-            if schema.is_none() {
+            let alias = ft.alias.as_ref().unwrap_or(&ft.name).name.as_str();
+            if schema.is_none() && !ctes.is_empty() {
                 if let Some(cte) = ctes.get(&ft.name.name.to_ascii_lowercase()) {
-                    let cols = cte
-                        .columns()
-                        .unwrap_or_default()
-                        .iter()
-                        .map(|c| c.name.to_ascii_lowercase())
-                        .collect();
-                    out.push((alias, cols));
+                    let columns = cte.columns().unwrap_or_default().iter();
+                    let columns = InnerColumns::Named(columns.map(|c| c.name.clone()).collect());
+                    out.push(InnerTable {
+                        alias,
+                        columns: vec![columns],
+                    });
                     return;
                 }
             }
             if let Ok(Some(tmeta)) = catalog.get_table_arc(schema, &ft.name.name) {
-                let mut cols: HashSet<String> = tmeta
-                    .columns
-                    .iter()
-                    .map(|c| c.name.to_ascii_lowercase())
-                    .collect();
-                if tmeta.has_rowid {
-                    cols.insert("rowid".to_string());
-                    cols.insert("_rowid_".to_string());
-                    cols.insert("oid".to_string());
-                }
-                out.push((alias, cols));
+                out.push(InnerTable {
+                    alias,
+                    columns: vec![InnerColumns::Of(tmeta)],
+                });
             }
         }
         FromSource::Group(fg) => {
             if let Some(ref alias) = fg.alias {
                 let mut sub = Vec::new();
                 collect_inner_table_cols(&fg.source, catalog, ctes, &mut sub);
-                let mut merged = HashSet::new();
-                for (_, cols) in sub {
-                    merged.extend(cols);
-                }
-                out.push((alias.name.to_ascii_lowercase(), merged));
+                out.push(InnerTable {
+                    alias: &alias.name,
+                    columns: sub.into_iter().flat_map(|t| t.columns).collect(),
+                });
             } else {
                 collect_inner_table_cols(&fg.source, catalog, ctes, out);
             }
@@ -10399,23 +10412,17 @@ fn col_matches_outer_scopes(c: &xdb_parser::ColumnRef, outer_scopes: &[EvalScope
 
 fn col_shadowed_by_inner(
     c: &xdb_parser::ColumnRef,
-    inner_tables: &[(String, HashSet<String>)],
+    inner_tables: &[InnerTable<'_>],
 ) -> bool {
-    let wc = c.column.name.to_ascii_lowercase();
-    match &c.table {
-        Some(t) => {
-            let tl = t.name.to_ascii_lowercase();
-            inner_tables
-                .iter()
-                .any(|(alias, cols)| *alias == tl && cols.contains(&wc))
-        }
-        None => inner_tables.iter().any(|(_, cols)| cols.contains(&wc)),
-    }
+    inner_tables.iter().any(|inner| {
+        let table = c.table.as_ref();
+        table.is_none_or(|t| t.name.eq_ignore_ascii_case(inner.alias)) && inner.has(&c.column.name)
+    })
 }
 
 fn expr_is_uncorrelated_depth(
     expr: &Expr,
-    inner_tables: &[(String, HashSet<String>)],
+    inner_tables: &[InnerTable<'_>],
     outer_scopes: &[EvalScope<'_>],
     catalog: &dyn SqlCatalog,
     ctes: &CteMap<'_>,

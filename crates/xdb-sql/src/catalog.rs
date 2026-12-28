@@ -449,6 +449,9 @@ pub struct QueryOptions {
     pub last_insert_rowid: i64,
     /// True when executing expressions/queries inside a `CREATE TRIGGER` program (enables `RAISE()`).
     pub in_trigger: bool,
+    /// All names in the statement are known to be right, because it has been run before and the
+    /// schema is still the same.
+    pub names_checked: bool,
 }
 
 impl Default for QueryOptions {
@@ -468,6 +471,7 @@ impl Default for QueryOptions {
             total_changes: 0,
             last_insert_rowid: 0,
             in_trigger: false,
+            names_checked: false,
         }
     }
 }

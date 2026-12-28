@@ -256,7 +256,7 @@ pub(super) fn expr_is_seek_const(
     }
 }
 
-fn is_rowid_name(name: &str) -> bool {
+pub(super) fn is_rowid_name(name: &str) -> bool {
     ["rowid", "_rowid_", "oid"]
         .iter()
         .any(|r| name.eq_ignore_ascii_case(r))

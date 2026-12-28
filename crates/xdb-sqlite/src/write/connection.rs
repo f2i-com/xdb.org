@@ -882,6 +882,7 @@ impl SqliteConnection {
             total_changes: self.total_changes,
             last_insert_rowid: self.last_insert_rowid,
             in_trigger: self.trigger_ctx.is_some(),
+            names_checked: self.names_checked,
         }
     }
 
@@ -10832,7 +10833,7 @@ impl SqliteConnection {
         };
         let is_lazy = |sc: &SetClause| xdb_sql::may_leave_parts_out(&sc.expr);
         if stmt.from.is_none()
-            && self.has_to_check_names()
+            && !self.names_checked
             && (stmt.where_clause.as_ref().is_some_and(where_leaves_parts_out)
                 || stmt.set.iter().any(is_lazy))
         {
@@ -12217,7 +12218,7 @@ impl SqliteConnection {
         } else {
             None
         };
-        if self.has_to_check_names()
+        if !self.names_checked
             && (stmt.where_clause.as_ref()).is_some_and(where_leaves_parts_out)
         {
             let (condition, with) = (stmt.where_clause.as_ref(), stmt.with.as_ref());
@@ -14332,11 +14333,6 @@ impl SqliteConnection {
         Ok(out)
     }
 
-    /// Statements in triggers run too often for it.
-    fn has_to_check_names(&self) -> bool {
-        !self.names_checked && self.trigger_ctx.is_none()
-    }
-
     /// Look up all names in an `UPDATE` or `DELETE` of one table without evaluating anything.
     fn check_names(
         &self,
@@ -15723,8 +15719,10 @@ impl SqliteConnection {
 
             let step_outcome = self.nested(|conn| {
                 // Evaluate optional `WHEN` expression against `OLD.*`/`NEW.*`.
+                let schema = conn.pager.schema_gen().wrapping_add(1);
                 if let Some(ref when_expr) = tr.when {
-                    let qopts = conn.query_options(dialect);
+                    let mut qopts = conn.query_options(dialect);
+                    qopts.names_checked = tr.checked_in[0].load(Relaxed) == schema;
                     let view = conn.live_view()?;
                     let catalog = crate::sql::live_catalog_for(&view, &qopts);
                     let sub_runner = CatalogSubqueryRunner::new(&catalog, &qopts, &empty_params);
@@ -15736,6 +15734,7 @@ impl SqliteConnection {
                     drop(view);
                     match res {
                         Ok(v) => {
+                            tr.checked_in[0].store(schema, Relaxed);
                             if !boolean_value(&v, false) {
                                 return Ok(TriggerOutcome::Continue);
                             }
@@ -15747,53 +15746,16 @@ impl SqliteConnection {
                 }
 
                 // Execute trigger body steps in order.
-                for (step, checked_in) in tr.body.iter().zip(&*tr.checked_in) {
+                for (step, checked_in) in tr.body.iter().zip(&tr.checked_in[1..]) {
                     conn.trigger_ignore_signaled = false;
-                    match step {
-                        TriggerStep::Select(sel) => {
-                            let qopts = conn.query_options(dialect);
-                            let view = conn.live_view()?;
-                            let catalog = crate::sql::live_catalog_for(&view, &qopts);
-                            let scope = [row_ctx.as_eval_scope()];
-                            let res = execute_select_stmt_with_scopes(
-                                &catalog,
-                                sel,
-                                &empty_params,
-                                &qopts,
-                                &scope,
-                            );
-                            drop(view);
-                            if let Err(e) = res {
-                                if conn.handle_trigger_sql_err(e)? == TriggerOutcome::Ignore {
-                                    return Ok(TriggerOutcome::Ignore);
-                                }
-                            }
-                        }
-                        TriggerStep::Insert(ins) => {
-                            let schema = conn.pager.schema_gen().wrapping_add(1);
-                            let known = checked_in.load(Relaxed) == schema;
-                            let outer = std::mem::replace(&mut conn.names_checked, known);
-                            let result = conn.exec_insert(ins, &empty_params, dialect);
-                            conn.names_checked = outer;
-                            result?;
-                            checked_in.store(schema, Relaxed);
-                            if conn.trigger_ignore_signaled {
-                                return Ok(TriggerOutcome::Ignore);
-                            }
-                        }
-                        TriggerStep::Update(upd) => {
-                            conn.exec_update(upd, &empty_params, dialect)?;
-                            if conn.trigger_ignore_signaled {
-                                return Ok(TriggerOutcome::Ignore);
-                            }
-                        }
-                        TriggerStep::Delete(del) => {
-                            conn.exec_delete(del, &empty_params, dialect)?;
-                            if conn.trigger_ignore_signaled {
-                                return Ok(TriggerOutcome::Ignore);
-                            }
-                        }
+                    let outer = conn.names_checked;
+                    conn.names_checked = checked_in.load(Relaxed) == schema;
+                    let outcome = conn.run_trigger_step(step, row_ctx, dialect);
+                    conn.names_checked = outer;
+                    if outcome? == TriggerOutcome::Ignore {
+                        return Ok(TriggerOutcome::Ignore);
                     }
+                    checked_in.store(schema, Relaxed);
                 }
                 Ok(TriggerOutcome::Continue)
             });
@@ -15810,6 +15772,42 @@ impl SqliteConnection {
             }
         }
         Ok(TriggerOutcome::Continue)
+    }
+
+    fn run_trigger_step(
+        &mut self,
+        step: &TriggerStep,
+        row_ctx: &TriggerRowCtx,
+        dialect: Dialect,
+    ) -> SqliteResult<TriggerOutcome> {
+        let params = QueryParams::empty();
+        match step {
+            TriggerStep::Select(select) => {
+                let qopts = self.query_options(dialect);
+                let view = self.live_view()?;
+                let catalog = crate::sql::live_catalog_for(&view, &qopts);
+                let scope = [row_ctx.as_eval_scope()];
+                let result =
+                    execute_select_stmt_with_scopes(&catalog, select, &params, &qopts, &scope);
+                drop(view);
+                if let Err(e) = result {
+                    return self.handle_trigger_sql_err(e);
+                }
+            }
+            TriggerStep::Insert(insert) => {
+                self.exec_insert(insert, &params, dialect)?;
+            }
+            TriggerStep::Update(update) => {
+                self.exec_update(update, &params, dialect)?;
+            }
+            TriggerStep::Delete(delete) => {
+                self.exec_delete(delete, &params, dialect)?;
+            }
+        }
+        Ok(match self.trigger_ignore_signaled {
+            true => TriggerOutcome::Ignore,
+            false => TriggerOutcome::Continue,
+        })
     }
 
     // ───────────────────────────── Foreign Keys ─────────────────────────────

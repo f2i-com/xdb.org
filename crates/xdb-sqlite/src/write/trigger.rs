@@ -23,7 +23,8 @@ pub(crate) struct CompiledTrigger {
     pub update_of: Option<Vec<String>>,
     pub when: Option<Expr>,
     pub body: Vec<TriggerStep>,
-    /// For each step the generation of the schema, plus one, in which its names were found.
+    /// For `when` and then each step the generation of the schema, plus one, in which its names
+    /// were found.
     pub checked_in: Arc<[AtomicU64]>,
 }
 
@@ -231,7 +232,7 @@ pub(crate) fn compile_triggers_for_target(
                     .update_of
                     .map(|list| list.into_iter().map(|n| n.name).collect()),
                 when: ct.when,
-                checked_in: ct.body.iter().map(|_| AtomicU64::new(0)).collect(),
+                checked_in: (0..=ct.body.len()).map(|_| AtomicU64::new(0)).collect(),
                 body: ct.body,
             }));
         }
