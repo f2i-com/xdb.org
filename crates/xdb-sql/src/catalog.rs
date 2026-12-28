@@ -10,14 +10,15 @@ use xdb_parser::Dialect;
 
 use crate::column_tests::ColumnTest;
 use crate::errors::{SqlError, SqlResult};
+use crate::shared_str::SharedStr;
 use crate::functions::{current_julian_ms, FunctionLimits, FunctionRegistry, TableValuedResult};
 
 /// Column metadata exposed by a [`SqlCatalog`] table.
 #[derive(Debug, Clone)]
 pub struct ColumnMeta {
-    pub name: String,
+    pub name: SharedStr,
     pub affinity: Affinity,
-    pub collation: String,
+    pub collation: SharedStr,
     /// True for `GENERATED ALWAYS AS (...) VIRTUAL` or `STORED` columns.
     pub is_generated: bool,
     /// True when the column is hidden from `SELECT *` (SQLite hidden columns).
@@ -25,11 +26,11 @@ pub struct ColumnMeta {
 }
 
 impl ColumnMeta {
-    pub fn simple(name: impl Into<String>, affinity: Affinity) -> Self {
+    pub fn simple(name: impl Into<SharedStr>, affinity: Affinity) -> Self {
         Self {
             name: name.into(),
             affinity,
-            collation: "BINARY".to_string(),
+            collation: SharedStr::BINARY,
             is_generated: false,
             is_hidden: false,
         }

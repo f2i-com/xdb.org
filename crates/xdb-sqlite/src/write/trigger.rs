@@ -9,7 +9,7 @@ use xdb_parser::{
     expr_children, parse_statement, Expr, FromSource, ParseOptions, SelectBody, SelectStmt, Span,
     Statement, TriggerEventKind, TriggerStep, TriggerTime,
 };
-use xdb_sql::{EvalScope, ScopeColumn};
+use xdb_sql::{EvalScope, ScopeColumn, SharedStr};
 
 use crate::schema::{SchemaCatalog, TableInfo};
 use crate::write::rename::{replace_names, NewName};
@@ -170,11 +170,12 @@ fn rowid_names(table: &TableInfo) -> impl Iterator<Item = &'static str> + '_ {
 
 /// Per SQLite, the values of `OLD` and `NEW` have no affinity in comparisons, except for the rowid.
 fn push_table_qualifier(table: &TableInfo, qual: &str, cols: &mut Vec<ScopeColumn>) {
+    let qual = SharedStr::from(qual);
     let column = |name: &str, affinity, collation: &str| ScopeColumn {
-        table: Some(qual.to_string()),
-        name: name.to_string(),
+        table: Some(qual.clone()),
+        name: name.into(),
         affinity,
-        collation: collation.to_string(),
+        collation: collation.into(),
         is_rowid_alias: false,
         holds_json: false,
     };
@@ -195,9 +196,10 @@ fn push_view_qualifier(
     cols: &mut Vec<ScopeColumn>,
     vals: &mut Vec<SqlValue>,
 ) {
+    let qual = SharedStr::from(qual);
     for (idx, col) in view_cols.iter().enumerate() {
         cols.push(ScopeColumn {
-            table: Some(qual.to_string()),
+            table: Some(qual.clone()),
             name: col.name.clone(),
             affinity: Affinity::None,
             collation: col.collation.clone(),

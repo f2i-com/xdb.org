@@ -46,6 +46,7 @@ use super::{
     SqlError, SqlResult, SqlValue, TableScanHint, TextEncoding,
 };
 use crate::catalog::{IndexMeta, TableMeta};
+use crate::shared_str::SharedStr;
 use xdb_core::value::number_to_text;
 use xdb_parser::{expr_children, ColumnRef, FromTable, JoinOperator, Name};
 
@@ -2359,7 +2360,7 @@ impl QueryExec<'_> {
 struct EdgeSide {
     index: usize,
     affinity: Option<Affinity>,
-    collation: Option<String>,
+    collation: Option<SharedStr>,
     explicit: bool,
 }
 

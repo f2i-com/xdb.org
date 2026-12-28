@@ -33,6 +33,7 @@ use super::{
 };
 use crate::errors::{SqlError, SqlResult};
 use crate::eval::RowExpr;
+use crate::shared_str::SharedStr;
 use crate::utf8::MemoryGuard;
 use xdb_core::value::Collation;
 use xdb_core::SqlValue;
@@ -89,11 +90,11 @@ impl<'a> CteTable<'a> {
 
     /// Only to look up columns by name.
     pub(super) fn with_names(names: Vec<String>) -> Self {
-        let column = |name| ScopeColumn {
+        let column = |name: String| ScopeColumn {
             table: None,
-            name,
+            name: name.into(),
             affinity: Affinity::Blob,
-            collation: String::new(),
+            collation: SharedStr::EMPTY,
             is_rowid_alias: false,
             holds_json: false,
         };
@@ -232,11 +233,12 @@ impl<'a> CteTable<'a> {
 
     /// Row-less relation for a use of this CTE under `alias`.
     fn relation(&self, alias: &str) -> SqlResult<Relation> {
+        let table = SharedStr::from(alias);
         let columns: Vec<ScopeColumn> = self
             .columns()?
             .iter()
             .map(|c| ScopeColumn {
-                table: Some(alias.to_string()),
+                table: Some(table.clone()),
                 ..c.clone()
             })
             .collect();
@@ -861,9 +863,9 @@ impl<'a> QueryExec<'a> {
             let mut columns = columns.to_vec();
             columns.push(ScopeColumn {
                 table: None,
-                name: QUEUE_COLUMN.to_string(),
+                name: SharedStr::fixed(QUEUE_COLUMN),
                 affinity: Affinity::Integer,
-                collation: "BINARY".to_string(),
+                collation: SharedStr::BINARY,
                 is_rowid_alias: false,
                 holds_json: false,
             });

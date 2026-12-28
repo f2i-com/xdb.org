@@ -816,7 +816,7 @@ impl<'a> QueryExec<'a> {
         let Some(args) = ff.args.iter().map(source).collect() else {
             return Ok(None);
         };
-        let needed = names.needed.iter().map(|&i| columns[i].name.clone());
+        let needed = names.needed.iter().map(|&i| columns[i].name.to_string());
         Ok(Some(Prepared {
             exec: self,
             env,

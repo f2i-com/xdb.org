@@ -3,6 +3,7 @@
 //! The text comes out as SQLite writes it, since tools compare it.
 
 use xdb_parser::{keyword_code, tk, Name, QuoteStyle, Span};
+use xdb_sql::SharedStr;
 
 /// The name that takes the place of another.
 #[derive(Clone, Copy)]
@@ -90,7 +91,7 @@ fn replace_spans(
 }
 
 /// The statement stored for `CREATE TABLE name AS …`, given the names and types of the columns.
-pub(crate) fn create_table_sql(name: &str, columns: &[(String, &str)]) -> String {
+pub(crate) fn create_table_sql(name: &str, columns: &[(SharedStr, &str)]) -> String {
     let width = |ident: &str| ident.len() + ident.matches('"').count() + 2;
     let total = width(name) + columns.iter().map(|(c, _)| width(c) + 5).sum::<usize>();
     let (before, between, after) = if total < 50 {

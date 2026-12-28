@@ -2138,9 +2138,9 @@ fn test_pass8_audit_parity_metering_and_streaming_fastpaths() {
     cat.add_table(
         "nc",
         vec![ColumnMeta {
-            name: "a".to_string(),
+            name: "a".into(),
             affinity: Affinity::Text,
-            collation: "NOCASE".to_string(),
+            collation: "NOCASE".into(),
             is_generated: false,
             is_hidden: false,
         }],
@@ -2301,9 +2301,9 @@ fn test_pass9_audit_having_in_collation_kbn_utf16_hash_metering_and_subq_validat
             ColumnMeta::simple("id", Affinity::Integer),
             ColumnMeta::simple("x", Affinity::Integer),
             ColumnMeta {
-                name: "nc".to_string(),
+                name: "nc".into(),
                 affinity: Affinity::Text,
-                collation: "NOCASE".to_string(),
+                collation: "NOCASE".into(),
                 is_hidden: false,
                 is_generated: false,
             },

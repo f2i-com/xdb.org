@@ -9,6 +9,7 @@
 
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
+use std::ops::Deref;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -22,6 +23,7 @@ use super::planner::is_rowid_name;
 use super::{is_valid_schema_name, join_flag, resolve_direct_from_col, QueryExec};
 use crate::catalog::{QueryOptions, TableMeta};
 use crate::eval::ScopeColumn;
+use crate::shared_str::SharedStr;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Naming {
@@ -180,12 +182,15 @@ pub(super) fn naming_core(body: &SelectBody) -> Option<&SelectCore> {
 /// Changes `names` to those a table with these columns has in SQLite, where each is there once:
 /// `a, a` are `a, a:1`. A column that would be called `true` or `false` is called `column` and its
 /// number.
-pub fn unique_column_names<'n>(names: impl IntoIterator<Item = &'n mut String>) {
-    let mut names: Vec<&mut String> = names.into_iter().collect();
+pub fn unique_column_names<'n, T>(names: impl IntoIterator<Item = &'n mut T>)
+where
+    T: Deref<Target = str> + From<String> + 'n,
+{
+    let mut names: Vec<&mut T> = names.into_iter().collect();
     let is_bool = |n: &str| n.eq_ignore_ascii_case("true") || n.eq_ignore_ascii_case("false");
     for (i, name) in names.iter_mut().enumerate() {
         if is_bool(name) {
-            **name = format!("column{}", i + 1);
+            **name = format!("column{}", i + 1).into();
         }
     }
     let is_unique = if names.len() <= 12 {
@@ -206,10 +211,10 @@ pub fn unique_column_names<'n>(names: impl IntoIterator<Item = &'n mut String>) 
             let without_number = name
                 .trim_end_matches(|c: char| c.is_ascii_digit())
                 .strip_suffix(':');
-            let base = without_number.unwrap_or(name.as_str()).to_string();
+            let base = without_number.unwrap_or(name).to_string();
             let number = last_number.entry(base.to_ascii_lowercase()).or_default();
             *number += 1;
-            *name = format!("{base}:{number}");
+            *name = format!("{base}:{number}").into();
         }
     }
 }
@@ -290,13 +295,13 @@ impl QueryExec<'_> {
         columns: &[ScopeColumn],
         using_hidden: &[bool],
         source_ids: &[u32],
-    ) -> String {
+    ) -> SharedStr {
         if let Some(alias) = &result.alias {
-            return alias.name.clone();
+            return SharedStr::from(&alias.name);
         }
         let naming = self.naming_of(core);
         let Expr::Column(c) = self.expr_that_names(&result.expr, naming) else {
-            return result.text.trim().to_string();
+            return SharedStr::from(result.text.trim());
         };
         let found = match naming {
             Naming::Written => None,
@@ -305,9 +310,9 @@ impl QueryExec<'_> {
                 .or_else(|| columns.iter().find(|col| col.is_named(&c.column.name))),
         };
         match found {
-            Some(col) if col.is_rowid_alias => self.rowid_name(core, col.table.as_deref()),
+            Some(col) if col.is_rowid_alias => self.rowid_name(core, col.table.as_deref()).into(),
             Some(col) => col.name.clone(),
-            None => c.column.name.clone(),
+            None => SharedStr::from(&c.column.name),
         }
     }
 

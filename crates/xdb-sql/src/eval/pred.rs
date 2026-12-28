@@ -23,6 +23,7 @@ use super::{
 use crate::catalog::QueryOptions;
 use crate::column_tests::{ColumnCheck, ColumnTest};
 use crate::errors::{SqlError, SqlResult};
+use crate::shared_str::SharedStr;
 use crate::functions::{
     LikePattern, GLOB_INFO, LIKE_CASE_SENSITIVE_INFO, LIKE_INFO,
 };
@@ -219,7 +220,7 @@ enum InSelectPredState<'ast, 'env> {
     Pending {
         select: &'ast SelectStmt,
         col_aff: Affinity,
-        col_coll: Option<String>,
+        col_coll: Option<SharedStr>,
     },
     Empty,
     ReadyIntBitset {

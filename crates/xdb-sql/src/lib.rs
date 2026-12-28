@@ -13,6 +13,7 @@ pub mod eval;
 pub mod exec;
 pub mod explain;
 pub mod functions;
+pub mod shared_str;
 pub mod utf8;
 
 pub use catalog::{
@@ -33,6 +34,7 @@ pub use exec::{
     validate_select_stmt_schema, view_columns, CatalogSubqueryRunner,
 };
 pub use explain::explain_query_plan;
+pub use shared_str::SharedStr;
 pub use functions::{
     CustomScalarFn, FunctionContext, FunctionLimits, FunctionRegistry, TableValuedResult,
 };

@@ -26,7 +26,7 @@ use xdb_sql::column_tests::ColumnTest;
 use xdb_sql::{
     eval_generated_expr, execute_query, execute_select_stmt, Bound, ColumnMeta, IndexMeta,
     IndexedValue, PreparedLookup, QueryOptions, QueryParams, QueryResult, RowOrder, ScannedRow, ScopeColumn,
-    SqlCatalog, SqlError, SqlResult, TableMeta, TableScanHint, TableValuedResult, ViewMeta, VisitRow,
+    SharedStr, SqlCatalog, SqlError, SqlResult, TableMeta, TableScanHint, TableValuedResult, ViewMeta, VisitRow,
 };
 
 use crate::access::SearchKey;
@@ -149,9 +149,9 @@ impl<'a> SqliteSqlCatalog<'a> {
             .columns
             .iter()
             .map(|c| ColumnMeta {
-                name: c.name.clone(),
+                name: c.name.as_str().into(),
                 affinity: c.affinity,
-                collation: c.collation.clone(),
+                collation: c.collation.as_str().into(),
                 is_generated: c.generated.is_some(),
                 // Generated columns (VIRTUAL/STORED) are visible in `SELECT *` in SQLite!
                 is_hidden: false,
@@ -2089,7 +2089,7 @@ impl<'a> SqliteSqlCatalog<'a> {
         if validated.len() == cols.len() {
             // Per SQLite: without a declared type that fits, it is a standard one.
             for ((name, ty), column) in cols.iter_mut().zip(&validated) {
-                name.clone_from(&column.name);
+                *name = column.name.to_string();
                 if ty.is_empty() || affinity_of_decl_type(Some(ty.as_bytes())) != column.affinity {
                     *ty = standard_type(column.affinity).to_string();
                 }
@@ -2781,14 +2781,15 @@ pub(crate) struct VirtualColumnPlan<'a> {
 
 impl<'a> VirtualColumnPlan<'a> {
     pub(crate) fn build_for(table: &'a TableInfo, needed_columns: Option<&[usize]>) -> SqlResult<Self> {
+        let name = SharedStr::from(&table.name);
         let scope_cols: Vec<ScopeColumn> = table
             .columns
             .iter()
             .map(|c| ScopeColumn {
-                table: Some(table.name.clone()),
-                name: c.name.clone(),
+                table: Some(name.clone()),
+                name: c.name.as_str().into(),
                 affinity: c.affinity,
-                collation: c.collation.clone(),
+                collation: c.collation.as_str().into(),
                 is_rowid_alias: false,
                 holds_json: false,
             })

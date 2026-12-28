@@ -26,6 +26,7 @@ use crate::functions::{
     json::eval_json_arrow_metered,
     like_values, FunctionContext, GLOB_INFO, LIKE_CASE_SENSITIVE_INFO, LIKE_INFO,
 };
+use crate::shared_str::SharedStr;
 use crate::utf8::{text_bytes_in, MemoryGuard};
 
 mod lifted;
@@ -44,11 +45,11 @@ pub(crate) use row_expr::RowExpr;
 #[derive(Debug, Clone)]
 pub struct ScopeColumn {
     /// Table alias (or table name) that owns this column; `None` for anonymous expressions.
-    pub table: Option<String>,
+    pub table: Option<SharedStr>,
     /// Column name.
-    pub name: String,
+    pub name: SharedStr,
     pub affinity: Affinity,
-    pub collation: String,
+    pub collation: SharedStr,
     /// True if this column is a hidden rowid alias (`rowid`, `_rowid_`, `oid`).
     pub is_rowid_alias: bool,
     /// The `value` of `json_each`: JSON if the next column, `type`, says it is an array or object.
@@ -80,7 +81,7 @@ pub struct EvalScope<'a> {
     /// distinct sources (`SELECT t.x FROM t JOIN t`) are reported as ambiguous.
     pub source_ids: Option<&'a [u32]>,
     /// Optional alias scope (e.g., `SELECT` result aliases visible to `GROUP BY` / `HAVING` / `ORDER BY`).
-    pub aliases: Option<&'a [(String, SqlValue, Affinity, String)]>,
+    pub aliases: Option<&'a [(SharedStr, SqlValue, Affinity, SharedStr)]>,
     /// True for generated column evaluation (disallows `rowid`/`_rowid_`/`oid` unless real column).
     pub no_rowid_aliases: bool,
     /// `OLD` and `NEW` of a trigger: the same for all rows of the statement.
@@ -869,7 +870,7 @@ impl<'a> EvalEnv<'a> {
 /// Owned operand collation metadata derived from an AST expression.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExprCollation {
-    pub name: Option<String>,
+    pub name: Option<SharedStr>,
     pub explicit: bool,
 }
 
@@ -881,16 +882,16 @@ impl ExprCollation {
         }
     }
 
-    pub fn implicit(name: String) -> Self {
+    pub fn implicit(name: impl Into<SharedStr>) -> Self {
         Self {
-            name: Some(name),
+            name: Some(name.into()),
             explicit: false,
         }
     }
 
-    pub fn explicit(name: String) -> Self {
+    pub fn explicit(name: impl Into<SharedStr>) -> Self {
         Self {
-            name: Some(name),
+            name: Some(name.into()),
             explicit: true,
         }
     }
@@ -1282,7 +1283,7 @@ fn expr_collation_ref<'a>(expr: &'a Expr, scopes: &[EvalScope<'a>]) -> BorrowedC
 pub fn expr_collation(expr: &Expr, scopes: &[EvalScope<'_>]) -> ExprCollation {
     let bc = expr_collation_ref(expr, scopes);
     ExprCollation {
-        name: bc.name.map(str::to_string),
+        name: bc.name.map(Into::into),
         explicit: bc.explicit,
     }
 }
@@ -2287,7 +2288,7 @@ fn eval_row_vector(
                 vals.push(v);
                 affs.push(a);
                 colls.push(ExprCollation {
-                    name: c.name.map(str::to_string),
+                    name: c.name.map(Into::into),
                     explicit: c.explicit,
                 });
             }

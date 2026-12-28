@@ -30,7 +30,8 @@ use xdb_sql::eval::expr_structural_eq_ci;
 use xdb_sql::{
     eval_expr, execute_select_stmt_detailed, execute_select_stmt_with_scopes,
     CatalogSubqueryRunner, EvalEnv, EvalScope, FunctionLimits, FunctionRegistry, KeptSubqueries,
-    NoSubqueries, Part, QueryOptions, QueryParams, QueryResult, ScopeColumn, SqlError,
+    NoSubqueries, Part, QueryOptions, QueryParams, QueryResult, ScopeColumn, SharedStr,
+    SqlError,
 };
 
 use crate::access::{key_info_for_index, make_key_info, KeyFieldSpec, KeyInfo};
@@ -12005,10 +12006,10 @@ impl SqliteConnection {
             ecols.pop();
             for rname in &synth {
                 ecols.push(ScopeColumn {
-                    table: Some(falias.clone()),
-                    name: (*rname).to_string(),
+                    table: Some(falias.as_str().into()),
+                    name: (*rname).into(),
                     affinity: Affinity::Integer,
-                    collation: "BINARY".to_string(),
+                    collation: SharedStr::BINARY,
                     is_rowid_alias: true,
                     holds_json: false,
                 });
@@ -14662,7 +14663,7 @@ impl SqliteConnection {
                 let (column, value) = self.trigger_ctx.as_ref()?.column_of(e)?;
                 Some(KnownValue {
                     value: value.clone(),
-                    column: Some((column.affinity, column.collation.clone())),
+                    column: Some((column.affinity, column.collation.to_string())),
                 })
             }
             _ => {
@@ -14784,7 +14785,7 @@ impl SqliteConnection {
     ) -> SqliteResult<QueryResult> {
         let (cols, rows) = self.eval_select_stmt_detailed(view, stmt, params, options)?;
         Ok(QueryResult {
-            columns: cols.into_iter().map(|c| c.name).collect(),
+            columns: cols.into_iter().map(|c| c.name.into()).collect(),
             rows,
         })
     }
@@ -14884,7 +14885,7 @@ impl SqliteConnection {
         };
         match res {
             Ok((cols, rows)) => Ok(Some(QueryResult {
-                columns: cols.into_iter().map(|c| c.name).collect(),
+                columns: cols.into_iter().map(|c| c.name.into()).collect(),
                 rows,
             })),
             Err(e) => {
@@ -15265,10 +15266,11 @@ impl SqliteConnection {
         };
         let (raw_cols, all_rows) =
             self.eval_select_stmt_detailed(&view_db, &sel, &QueryParams::empty(), &qopts)?;
+        let table = SharedStr::from(alias);
         let scope_cols: Vec<ScopeColumn> = raw_cols
             .iter()
             .map(|c| ScopeColumn {
-                table: Some(alias.to_string()),
+                table: Some(table.clone()),
                 name: c.name.clone(),
                 affinity: c.affinity,
                 collation: c.collation.clone(),
@@ -15403,10 +15405,10 @@ impl SqliteConnection {
                 ecols.pop();
                 for rname in &synth {
                     ecols.push(ScopeColumn {
-                        table: Some(falias.clone()),
-                        name: (*rname).to_string(),
+                        table: Some(falias.as_str().into()),
+                        name: (*rname).into(),
                         affinity: Affinity::Integer,
-                        collation: "BINARY".to_string(),
+                        collation: SharedStr::BINARY,
                         is_rowid_alias: true,
                         holds_json: false,
                     });
@@ -15708,10 +15710,11 @@ impl SqliteConnection {
         };
         let (raw_cols, all_rows) =
             self.eval_select_stmt_detailed(&view_db, &sel, &QueryParams::empty(), &qopts)?;
+        let table = SharedStr::from(alias);
         let scope_cols: Vec<ScopeColumn> = raw_cols
             .iter()
             .map(|c| ScopeColumn {
-                table: Some(alias.to_string()),
+                table: Some(table.clone()),
                 name: c.name.clone(),
                 affinity: c.affinity,
                 collation: c.collation.clone(),
@@ -17486,7 +17489,7 @@ impl SqliteConnection {
                     if let Some(ref decl) = cv.columns {
                         if decl.len() == cols.len() {
                             for (c, d) in cols.iter_mut().zip(decl.iter()) {
-                                c.name = d.name.name.clone();
+                                c.name = SharedStr::from(&d.name.name);
                             }
                         }
                     }
@@ -17737,7 +17740,7 @@ impl SqliteConnection {
                             vcols
                                 .into_iter()
                                 .map(|mut c| {
-                                    c.table = Some(alias.to_string());
+                                    c.table = Some(alias.into());
                                     c
                                 })
                                 .collect()
@@ -17819,7 +17822,7 @@ impl SqliteConnection {
                                 .map_err(wrap_err)?
                                 .into_iter()
                                 .map(|mut c| {
-                                    c.table = Some(alias.to_string());
+                                    c.table = Some(alias.into());
                                     c
                                 })
                                 .collect()
@@ -17864,10 +17867,10 @@ fn collect_from_rowid_aliases(
                             .any(|c| c.name.eq_ignore_ascii_case(rname))
                         {
                             out.push(ScopeColumn {
-                                table: Some(falias.clone()),
-                                name: rname.to_string(),
+                                table: Some(falias.as_str().into()),
+                                name: rname.into(),
                                 affinity: Affinity::Integer,
-                                collation: "BINARY".to_string(),
+                                collation: SharedStr::BINARY,
                                 is_rowid_alias: true,
                                 holds_json: false,
                             });
@@ -18845,14 +18848,15 @@ impl DmlTableState {
 }
 
 fn build_plain_scope_columns(table: &TableInfo) -> Vec<ScopeColumn> {
+    let name = SharedStr::from(&table.name);
     table
         .columns
         .iter()
         .map(|c| ScopeColumn {
-            table: Some(table.name.clone()),
-            name: c.name.clone(),
+            table: Some(name.clone()),
+            name: c.name.as_str().into(),
             affinity: c.affinity,
-            collation: c.collation.clone(),
+            collation: c.collation.as_str().into(),
             is_rowid_alias: false,
             holds_json: false,
         })
@@ -19990,14 +19994,15 @@ fn count_synth_rowid_aliases(table: &TableInfo) -> usize {
 }
 
 fn build_table_scope_columns(table: &TableInfo, alias: &str) -> Vec<ScopeColumn> {
+    let alias = SharedStr::from(alias);
     let mut cols: Vec<ScopeColumn> = table
         .columns
         .iter()
         .map(|c| ScopeColumn {
-            table: Some(alias.to_string()),
-            name: c.name.clone(),
+            table: Some(alias.clone()),
+            name: c.name.as_str().into(),
             affinity: c.affinity,
-            collation: c.collation.clone(),
+            collation: c.collation.as_str().into(),
             is_rowid_alias: false,
             holds_json: false,
         })
@@ -20010,10 +20015,10 @@ fn build_table_scope_columns(table: &TableInfo, alias: &str) -> Vec<ScopeColumn>
                 .any(|c| c.name.eq_ignore_ascii_case(rname))
             {
                 cols.push(ScopeColumn {
-                    table: Some(alias.to_string()),
-                    name: rname.to_string(),
+                    table: Some(alias.clone()),
+                    name: SharedStr::fixed(rname),
                     affinity: Affinity::Integer,
-                    collation: "BINARY".to_string(),
+                    collation: SharedStr::BINARY,
                     is_rowid_alias: true,
                     holds_json: false,
                 });
@@ -20034,10 +20039,10 @@ fn build_upsert_scope_columns(table: &TableInfo, alias: &str) -> Vec<ScopeColumn
     let mut cols = build_table_scope_columns(table, alias);
     for c in &table.columns {
         cols.push(ScopeColumn {
-            table: Some("excluded".to_string()),
-            name: c.name.clone(),
+            table: Some(SharedStr::fixed("excluded")),
+            name: c.name.as_str().into(),
             affinity: c.affinity,
-            collation: c.collation.clone(),
+            collation: c.collation.as_str().into(),
             is_rowid_alias: false,
             holds_json: false,
         });
@@ -20050,10 +20055,10 @@ fn build_upsert_scope_columns(table: &TableInfo, alias: &str) -> Vec<ScopeColumn
                 .any(|c| c.name.eq_ignore_ascii_case(rname))
             {
                 cols.push(ScopeColumn {
-                    table: Some("excluded".to_string()),
-                    name: rname.to_string(),
+                    table: Some(SharedStr::fixed("excluded")),
+                    name: SharedStr::fixed(rname),
                     affinity: Affinity::Integer,
-                    collation: "BINARY".to_string(),
+                    collation: SharedStr::BINARY,
                     is_rowid_alias: true,
                     holds_json: false,
                 });

@@ -35,6 +35,7 @@ use crate::functions::{
     is_builtin_window_only, json::{call_builtin_tvf_with_limit, is_each_value}, AggregateAcc, PartitionPeers,
     ResolvedFrame,
 };
+use crate::shared_str::SharedStr;
 use crate::utf8::{estimate_value_bytes, MemoryGuard};
 
 mod aggregate;
@@ -705,9 +706,9 @@ impl<'a> QueryExec<'a> {
                 let cols: Vec<ScopeColumn> = (1..=w)
                     .map(|i| ScopeColumn {
                         table: None,
-                        name: format!("column{i}"),
+                        name: format!("column{i}").into(),
                         affinity: Affinity::None,
-                        collation: "BINARY".to_string(),
+                        collation: SharedStr::BINARY,
                         is_rowid_alias: false,
                         holds_json: false,
                     })
@@ -944,14 +945,14 @@ impl<'a> QueryExec<'a> {
                                     self.options.meter.as_deref(),
                                 )? {
                                     let output_name = match &re.alias {
-                                        Some(a) => a.name.clone(),
-                                        None => re.text.trim().to_string(),
+                                        Some(a) => a.name.as_str(),
+                                        None => re.text.trim(),
                                     };
                                     let out_cols = vec![ScopeColumn {
                                         table: None,
-                                        name: output_name,
+                                        name: output_name.into(),
                                         affinity: Affinity::None,
-                                        collation: "BINARY".to_string(),
+                                        collation: SharedStr::BINARY,
                                         is_rowid_alias: false,
                                         holds_json: false,
                                     }];
@@ -1480,7 +1481,7 @@ impl<'a> QueryExec<'a> {
                 if let Some(didx) = p.direct_col {
                     let rc = &rel.columns[didx];
                     let coll = if rc.collation.is_empty() {
-                        "BINARY".to_string()
+                        SharedStr::BINARY
                     } else {
                         rc.collation.clone()
                     };
@@ -1505,10 +1506,10 @@ impl<'a> QueryExec<'a> {
                     let coll = ec
                         .name
                         .clone()
-                        .unwrap_or_else(|| "BINARY".to_string());
+                        .unwrap_or(SharedStr::BINARY);
                     let source_table = if p.explicit_alias.is_none() {
                         if let Expr::Column(c) = &p.expr {
-                            c.table.as_ref().map(|t| t.name.clone()).or_else(|| {
+                            c.table.as_ref().map(|t| SharedStr::from(&t.name)).or_else(|| {
                                 rel.columns
                                     .iter()
                                     .find(|rc| rc.name.eq_ignore_ascii_case(&c.column.name))
@@ -1782,9 +1783,10 @@ impl<'a> QueryExec<'a> {
     fn build_table_rel_meta(tmeta: &crate::catalog::TableMeta, alias: &str) -> Relation {
         let mut columns = Vec::with_capacity(tmeta.columns.len());
         let mut star_hidden = Vec::with_capacity(tmeta.columns.len());
+        let table = SharedStr::from(alias);
         for col in &tmeta.columns {
             columns.push(ScopeColumn {
-                table: Some(alias.to_string()),
+                table: Some(table.clone()),
                 name: col.name.clone(),
                 affinity: col.affinity,
                 collation: col.collation.clone(),
@@ -1950,14 +1952,14 @@ impl<'a> QueryExec<'a> {
             )?;
         }
         let output_name = match &re.alias {
-            Some(a) => a.name.clone(),
-            None => re.text.trim().to_string(),
+            Some(a) => a.name.as_str(),
+            None => re.text.trim(),
         };
         let out_cols = vec![ScopeColumn {
             table: None,
-            name: output_name,
+            name: output_name.into(),
             affinity: Affinity::None,
-            collation: "BINARY".to_string(),
+            collation: SharedStr::BINARY,
             is_rowid_alias: false,
             holds_json: false,
         }];
@@ -2074,7 +2076,7 @@ impl<'a> QueryExec<'a> {
             let didx = p.direct_col.expect("direct_col");
             let rc = &rel_meta.columns[didx];
             let coll = if rc.collation.is_empty() {
-                "BINARY".to_string()
+                SharedStr::BINARY
             } else {
                 rc.collation.clone()
             };
@@ -2337,7 +2339,7 @@ impl<'a> QueryExec<'a> {
             if let Some(didx) = p.direct_col {
                 let rc = &rel_meta.columns[didx];
                 let coll = if rc.collation.is_empty() {
-                    "BINARY".to_string()
+                    SharedStr::BINARY
                 } else {
                     rc.collation.clone()
                 };
@@ -2359,7 +2361,7 @@ impl<'a> QueryExec<'a> {
                     table: None,
                     name: p.output_name.clone(),
                     affinity: Affinity::None,
-                    collation: "BINARY".to_string(),
+                    collation: SharedStr::BINARY,
                     is_rowid_alias: false,
                     holds_json: false,
                 });
@@ -2824,7 +2826,7 @@ impl<'a> QueryExec<'a> {
                 &combined_sids,
             );
             let norm_coll = if col.collation.is_empty() {
-                "BINARY".to_string()
+                SharedStr::BINARY
             } else {
                 col.collation.clone()
             };
@@ -3900,10 +3902,10 @@ impl<'a> QueryExec<'a> {
                     continue;
                 }
                 rel.columns.push(ScopeColumn {
-                    table: Some(alias.to_string()),
-                    name: rname.to_string(),
+                    table: Some(alias.into()),
+                    name: SharedStr::fixed(rname),
                     affinity: Affinity::Integer,
-                    collation: "BINARY".to_string(),
+                    collation: SharedStr::BINARY,
                     is_rowid_alias: true,
                     holds_json: false,
                 });
@@ -4109,12 +4111,13 @@ impl<'a> QueryExec<'a> {
                             )));
                         }
                         for (c, ename) in vcols.iter_mut().zip(explicit_names.iter()) {
-                            c.name = ename.clone();
+                            c.name = ename.into();
                         }
                     }
                     unique_column_names(vcols.iter_mut().map(|c| &mut c.name));
+                    let table = SharedStr::from(&alias);
                     for c in &mut vcols {
-                        c.table = Some(alias.clone());
+                        c.table = Some(table.clone());
                     }
                     let star_hidden = vec![false; vcols.len()];
                     let using_hidden = vec![false; vcols.len()];
@@ -4226,7 +4229,7 @@ impl<'a> QueryExec<'a> {
                         },
                         outer_scopes,
                     )?;
-                let alias = fs.alias.as_ref().map(|n| n.name.clone());
+                let alias = fs.alias.as_ref().map(|n| SharedStr::from(&n.name));
                 unique_column_names(cols.iter_mut().map(|c| &mut c.name));
                 for c in &mut cols {
                     c.table = alias.clone();
@@ -4270,8 +4273,9 @@ impl<'a> QueryExec<'a> {
                             *row = keep.iter().map(|&i| row[i].clone()).collect();
                         }
                     }
+                    let table = SharedStr::from(&alias.name);
                     for c in &mut rel.columns {
-                        c.table = Some(alias.name.clone());
+                        c.table = Some(table.clone());
                     }
                 }
                 Ok(rel)
@@ -5364,8 +5368,8 @@ impl<'a> QueryExec<'a> {
                         let aff = expr_affinity(e, &scopes).unwrap_or(Affinity::None);
                         let coll = expr_collation(e, &scopes)
                             .name
-                            .unwrap_or_else(|| "BINARY".to_string());
-                        alias_vals.push(((*alias).to_string(), v, aff, coll));
+                            .unwrap_or(SharedStr::BINARY);
+                        alias_vals.push(((*alias).into(), v, aff, coll));
                     }
                     if let Some(last) = scopes.last_mut() {
                         last.aliases = Some(&alias_vals);
@@ -5491,7 +5495,7 @@ impl<'a> QueryExec<'a> {
             .create_aggregate(&fcall.name.name, fcall.args.len(), fcall.star)?;
 
         // Determine collation from first argument if any.
-        let mut agg_coll_name = "BINARY".to_string();
+        let mut agg_coll_name = SharedStr::BINARY;
         let agg_coll: Option<&Collation> = if let Some(first_arg) = fcall.args.first() {
             let mut sample_scope = EvalScope::simple(columns, &[]);
             sample_scope.hidden_unqualified = Some(using_hidden);
@@ -5679,7 +5683,7 @@ impl<'a> QueryExec<'a> {
                 for ot in ob_terms {
                     let cname = expr_collation(&ot.expr, &scopes)
                         .name
-                        .unwrap_or_else(|| "BINARY".to_string());
+                        .unwrap_or(SharedStr::BINARY);
                     v.push(env.lookup_collation(&cname)?);
                 }
                 v
@@ -5882,7 +5886,7 @@ impl<'a> QueryExec<'a> {
                 }
             }
 
-            let part_coll_names: Vec<String> = {
+            let part_coll_names: Vec<SharedStr> = {
                 let mut sample = EvalScope::simple(columns, &[]);
                 sample.hidden_unqualified = Some(using_hidden);
                 sample.source_ids = Some(source_ids);
@@ -5893,7 +5897,7 @@ impl<'a> QueryExec<'a> {
                     .map(|pe| {
                         expr_collation(pe, &scopes)
                             .name
-                            .unwrap_or_else(|| "BINARY".to_string())
+                            .unwrap_or(SharedStr::BINARY)
                     })
                     .collect()
             };
@@ -5912,7 +5916,7 @@ impl<'a> QueryExec<'a> {
                 for ot in ord_terms {
                     let cname = expr_collation(&ot.expr, &scopes)
                         .name
-                        .unwrap_or_else(|| "BINARY".to_string());
+                        .unwrap_or(SharedStr::BINARY);
                     v.push(env.lookup_collation(&cname)?);
                 }
                 v
@@ -7158,7 +7162,7 @@ impl<'a> QueryExec<'a> {
         _env: &EvalEnv<'_>,
     ) -> SqlResult<()> {
         // Validate ALL column references inside `expr` on 0-row results without evaluating runtime errors.
-        let aliases: Vec<(String, SqlValue, Affinity, String)> = out_cols
+        let aliases: Vec<(SharedStr, SqlValue, Affinity, SharedStr)> = out_cols
             .iter()
             .zip(dummy_out_row.iter())
             .map(|(c, v)| (c.name.clone(), v.clone(), c.affinity, c.collation.clone()))
@@ -7604,7 +7608,7 @@ impl<'a> QueryExec<'a> {
         }
 
         if let Some(ctx) = order_ctx {
-            let aliases: Vec<(String, SqlValue, Affinity, String)> = if needs_aliases {
+            let aliases: Vec<(SharedStr, SqlValue, Affinity, SharedStr)> = if needs_aliases {
                 out_cols
                     .iter()
                     .zip(out_row.iter())
@@ -7648,7 +7652,7 @@ fn split_column_meta((cols, colls, rows): SelectRowsMeta) -> SelectWithMeta {
         .iter()
         .map(|c| (c.affinity != Affinity::None).then_some(c.affinity))
         .collect();
-    let names = cols.into_iter().map(|c| c.name).collect();
+    let names = cols.into_iter().map(|c| c.name.into()).collect();
     (names, affinities, colls, rows)
 }
 
@@ -7677,7 +7681,7 @@ impl SubqueryRunner for QueryExec<'_> {
         outer_scopes: &[EvalScope<'_>],
     ) -> SqlResult<(Vec<String>, Vec<Vec<SqlValue>>)> {
         let (cols, rows) = self.execute_select_stmt(stmt, outer_scopes)?;
-        Ok((cols.into_iter().map(|c| c.name).collect(), rows))
+        Ok((cols.into_iter().map(|c| c.name.into()).collect(), rows))
     }
 
     fn run_select_with_affinities(
@@ -7956,7 +7960,7 @@ struct OrderEvalContext {
 
 struct ProjectedItem {
     expr: Expr,
-    output_name: String,
+    output_name: SharedStr,
     explicit_alias: Option<String>,
     /// When `Some(idx)`, projects `rel.rows[r][idx]` directly by position (from `*` / `t.*`),
     /// avoiding name-lookup ambiguity on duplicate column names or self-joins.
@@ -8061,7 +8065,7 @@ fn expand_star(
             {
                 out.push(ProjectedItem {
                     expr: rep.expr.clone(),
-                    output_name: rep.name.name.clone(),
+                    output_name: SharedStr::from(&rep.name.name),
                     explicit_alias: Some(rep.name.name.clone()),
                     direct_col: None,
                     from_star: true,
@@ -8074,12 +8078,12 @@ fn expand_star(
             schema: None,
             table: col.table.as_ref().map(|t| xdb_parser::Name {
                 span: xdb_parser::Span::default(),
-                name: t.clone(),
+                name: t.to_string(),
                 quote: xdb_parser::QuoteStyle::None,
             }),
             column: xdb_parser::Name {
                 span: xdb_parser::Span::default(),
-                name: col.name.clone(),
+                name: col.name.to_string(),
                 quote: xdb_parser::QuoteStyle::None,
             },
         });
@@ -8121,7 +8125,7 @@ fn apply_cte_column_names(
         column.is_rowid_alias = false;
         column.holds_json = false;
         if let Some(explicit) = &cte.columns {
-            column.name.clone_from(&explicit[i].name.name);
+            column.name = SharedStr::from(&explicit[i].name.name);
         }
     }
     unique_column_names(columns.iter_mut().map(|c| &mut c.name));
@@ -8129,12 +8133,13 @@ fn apply_cte_column_names(
 }
 
 fn relation_from_tvf(alias: &str, tvf: crate::functions::TableValuedResult) -> Relation {
+    let table = SharedStr::from(alias);
     let columns = (tvf.columns.iter().enumerate())
         .map(|(i, name)| ScopeColumn {
-            table: Some(alias.to_string()),
-            name: name.clone(),
+            table: Some(table.clone()),
+            name: name.into(),
             affinity: Affinity::Blob,
-            collation: "BINARY".to_string(),
+            collation: SharedStr::BINARY,
             is_rowid_alias: false,
             holds_json: is_each_value(&tvf.columns, i),
         })
@@ -8769,8 +8774,8 @@ impl QueryExec<'_> {
                 }
             }
             _ => CompoundColumn {
-                alias: Some(col.name.clone()),
-                source: col.table.is_some().then(|| (col.table.clone(), col.name.clone())),
+                alias: Some(col.name.to_string()),
+                source: (col.table.as_ref()).map(|t| (Some(t.to_string()), col.name.to_string())),
                 expr: None,
             },
         });
@@ -10289,7 +10294,7 @@ pub fn execute_select_stmt(
 ) -> SqlResult<QueryResult> {
     let (cols, rows) = execute_select_stmt_detailed(catalog, stmt, params, options)?;
     Ok(QueryResult {
-        columns: cols.into_iter().map(|c| c.name).collect(),
+        columns: cols.into_iter().map(|c| c.name.into()).collect(),
         rows,
     })
 }

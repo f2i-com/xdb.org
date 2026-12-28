@@ -135,7 +135,7 @@ impl<'a> Membership<'a> {
         }
         let (value, aff, coll) = eval_compare_operand(operand, scopes, env)?;
         let coll = ExprCollation {
-            name: coll.name.map(str::to_string),
+            name: coll.name.map(Into::into),
             explicit: coll.explicit,
         };
         Self::of_values([(value, aff, coll)], affinities, collations, env)

@@ -747,12 +747,12 @@ impl<'a> QueryExec<'a> {
                 if schema.is_none() {
                     if let Some(cte) = self.ctes.get(&ft.name.name.to_ascii_lowercase()) {
                         let columns = cte.columns().ok()?;
-                        return with_alias(columns.iter().map(|c| c.name.clone()).collect());
+                        return with_alias(columns.iter().map(|c| c.name.to_string()).collect());
                     }
                 }
                 if let Some(t) = self.catalog.get_table_arc(schema, &ft.name.name).ok()? {
                     let visible = t.columns.iter().filter(|c| !c.is_hidden);
-                    return with_alias(visible.map(|c| c.name.clone()).collect());
+                    return with_alias(visible.map(|c| c.name.to_string()).collect());
                 }
                 let view = self.catalog.get_view(schema, &ft.name.name).ok()??;
                 if let Some(mut names) = view.columns {

@@ -675,7 +675,7 @@ impl<'a> EqpBuilder<'a> {
                 let schema = ft.schema.as_ref().map(|s| s.name.as_str());
                 if let Some(tbl) = self.catalog.get_table_arc(schema, &ft.name.name)? {
                     for c in &tbl.columns {
-                        out.push(c.name.clone());
+                        out.push(c.name.to_string());
                     }
                 }
             }

@@ -18,7 +18,7 @@ use crate::catalog::{ColumnMeta, IndexedValue, TableMeta, VisitRow};
 
 /// One row for each group, and the results of its aggregates.
 pub(super) type GroupedRows = (Vec<Vec<SqlValue>>, Vec<PrecomputedRow>);
-type Aliases = Vec<(String, SqlValue, Affinity, String)>;
+type Aliases = Vec<(SharedStr, SqlValue, Affinity, SharedStr)>;
 
 const AGGREGATE_IN_GROUP_BY: &str = "aggregate functions are not allowed in the GROUP BY clause";
 /// Bytes to charge for the state of an aggregate, the same on all platforms.
@@ -58,7 +58,7 @@ pub(super) struct AggregateCalls<'p> {
 pub(super) struct Grouping {
     /// `GROUP BY` terms, with the results that positions stand for.
     pub(super) terms: Vec<Expr>,
-    pub(super) collations: Vec<String>,
+    pub(super) collations: Vec<SharedStr>,
     /// The results with a name that terms can use, without values.
     aliases: Aliases,
 }
@@ -736,7 +736,7 @@ impl QueryExec<'_> {
         let collation_name = |e| expr_collation(e, &scopes).name;
         let collations = terms
             .iter()
-            .map(|e| collation_name(e).unwrap_or_else(|| "BINARY".to_string()))
+            .map(|e| collation_name(e).unwrap_or(SharedStr::BINARY))
             .collect();
         drop(scopes);
         Ok(Grouping {
@@ -1473,7 +1473,7 @@ impl<'p> Having<'p> {
         for (alias, e) in &self.named {
             let v = eval_expr(e, &scopes, env)?;
             let (affinity, collation) = type_of(e, &scopes);
-            aliases.push(((*alias).to_string(), v, affinity, collation));
+            aliases.push(((*alias).into(), v, affinity, collation));
         }
         if let Some(last) = scopes.last_mut() {
             last.aliases = Some(&aliases);
@@ -1500,11 +1500,11 @@ fn direct_column(e: &Expr, rel: &Relation) -> Option<usize> {
     }
 }
 
-fn type_of(e: &Expr, scopes: &[EvalScope<'_>]) -> (Affinity, String) {
+fn type_of(e: &Expr, scopes: &[EvalScope<'_>]) -> (Affinity, SharedStr) {
     let collation = expr_collation(e, scopes).name;
     (
         expr_affinity(e, scopes).unwrap_or(Affinity::None),
-        collation.unwrap_or_else(|| "BINARY".to_string()),
+        collation.unwrap_or(SharedStr::BINARY),
     )
 }
 
@@ -1515,8 +1515,9 @@ fn aliases_without_values<'p>(
 ) -> Aliases {
     items
         .filter_map(|p| {
+            let alias = p.explicit_alias.as_ref()?;
             let (affinity, collation) = type_of(&p.expr, scopes);
-            Some((p.explicit_alias.clone()?, SqlValue::Null, affinity, collation))
+            Some((alias.into(), SqlValue::Null, affinity, collation))
         })
         .collect()
 }

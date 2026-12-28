@@ -91,7 +91,7 @@ impl QueryExec<'_> {
 
         let mut collation = None;
         if let Some(from) = from {
-            let aliases: Vec<(String, SqlValue, Affinity, String)> = out_cols
+            let aliases: Vec<(SharedStr, SqlValue, Affinity, SharedStr)> = out_cols
                 .iter()
                 .map(|c| {
                     (

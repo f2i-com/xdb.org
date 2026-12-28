@@ -8,6 +8,7 @@ use xdb_parser::{ColumnRef, Expr, FunctionExpr, Name, QuoteStyle, Span};
 
 use super::{EvalScope, ScopeColumn};
 use crate::errors::SqlResult;
+use crate::shared_str::SharedStr;
 use xdb_core::{Affinity, SqlValue};
 
 const FUNCTION: &str = "\0lifted";
@@ -85,9 +86,9 @@ pub(crate) fn with_values_of<T>(
         ] {
             columns.push(ScopeColumn {
                 table: None,
-                name,
+                name: name.into(),
                 affinity: Affinity::None,
-                collation: String::new(),
+                collation: SharedStr::EMPTY,
                 is_rowid_alias: false,
                 holds_json,
             });
