@@ -6248,6 +6248,246 @@ fn first_rows_in_order_match_sqlite() {
     check(&setup, &cases, None);
 }
 
+/// `json_each` over a column of another table, joined and in correlated subqueries.
+#[test]
+fn json_each_joins_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE u(id INTEGER PRIMARY KEY, k TEXT, n INT, doc TEXT)"#,
+        r#"INSERT INTO u VALUES (1,'2',2,'{"t":[2,"b","2"],"o":{"x":1}}'),(2,'b',5,'{"t":["b",[1,2],null]}'),(3,NULL,1,'{"t":[]}'),(4,'x',3,'{"t":[3,{"q":4},1.5]}'),(5,'2',7,NULL),(6,'a',0,'[7,8]'),(7,'b',2,'{"t":["a","b","b"]}')"#,
+        r#"CREATE TABLE g(id INTEGER PRIMARY KEY, name TEXT, v INT)"#,
+        r#"INSERT INTO g VALUES (1,'b',1),(2,'2',2),(3,'a',3),(4,'zz',4)"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT u.id, j.value FROM u, json_each(u.doc, '$.t') j WHERE j.value = 'b' ORDER BY 1, j.key"#,
+            r#"1,'b'; 2,'b'; 7,'b'; 7,'b'"#,
+        ),
+        (
+            r#"SELECT u.id, j.key FROM u JOIN json_each(u.doc, '$.t') j ON j.value = u.k ORDER BY 1, 2"#,
+            r#"1,2; 2,0; 7,1; 7,2"#,
+        ),
+        (
+            r#"SELECT u.id, j.key FROM u JOIN json_each(u.doc, '$.t') j ON j.value = u.n ORDER BY 1, 2"#,
+            r#"1,0; 1,2; 4,0"#,
+        ),
+        (
+            r#"SELECT u.id, j.key FROM u LEFT JOIN json_each(u.doc, '$.t') j ON j.value = u.n ORDER BY 1, 2"#,
+            r#"1,0; 1,2; 2,NULL; 3,NULL; 4,0; 5,NULL; 6,NULL; 7,NULL"#,
+        ),
+        (
+            r#"SELECT u.id, j.value FROM u LEFT JOIN json_each(u.doc, '$.t') j WHERE j.value IS NULL ORDER BY 1"#,
+            r#"2,NULL; 3,NULL; 5,NULL; 6,NULL"#,
+        ),
+        (
+            r#"SELECT u.id, g.id FROM u, json_each(u.doc, '$.t') j JOIN g ON g.name = j.value WHERE u.id > 1 ORDER BY 1, 2, j.key"#,
+            r#"2,1; 7,1; 7,1; 7,3"#,
+        ),
+        (
+            r#"SELECT u.id, g.id FROM u, json_each(u.doc, '$.t') j LEFT JOIN g ON g.name = j.value WHERE u.id < 5 ORDER BY 1, j.key"#,
+            r#"1,NULL; 1,1; 1,2; 2,1; 2,NULL; 2,NULL; 4,NULL; 4,NULL; 4,NULL"#,
+        ),
+        (
+            r#"SELECT u.id, g.id FROM u, json_each(u.doc, '$.t') j RIGHT JOIN g ON g.name = j.value WHERE g.id > 1 ORDER BY 2, 1, j.key"#,
+            r#"1,2; 7,3; NULL,4"#,
+        ),
+        (
+            r#"SELECT u.id, i.value FROM u, json_each(u.doc) j, json_each(CASE WHEN j.type IN ('array', 'object') THEN j.value END) i WHERE u.id <> 4 ORDER BY 1, j.key, i.key"#,
+            r#"1,1; 1,2; 1,'b'; 1,'2'; 2,'b'; 2,'[1,2]'; 2,NULL; 7,'a'; 7,'b'; 7,'b'"#,
+        ),
+        (
+            r#"SELECT u.id, j.value FROM u, json_each(u.doc, '$.t') j LIMIT 4"#,
+            r#"1,'2'; 1,'b'; 1,2; 2,'b'"#,
+        ),
+        (
+            r#"SELECT u.id, j.value FROM u, json_each(u.doc, '$.t') j LIMIT 3 OFFSET 5"#,
+            r#"2,NULL; 4,'{"q":4}'; 4,3"#,
+        ),
+        (
+            r#"SELECT u.id, j.value FROM u, json_each(u.doc, '$.o') j LIMIT 5"#,
+            r#"1,1"#,
+        ),
+        (
+            r#"SELECT id FROM u WHERE EXISTS (SELECT 1 FROM json_each(u.doc, '$.t') WHERE value = 'b') ORDER BY id"#,
+            r#"1; 2; 7"#,
+        ),
+        (
+            r#"SELECT id FROM u WHERE EXISTS (SELECT 1 FROM json_each(u.doc, '$.t') WHERE value = u.k) ORDER BY id"#,
+            r#"1; 2; 7"#,
+        ),
+        (
+            r#"SELECT id FROM u WHERE NOT EXISTS (SELECT 1 FROM json_each(u.doc, '$.t')) ORDER BY id"#,
+            r#"3; 5; 6"#,
+        ),
+        (
+            r#"SELECT id FROM u WHERE 'b' IN (SELECT value FROM json_each(u.doc, '$.t')) ORDER BY id"#,
+            r#"1; 2; 7"#,
+        ),
+        (
+            r#"SELECT id, u.k IN (SELECT value FROM json_each(u.doc, '$.t')), n NOT IN (SELECT value FROM json_each(u.doc, '$.t')) FROM u ORDER BY id"#,
+            r#"1,1,0; 2,1,NULL; 3,0,1; 4,0,0; 5,0,1; 6,0,1; 7,1,1"#,
+        ),
+        (
+            r#"SELECT id, (SELECT json_group_array(value) FROM json_each(u.doc, '$.t')) FROM u ORDER BY id"#,
+            r#"1,'[2,"b","2"]'; 2,'["b",[1,2],null]'; 3,'[]'; 4,'[3,{"q":4},1.5]'; 5,'[]'; 6,'[]'; 7,'["a","b","b"]'"#,
+        ),
+        (
+            r#"SELECT id, (SELECT group_concat(value, '|') FROM json_each(u.doc, '$.t') WHERE type <> 'null') FROM u ORDER BY id"#,
+            r#"1,'2|b|2'; 2,'b|[1,2]'; 3,NULL; 4,'3|{"q":4}|1.5'; 5,NULL; 6,NULL; 7,'a|b|b'"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(*) FROM json_tree(u.doc) WHERE atom IS NOT NULL) FROM u ORDER BY id"#,
+            r#"1,4; 2,3; 3,0; 4,3; 5,0; 6,2; 7,3"#,
+        ),
+        (
+            r#"SELECT id, (SELECT value FROM json_each(u.doc, '$.t') WHERE key = 1) FROM u ORDER BY id"#,
+            r#"1,'b'; 2,'[1,2]'; 3,NULL; 4,'{"q":4}'; 5,NULL; 6,NULL; 7,'b'"#,
+        ),
+        (
+            r#"SELECT id, (SELECT fullkey FROM json_tree(u.doc) WHERE value = 'b' LIMIT 1) FROM u ORDER BY id"#,
+            r#"1,'$.t[1]'; 2,'$.t[0]'; 3,NULL; 4,NULL; 5,NULL; 6,NULL; 7,'$.t[1]'"#,
+        ),
+        (
+            r#"SELECT id FROM u WHERE EXISTS (SELECT 1 FROM json_each(u.k)) ORDER BY id"#,
+            r#"error: malformed JSON"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(*) FROM json_each(u.doc, 't')) FROM u ORDER BY id"#,
+            r#"error: bad JSON path: 't'"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
+/// A name without a table after `USING` and `NATURAL` joins, where equal values are not identical.
+#[test]
+fn names_shared_by_using_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE a(k INT, p TEXT, doc TEXT)"#,
+        r#"CREATE TABLE b(k TEXT, q INT)"#,
+        r#"CREATE TABLE d(k, q INT)"#,
+        r#"CREATE TABLE n(k TEXT COLLATE NOCASE, r INT)"#,
+        r#"INSERT INTO a VALUES (1,'one','[1,2]'),(2,'two','[]'),('x','ex','[3]'),(NULL,'none',NULL),(7,'seven','[7]')"#,
+        r#"INSERT INTO b VALUES ('1',10),('2',20),('X',30),(NULL,40),('9',50)"#,
+        r#"INSERT INTO d VALUES (1,100),('1',101),(9,102),('x',103),(8,104)"#,
+        r#"INSERT INTO n VALUES ('X',1),('x',2),('1',3),('zz',4)"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT k, typeof(k), p, q FROM a JOIN b USING (k) ORDER BY q"#,
+            r#"1,'integer','one',10; 2,'integer','two',20"#,
+        ),
+        (
+            r#"SELECT k, typeof(k), p, q FROM a LEFT JOIN b USING (k) ORDER BY p"#,
+            r#"'x','text','ex',NULL; NULL,'null','none',NULL; 1,'integer','one',10; 7,'integer','seven',NULL; 2,'integer','two',20"#,
+        ),
+        (
+            r#"SELECT k, typeof(k), p, q FROM a RIGHT JOIN b USING (k) ORDER BY q"#,
+            r#"'1','text','one',10; '2','text','two',20; 'X','text',NULL,30; NULL,'null',NULL,40; '9','text',NULL,50"#,
+        ),
+        (
+            r#"SELECT k, typeof(k), p, q FROM a FULL JOIN b USING (k) ORDER BY q, p"#,
+            r#"'x','text','ex',NULL; NULL,'null','none',NULL; 7,'integer','seven',NULL; 1,'integer','one',10; 2,'integer','two',20; 'X','text',NULL,30; NULL,'null',NULL,40; '9','text',NULL,50"#,
+        ),
+        (
+            r#"SELECT k, typeof(k), a.k, b.k FROM a NATURAL RIGHT JOIN b ORDER BY q"#,
+            r#"'1','text',1,'1'; '2','text',2,'2'; 'X','text',NULL,'X'; NULL,'null',NULL,NULL; '9','text',NULL,'9'"#,
+        ),
+        (
+            r#"SELECT * FROM a RIGHT JOIN b USING (k) ORDER BY q"#,
+            r#"'1','one','[1,2]',10; '2','two','[]',20; 'X',NULL,NULL,30; NULL,NULL,NULL,40; '9',NULL,NULL,50"#,
+        ),
+        (
+            r#"SELECT * FROM a FULL JOIN n USING (k) ORDER BY r, p"#,
+            r#"NULL,'none',NULL,NULL; 7,'seven','[7]',NULL; 2,'two','[]',NULL; 'X',NULL,NULL,1; 'x','ex','[3]',2; 1,'one','[1,2]',3; 'zz',NULL,NULL,4"#,
+        ),
+        (
+            r#"SELECT k, r FROM a RIGHT JOIN n USING (k) ORDER BY r"#,
+            r#"'X',1; 'x',2; '1',3; 'zz',4"#,
+        ),
+        (
+            r#"SELECT p, q FROM a JOIN b USING (k) WHERE k = 1"#,
+            r#"'one',10"#,
+        ),
+        (
+            r#"SELECT p, q FROM a JOIN b USING (k) WHERE k = '1'"#,
+            r#"'one',10"#,
+        ),
+        (
+            r#"SELECT p, q FROM a NATURAL JOIN b WHERE typeof(k) = 'integer' ORDER BY q"#,
+            r#"'one',10; 'two',20"#,
+        ),
+        (
+            r#"SELECT p, q FROM a RIGHT JOIN b USING (k) WHERE typeof(k) = 'text' ORDER BY q"#,
+            r#"'one',10; 'two',20; NULL,30; NULL,50"#,
+        ),
+        (
+            r#"SELECT p, q FROM a RIGHT JOIN b USING (k) WHERE k = '9'"#,
+            r#"NULL,50"#,
+        ),
+        (
+            r#"SELECT p, q FROM a RIGHT JOIN b USING (k) WHERE k IS NULL"#,
+            r#"NULL,40"#,
+        ),
+        (
+            r#"SELECT p, r FROM n JOIN a USING (k) WHERE k = 'X' ORDER BY r"#,
+            r#"'ex',1; 'ex',2"#,
+        ),
+        (
+            r#"SELECT p, r FROM a JOIN n USING (k) WHERE k = 'X' ORDER BY r"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT k, typeof(k), b.q, d.q FROM a RIGHT JOIN b USING (k) JOIN d USING (k) ORDER BY 3, 4"#,
+            r#"'1','text',10,100; '1','text',10,101; '9','text',50,102"#,
+        ),
+        (
+            r#"SELECT k, typeof(k), b.q, d.q FROM a RIGHT JOIN b USING (k) RIGHT JOIN d USING (k) ORDER BY 4, 3"#,
+            r#"1,'integer',10,100; '1','text',10,101; 9,'integer',50,102; 'x','text',NULL,103; 8,'integer',NULL,104"#,
+        ),
+        (
+            r#"SELECT k, typeof(k), b.q, d.q FROM a RIGHT JOIN b USING (k) FULL JOIN d USING (k) ORDER BY 3, 4"#,
+            r#"'x','text',NULL,103; 8,'integer',NULL,104; '1','text',10,100; '1','text',10,101; '2','text',20,NULL; 'X','text',30,NULL; NULL,'null',40,NULL; '9','text',50,102"#,
+        ),
+        (
+            r#"SELECT k, typeof(k), b.q, d.q FROM a FULL JOIN b USING (k) LEFT JOIN d USING (k) ORDER BY 3, 4, k"#,
+            r#"NULL,'null',NULL,NULL; 7,'integer',NULL,NULL; 'x','text',NULL,103; 1,'integer',10,100; 1,'integer',10,101; 2,'integer',20,NULL; 'X','text',30,NULL; NULL,'null',40,NULL; '9','text',50,102"#,
+        ),
+        (
+            r#"SELECT k, typeof(k), b.q, d.q FROM a FULL JOIN b USING (k) RIGHT JOIN d USING (k) ORDER BY 4, 3"#,
+            r#"1,'integer',10,100; '1','text',10,101; 9,'integer',50,102; 'x','text',NULL,103; 8,'integer',NULL,104"#,
+        ),
+        (
+            r#"SELECT p, j.value, q FROM a, json_each(a.doc) j JOIN b USING (k) WHERE k = '1' ORDER BY 2"#,
+            r#"'one',1,10; 'one',2,10"#,
+        ),
+        (
+            r#"SELECT p, j.value, q FROM a, json_each(a.doc) j NATURAL JOIN b WHERE k = 1 ORDER BY 2"#,
+            r#"'one',1,10; 'one',2,10"#,
+        ),
+        (
+            r#"SELECT k, typeof(k), j.value, q FROM a, json_each(a.doc) j RIGHT JOIN b USING (k) ORDER BY 4, 3"#,
+            r#"'1','text',1,10; '1','text',2,10; '2','text',NULL,20; 'X','text',NULL,30; NULL,'null',NULL,40; '9','text',NULL,50"#,
+        ),
+        (
+            r#"SELECT p, j.value, q FROM a, json_each(a.doc) j RIGHT JOIN b USING (k) WHERE k = '9'"#,
+            r#"NULL,NULL,50"#,
+        ),
+        (
+            r#"SELECT p FROM a, json_each(a.doc) j JOIN b USING (k) JOIN d USING (k) WHERE q = 100"#,
+            r#"error: ambiguous column name: q"#,
+        ),
+        (
+            r#"SELECT p FROM a JOIN json_each(a.doc) j ON j.nope = 1"#,
+            r#"error: no such column: j.nope"#,
+        ),
+        (
+            r#"SELECT p FROM a, json_each(a.doc) j WHERE id = 99 AND nope = 1"#,
+            r#"error: no such column: nope"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
 /// Steps charged by `sql` on a database of 2,000 users and 6,000 posts.
 fn steps_for(sql: &str) -> u64 {
     let meter = Arc::new(BudgetMeter::new(ResourceLimits::default()));

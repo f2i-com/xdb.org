@@ -4,7 +4,7 @@
 //! Zero external dependencies; enforces nesting depth limits (SQLite `JSON_MAX_DEPTH = 1000`)
 //! and length limits.
 
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use std::ops::Range;
 
 use xdb_core::value::{atof, int_value, number_to_text, SqlValue};
@@ -2403,14 +2403,21 @@ pub(crate) fn call_builtin_tvf_with_limit(
     needed: Option<&[&str]>,
 ) -> SqlResult<Option<TableValuedResult>> {
     match lower_name {
-        "json_each" => Ok(Some(eval_json_tvf(args, false, ctx, needed)?)),
-        "json_tree" => Ok(Some(eval_json_tvf(args, true, ctx, needed)?)),
+        "json_each" | "json_tree" => Ok(Some(TableValuedResult {
+            rows: each_rows(lower_name == "json_tree", args, ctx, needed)?,
+            columns: each_columns(),
+        })),
         "generate_series" => Ok(Some(eval_generate_series(args, ctx, row_cap)?)),
         _ => Ok(None),
     }
 }
 
 const EACH_COLUMNS: [&str; 8] = ["key", "value", "type", "atom", "id", "parent", "fullkey", "path"];
+
+/// The columns of `json_each` and `json_tree`.
+pub(crate) fn each_columns() -> Vec<String> {
+    EACH_COLUMNS.map(String::from).to_vec()
+}
 
 /// Is a column of a table-valued function the `value` of `json_each` or `json_tree`?
 pub(crate) fn is_each_value(columns: &[String], index: usize) -> bool {
@@ -2544,12 +2551,13 @@ impl EachRows<'_, '_> {
     }
 }
 
-fn eval_json_tvf(
-    args: &[SqlValue],
+/// The rows of `json_each` or `json_tree`. Columns that are not among the `needed` ones may be NULL.
+pub(crate) fn each_rows<V: Borrow<SqlValue>>(
     is_tree: bool,
+    args: &[V],
     ctx: &FunctionContext<'_>,
     needed: Option<&[&str]>,
-) -> SqlResult<TableValuedResult> {
+) -> SqlResult<Vec<Vec<SqlValue>>> {
     if args.len() > 2 {
         return Err(SqlError::runtime(format!(
             "wrong number of arguments to function {}()",
@@ -2569,19 +2577,16 @@ fn eval_json_tvf(
         mem: crate::utf8::MemoryGuard::new(ctx.meter),
         error: None,
     };
-    if let Some(doc) = args.first().and_then(text_bytes_of) {
+    if let Some(doc) = args.first().and_then(|doc| text_bytes_of(doc.borrow())) {
         let path = match args.get(1) {
-            Some(path) => path_argument(&doc, path, ctx)?,
+            Some(path) => path_argument(&doc, path.borrow(), ctx)?,
             None => Some(Cow::Borrowed("$")),
         };
         if let Some(path) = path {
             each_row_of(&doc, &path, &mut each)?;
         }
     }
-    Ok(TableValuedResult {
-        columns: EACH_COLUMNS.map(String::from).to_vec(),
-        rows: each.rows,
-    })
+    Ok(each.rows)
 }
 
 fn each_row_of(doc: &[u8], path: &str, each: &mut EachRows<'_, '_>) -> SqlResult<()> {

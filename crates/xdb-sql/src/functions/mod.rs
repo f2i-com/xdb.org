@@ -22,6 +22,7 @@ use crate::utf8::{DEFAULT_MAX_LENGTH, DEFAULT_MAX_LIKE_PATTERN_LENGTH};
 
 pub(crate) use self::core::{common_scalar, returns_json_argument, ScalarFn};
 pub use aggregates::{is_builtin_aggregate, make_builtin_aggregate, AggregateAcc};
+pub(crate) use json::{each_columns, each_rows};
 pub use json::{call_builtin_tvf, eval_json_arrow, TableValuedResult};
 pub(crate) use like::{like_values, LikePattern};
 pub use like::{like_invoke, CompareInfo, GLOB_INFO, LIKE_CASE_SENSITIVE_INFO, LIKE_INFO};

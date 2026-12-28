@@ -20,13 +20,13 @@ use super::planner::{
 use super::pushdown::may_fail;
 use super::*;
 use xdb_core::value::boolean_value_enc;
-use xdb_parser::{ColumnRef, FromTable};
+use xdb_parser::{ColumnRef, FromFunction, FromTable};
 
 use crate::catalog::{PreparedLookup, TableMeta, VisitRow};
 use crate::eval::{
     eval_expr, eval_expr_tagged, find_column, is_row_local, OuterRef, Probe, Probed, Wanted,
 };
-use crate::functions::FunctionContext;
+use crate::functions::{each_columns, each_rows, FunctionContext, TableValuedResult};
 
 /// What the subquery returns for the rows that pass its `WHERE`.
 enum Answer<'x> {
@@ -38,6 +38,12 @@ enum Answer<'x> {
     Rows(Vec<Term>),
     CountRows,
     Aggregates(Aggregates<'x>),
+}
+
+impl Answer<'_> {
+    fn has_values(&self) -> bool {
+        !matches!(self, Answer::Any | Answer::CountRows)
+    }
 }
 
 /// An expression with aggregates, and no other use of the table's columns.
@@ -293,6 +299,15 @@ pub(super) fn all_of<'e>(mut parts: impl Iterator<Item = &'e Expr>) -> Option<Ex
 enum Rows<'x> {
     Table(Box<TableRows<'x>>),
     Join(Box<NestedLookups<'x>>),
+    Each(Box<EachRows<'x>>),
+}
+
+/// `json_each` or `json_tree` of values of the enclosing queries.
+struct EachRows<'x> {
+    is_tree: bool,
+    args: Vec<Source>,
+    needed: Vec<String>,
+    filter: Condition<'x>,
 }
 
 struct TableRows<'x> {
@@ -326,6 +341,64 @@ impl OuterColumn {
             column: columns[at.col].clone(),
             width: columns.len(),
         }
+    }
+}
+
+/// The columns that the parts of a subquery use.
+#[derive(Default)]
+struct NamesUsed {
+    /// Of the subquery's own table.
+    needed: Vec<usize>,
+    /// Of the enclosing queries.
+    outer: Vec<OuterColumn>,
+    /// Something is neither, or not certainly one of them.
+    has_unknown: bool,
+}
+
+impl NamesUsed {
+    fn note(
+        &mut self,
+        e: &Expr,
+        columns: &[ScopeColumn],
+        alias: &str,
+        outer_scopes: &[EvalScope<'_>],
+    ) -> SqlResult<()> {
+        rewrite_columns(&mut e.clone(), &mut |c| {
+            if let Some(i) = find_column(c, columns, &[], &[]) {
+                if !self.needed.contains(&i) {
+                    self.needed.push(i);
+                }
+                return Ok(None);
+            }
+            let is_rowid = ["rowid", "_rowid_", "oid"]
+                .iter()
+                .any(|r| c.column.name.eq_ignore_ascii_case(r))
+                && (c.table.as_ref()).is_none_or(|t| t.name.eq_ignore_ascii_case(alias));
+            match OuterRef::resolve(c, outer_scopes) {
+                Some(at) if !is_rowid && c.schema.is_none() => {
+                    if !self.outer.iter().any(|o| o.at == at) {
+                        self.outer.push(OuterColumn::new(at, outer_scopes));
+                    }
+                }
+                _ => self.has_unknown = true,
+            }
+            Ok(None)
+        })
+    }
+
+    fn note_results(
+        &mut self,
+        core: &SelectCore,
+        columns: &[ScopeColumn],
+        alias: &str,
+        outer_scopes: &[EvalScope<'_>],
+    ) -> SqlResult<()> {
+        for item in &core.columns {
+            if let ResultColumn::Expr(re) = item {
+                self.note(&re.expr, columns, alias, outer_scopes)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -528,6 +601,9 @@ impl<'a> QueryExec<'a> {
             Some(FromSource::Join { .. }) => {
                 self.prepare_join(stmt, core, outer_scopes, wanted)
             }
+            Some(FromSource::Function(ff)) => {
+                self.prepare_each(stmt, core, ff, outer_scopes, wanted)
+            }
             _ => Ok(None),
         }?;
         // It does not matter to `IN` how often a row comes.
@@ -652,6 +728,85 @@ impl<'a> QueryExec<'a> {
         }))
     }
 
+    fn prepare_each<'x>(
+        &'x self,
+        stmt: &SelectStmt,
+        core: &SelectCore,
+        ff: &FromFunction,
+        outer_scopes: &[EvalScope<'_>],
+        wanted: Wanted,
+    ) -> SqlResult<Option<Prepared<'x, 'a>>> {
+        let Some(is_tree) = self.each_function(ff) else {
+            return Ok(None);
+        };
+        let condition = core.where_clause.as_ref();
+        let parts = ff.args.iter().chain(condition);
+        if !order_terms(stmt, wanted).is_empty()
+            || !parts.into_iter().all(|e| is_row_local(e, self.options))
+        {
+            return Ok(None);
+        }
+        let alias = ff.alias.as_ref().unwrap_or(&ff.name).name.as_str();
+        let no_rows = TableValuedResult {
+            columns: each_columns(),
+            rows: Vec::new(),
+        };
+        let columns = relation_from_tvf(alias, no_rows).columns;
+        let env = self.make_env();
+        let Some(answer) = self.answer(&core.columns, &columns, outer_scopes, &env, wanted)? else {
+            return Ok(None);
+        };
+        let mut names = NamesUsed::default();
+        for e in &ff.args {
+            // These cannot refer to the function's own columns.
+            names.note(e, &[], "", outer_scopes)?;
+        }
+        if let Some(e) = condition {
+            names.note(e, &columns, alias, outer_scopes)?;
+        }
+        if answer.has_values() {
+            names.note_results(core, &columns, alias, outer_scopes)?;
+        }
+        if names.has_unknown {
+            return Ok(None);
+        }
+        let filter = match condition {
+            Some(e) => {
+                let compiled =
+                    CompiledRowPred::try_compile_correlated(e, &columns, outer_scopes, &env)?;
+                if compiled.is_none() {
+                    return Ok(None);
+                }
+                compiled
+            }
+            None => None,
+        };
+        let source = |e: &Expr| match e {
+            Expr::Column(c) => OuterRef::resolve(c, outer_scopes).map(Source::Outer),
+            e => Some(Source::Expr(e.clone())),
+        };
+        let Some(args) = ff.args.iter().map(source).collect() else {
+            return Ok(None);
+        };
+        let needed = names.needed.iter().map(|&i| columns[i].name.clone());
+        Ok(Some(Prepared {
+            exec: self,
+            env,
+            outer: names.outer,
+            depth: outer_scopes.len(),
+            result: self.result_columns(stmt, &answer, outer_scopes)?,
+            answer,
+            order: None,
+            rows: RefCell::new(Rows::Each(Box::new(EachRows {
+                is_tree,
+                args,
+                needed: needed.collect(),
+                filter,
+            }))),
+            columns,
+        }))
+    }
+
     /// Affinities and collations of the result columns, if the answer has values.
     fn result_columns(
         &self,
@@ -741,44 +896,21 @@ impl<'a> QueryExec<'a> {
                 exact: false,
             });
         }
-        let mut outer: Vec<OuterColumn> = Vec::new();
-        let mut all_known = true;
-        let mut note = |e: &Expr, needed: &mut Vec<usize>| {
-            rewrite_columns(&mut e.clone(), &mut |c| {
-                if let Some(i) = find_column(c, &columns, &[], &[]) {
-                    if !needed.contains(&i) {
-                        needed.push(i);
-                    }
-                    return Ok(None);
-                }
-                let is_rowid = ["rowid", "_rowid_", "oid"]
-                    .iter()
-                    .any(|r| c.column.name.eq_ignore_ascii_case(r))
-                    && (c.table.as_ref()).is_none_or(|t| t.name.eq_ignore_ascii_case(&alias));
-                match OuterRef::resolve(c, outer_scopes) {
-                    Some(at) if !is_rowid && c.schema.is_none() => {
-                        if !outer.iter().any(|o| o.at == at) {
-                            outer.push(OuterColumn::new(at, outer_scopes));
-                        }
-                    }
-                    _ => all_known = false,
-                }
-                Ok(None)
-            })
+        let mut names = NamesUsed {
+            needed,
+            ..NamesUsed::default()
         };
-        let mut needed_to_scan = Vec::new();
-        note(condition, &mut needed_to_scan)?;
         if let Some(rest) = &rest {
-            note(rest, &mut needed)?;
+            names.note(rest, &columns, &alias, outer_scopes)?;
         }
-        if matches!(answer, Answer::First(_) | Answer::Rows(_) | Answer::Aggregates(_)) {
-            for item in &core.columns {
-                if let ResultColumn::Expr(re) = item {
-                    note(&re.expr, &mut needed)?;
-                }
-            }
+        if answer.has_values() {
+            names.note_results(core, &columns, &alias, outer_scopes)?;
         }
-        if !all_known {
+        let mut needed = std::mem::take(&mut names.needed);
+        names.note(condition, &columns, &alias, outer_scopes)?;
+        let needed_to_scan = names.needed;
+        let outer = names.outer;
+        if names.has_unknown {
             return Ok(None);
         }
         needed.sort_unstable();
@@ -930,7 +1062,10 @@ impl<'x> Prepared<'x, '_> {
         outer_scopes: &[EvalScope<'_>],
     ) -> SqlResult<(Cow<'r, SqlValue>, bool)> {
         match term {
-            Term::Column(i) => Ok((Cow::Borrowed(&row[*i]), false)),
+            Term::Column(i) => {
+                let is_json = EvalScope::simple(&self.columns, row).is_json(*i);
+                Ok((Cow::Borrowed(&row[*i]), is_json))
+            }
             Term::Expr(e) => {
                 let mut scopes = outer_scopes.to_vec();
                 scopes.push(EvalScope::simple(&self.columns, row));
@@ -1068,6 +1203,7 @@ impl<'x> Prepared<'x, '_> {
             Rows::Join(j) => {
                 return j.count(self.exec, &self.env, outer_scopes, &self.columns);
             }
+            Rows::Each(_) => {}
         }
         let mut n = 0;
         let usable = self.for_each_row(outer_scopes, rows, false, &mut |_, _| {
@@ -1075,6 +1211,38 @@ impl<'x> Prepared<'x, '_> {
             Ok(true)
         })?;
         Ok(usable.then_some(n))
+    }
+
+    fn for_each_element(
+        &self,
+        outer_scopes: &[EvalScope<'_>],
+        each: &mut EachRows<'x>,
+        f: &mut VisitRow<'_>,
+    ) -> SqlResult<bool> {
+        let args = each.args.iter().map(|arg| {
+            Ok(match arg {
+                Source::Outer(at) => Cow::Borrowed(at.value(outer_scopes)),
+                Source::Constant(v) => Cow::Borrowed(v),
+                Source::Expr(e) => Cow::Owned(eval_expr(e, outer_scopes, &self.env)?),
+            })
+        });
+        let args = args.collect::<SqlResult<Vec<Cow<'_, SqlValue>>>>()?;
+        let needed: Vec<&str> = each.needed.iter().map(String::as_str).collect();
+        if let Some(filter) = &mut each.filter {
+            filter.bind(outer_scopes);
+        }
+        for row in each_rows(each.is_tree, &args, &self.env.fn_ctx, Some(&needed))? {
+            self.exec.charge_steps(1)?;
+            if let Some(filter) = &mut each.filter {
+                if !filter.eval_correlated(&row, outer_scopes, &self.env)? {
+                    continue;
+                }
+            }
+            if !f(None, &row)? {
+                break;
+            }
+        }
+        Ok(true)
     }
 
     fn passes_guard(
@@ -1127,6 +1295,7 @@ impl<'x> Prepared<'x, '_> {
             Rows::Join(j) => {
                 return j.visit(self.exec, &self.env, outer_scopes, &self.columns, ordered, f);
             }
+            Rows::Each(e) => return self.for_each_element(outer_scopes, e, f),
         };
         if !self.passes_guard(guard, outer_scopes)? {
             return Ok(true);

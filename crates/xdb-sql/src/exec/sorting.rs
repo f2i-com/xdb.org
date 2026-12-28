@@ -78,9 +78,8 @@ impl QueryExec<'_> {
             ));
         }
         if let Some((name, collation)) = bare_unqualified_col_and_coll(&term.expr) {
-            let is_free = |i: usize| {
-                from.is_none_or(|f| f.explicit_aliases.get(i).copied().unwrap_or(false))
-            };
+            let is_free =
+                |i: usize| from.is_none_or(|f| f.explicit_aliases.get(i).copied().unwrap_or(false));
             let mut named = out_cols.iter().enumerate();
             if let Some((i, c)) =
                 named.find(|(i, c)| is_free(*i) && c.name.eq_ignore_ascii_case(name))
@@ -94,7 +93,14 @@ impl QueryExec<'_> {
         if let Some(from) = from {
             let aliases: Vec<(String, SqlValue, Affinity, String)> = out_cols
                 .iter()
-                .map(|c| (c.name.clone(), SqlValue::Null, c.affinity, c.collation.clone()))
+                .map(|c| {
+                    (
+                        c.name.clone(),
+                        SqlValue::Null,
+                        c.affinity,
+                        c.collation.clone(),
+                    )
+                })
                 .collect();
             let mut scopes = outer_scopes.to_vec();
             let mut scope = from.scope(&[]);
@@ -167,12 +173,21 @@ impl QueryExec<'_> {
             });
         }
         let mut mem = self.make_mem_guard();
-        self.compute_keys(&mut keys, from, rows, precomputed, outer_scopes, env, &mut mem)
-            .ok()?;
+        self.compute_keys(
+            &mut keys,
+            from,
+            rows,
+            precomputed,
+            outer_scopes,
+            env,
+            &mut mem,
+        )
+        .ok()?;
 
         let n = rows.len() as u64;
         let depth = u64::from(u64::BITS - n.leading_zeros());
-        self.charge_steps((n.saturating_mul(depth) / 4).max(1)).ok()?;
+        self.charge_steps((n.saturating_mul(depth) / 4).max(1))
+            .ok()?;
         mem.reserve(n.saturating_mul(16)).ok()?;
         let by_keys = |a: &usize, b: &usize| {
             for ((key, term), collation) in keys.iter().zip(terms).zip(&collations) {
@@ -207,9 +222,8 @@ impl QueryExec<'_> {
         }
         *rows = (first.iter().map(|&row| std::mem::take(&mut rows[row]))).collect();
         if !precomputed.is_empty() {
-            let take = |&row: &usize| {
-                std::mem::replace(&mut precomputed[row], PrecomputedRow::new())
-            };
+            let take =
+                |&row: &usize| std::mem::replace(&mut precomputed[row], PrecomputedRow::new());
             *precomputed = first.iter().map(take).collect();
         }
         Some(computed)

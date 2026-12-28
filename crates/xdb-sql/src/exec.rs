@@ -47,6 +47,7 @@ mod planner;
 mod probe;
 mod pushdown;
 mod sorting;
+mod table_functions;
 
 use aggregate::{group_key_items, Having};
 use cte::CteMap;
@@ -54,6 +55,7 @@ use distinct::RowDedup;
 use joins::JoinedRows;
 use planner::expr_is_seek_const;
 use sorting::{FromNames, OrderTermPlan};
+use table_functions::FunctionJoin;
 use pushdown::{Reader, ViewCache};
 
 /// Maximum nested query/compound/join recursion depth to prevent host stack overflow.
@@ -133,6 +135,31 @@ impl Relation {
         scope.hidden_unqualified = Some(&self.using_hidden);
         scope.source_ids = Some(&self.source_ids);
         scope
+    }
+
+    /// Is this the column that `RIGHT` and `FULL JOIN ... USING` put before the one it stands for?
+    fn is_merged(&self, i: usize) -> bool {
+        self.columns[i].table.is_none()
+            && self.columns.get(i + 1).is_some_and(|next| {
+                self.using_hidden[i + 1]
+                    && self.source_ids[i + 1] == self.source_ids[i]
+                    && next.name.eq_ignore_ascii_case(&self.columns[i].name)
+            })
+    }
+
+    /// The columns of the tables that a column stands for, itself if it is of a table.
+    fn merged_columns(&self, i: usize) -> Vec<usize> {
+        if !self.is_merged(i) {
+            return vec![i];
+        }
+        let is_part = |&k: &usize| {
+            let c = &self.columns[k];
+            self.using_hidden[k]
+                && !c.is_rowid_alias
+                && c.name.eq_ignore_ascii_case(&self.columns[i].name)
+                && !self.is_merged(k)
+        };
+        (i + 1..self.columns.len()).filter(is_part).collect()
     }
 
     /// Can `name` without a table be one of the columns?
@@ -4100,40 +4127,67 @@ impl<'a> QueryExec<'a> {
                         && ff.args.iter().any(expr_has_column_ref)
                     {
                         // Names the function defines are unknown here, hence `names_complete: false`.
-                        let lrel = self.eval_from_depth(
-                            left,
-                            where_hint_expr,
-                            false,
-                            None,
-                            needed_col_names,
-                            outer_scopes,
-                            depth + 1,
-                        )?;
-                        let is_left = (operator.flags & join_flag::LEFT) != 0;
-                        return self.eval_correlated_tvf_join(
-                            lrel,
-                            ff,
-                            is_left,
-                            on.as_deref(),
-                            needed_col_names,
-                            outer_scopes,
-                        );
+                        let read_left = |cap: Option<usize>| {
+                            self.eval_from_depth(
+                                left,
+                                where_hint_expr,
+                                false,
+                                order_limit_ctx.zip(cap).map(|((core, _, _), k)| (core, None, k)),
+                                needed_col_names,
+                                outer_scopes,
+                                depth + 1,
+                            )
+                        };
+                        let join = FunctionJoin {
+                            function: ff,
+                            is_left: (operator.flags & join_flag::LEFT) != 0,
+                            on: on.as_deref(),
+                            filter: where_hint_expr,
+                            cap: row_cap.filter(|_| where_hint_expr.is_none()),
+                        };
+                        let lrel = read_left(join.cap)?;
+                        let may_be_cut = join.cap == Some(lrel.rows.len());
+                        let rel =
+                            self.join_table_function(lrel, &join, needed_col_names, outer_scopes)?;
+                        if may_be_cut && join.cap > Some(rel.rows.len()) {
+                            // Some rows on the left have none on the right.
+                            let lrel = read_left(None)?;
+                            return self.join_table_function(
+                                lrel,
+                                &join,
+                                needed_col_names,
+                                outer_scopes,
+                            );
+                        }
+                        return Ok(rel);
                     }
                 }
 
+                // `WHERE` leaves rows out of a side that gets no rows of NULLs.
+                let filter_beside = |flag: u8| {
+                    where_hint_expr.filter(|_| operator.flags & flag == 0)
+                };
+                let filter = filter_beside(join_flag::RIGHT);
                 let lrel = self.eval_from_depth(
                     left,
-                    None,
-                    true,
+                    filter,
+                    filter.is_none(),
                     None,
                     needed_col_names,
                     outer_scopes,
                     depth + 1,
                 )?;
+                let mut filter = filter_beside(join_flag::LEFT);
+                let own_parts;
+                if using.is_some() || operator.flags & join_flag::NATURAL != 0 {
+                    // Without a table, a name may be that of the column on the left.
+                    own_parts = filter.and_then(|e| self.parts_naming_tables(e));
+                    filter = own_parts.as_ref();
+                }
                 let rrel = self.eval_from_depth(
                     right,
-                    None,
-                    true,
+                    filter,
+                    filter.is_none(),
                     None,
                     needed_col_names,
                     outer_scopes,
@@ -4142,169 +4196,6 @@ impl<'a> QueryExec<'a> {
                 self.eval_join(lrel, rrel, *operator, on.as_deref(), using.as_deref(), outer_scopes)
             }
         }
-    }
-
-    fn eval_correlated_tvf_join(
-        &self,
-        lrel: Relation,
-        ff: &xdb_parser::FromFunction,
-        is_left: bool,
-        on: Option<&Expr>,
-        needed_col_names: Option<&[&str]>,
-        outer_scopes: &[EvalScope<'_>],
-    ) -> SqlResult<Relation> {
-        let env = self.make_env();
-        let schema = ff.schema.as_ref().map(|n| n.name.as_str());
-        let alias = ff.alias.as_ref().unwrap_or(&ff.name).name.clone();
-        let lower = ff.name.name.to_ascii_lowercase();
-
-        let mut tvf_cols: Option<Vec<String>> = None;
-        let mut combined_cols_cache: Option<Vec<ScopeColumn>> = None;
-        let mut combined_using_hidden_cache: Vec<bool> = Vec::new();
-        let mut combined_source_ids_cache: Vec<u32> = Vec::new();
-        let mut checked_on = false;
-        let rhs_sid = lrel.source_ids.iter().copied().max().map_or(0, |m| m + 1);
-        let mut out_rows: Vec<Vec<SqlValue>> = Vec::new();
-        let mut mem = self.make_mem_guard();
-        let lwidth = lrel.columns.len();
-
-        for lrow in &lrel.rows {
-            self.charge_steps(1)?;
-            let mut scopes = outer_scopes.to_vec();
-            let mut sc = EvalScope::simple(&lrel.columns, lrow);
-            sc.hidden_unqualified = Some(&lrel.using_hidden);
-            sc.source_ids = Some(&lrel.source_ids);
-            scopes.push(sc);
-            let mut arg_vals = Vec::with_capacity(ff.args.len());
-            for a in &ff.args {
-                arg_vals.push(eval_expr(a, &scopes, &env)?);
-            }
-            let tvf = if let Some(r) = self.catalog.call_tvf(
-                schema,
-                &ff.name.name,
-                &arg_vals,
-                self.options.meter.as_deref(),
-            )? {
-                r
-            } else if let Some(r) =
-                call_builtin_tvf_with_limit(&lower, &arg_vals, &env.fn_ctx, None, needed_col_names)?
-            {
-                r
-            } else {
-                return Err(SqlError::runtime(format!("no such table: {}", ff.name.name)));
-            };
-            let rwidth = tvf.columns.len();
-            if tvf_cols.is_none() {
-                let mut cc = lrel.columns.clone();
-                let mut uh = lrel.using_hidden.clone();
-                let mut sids = lrel.source_ids.clone();
-                for (i, cname) in tvf.columns.iter().enumerate() {
-                    cc.push(ScopeColumn {
-                        table: Some(alias.clone()),
-                        name: cname.clone(),
-                        affinity: Affinity::None,
-                        collation: "BINARY".to_string(),
-                        is_rowid_alias: false,
-                        holds_json: is_each_value(&tvf.columns, i),
-                    });
-                    uh.push(false);
-                    sids.push(rhs_sid);
-                }
-                combined_cols_cache = Some(cc);
-                combined_using_hidden_cache = uh;
-                combined_source_ids_cache = sids;
-                tvf_cols = Some(tvf.columns);
-            }
-            let mut matched_any = false;
-            for rrow in tvf.rows {
-                self.charge_steps(1)?;
-                let mut combined = Vec::with_capacity(lwidth + rwidth);
-                combined.extend_from_slice(lrow);
-                combined.extend(rrow);
-                if let Some(on_expr) = on {
-                    checked_on = true;
-                    let cc = combined_cols_cache.as_ref().expect("tvf cols built");
-                    let mut on_scopes = outer_scopes.to_vec();
-                    let mut on_sc = EvalScope::simple(cc, &combined);
-                    on_sc.hidden_unqualified = Some(&combined_using_hidden_cache);
-                    on_sc.source_ids = Some(&combined_source_ids_cache);
-                    on_scopes.push(on_sc);
-                    let cond = eval_expr(on_expr, &on_scopes, &env)?;
-                    if !xdb_core::value::boolean_value_enc(&cond, false, self.options.collations.encoding()) {
-                        continue;
-                    }
-                }
-                matched_any = true;
-                mem.reserve(estimate_row_bytes(&combined))?;
-                out_rows.push(combined);
-            }
-            if is_left && !matched_any {
-                let mut combined = Vec::with_capacity(lwidth + rwidth);
-                combined.extend_from_slice(lrow);
-                combined.resize(lwidth + rwidth, SqlValue::Null);
-                mem.reserve(estimate_row_bytes(&combined))?;
-                out_rows.push(combined);
-            }
-        }
-
-        // If left side was empty, validate TVF argument expressions against the left scope
-        // and obtain TVF column names with NULL args.
-        let r_col_names = match tvf_cols {
-            Some(c) => c,
-            None => {
-                let mut scopes = outer_scopes.to_vec();
-                let mut sc = EvalScope::simple(&lrel.columns, &[]);
-                sc.hidden_unqualified = Some(&lrel.using_hidden);
-                sc.source_ids = Some(&lrel.source_ids);
-                scopes.push(sc);
-                for a in &ff.args {
-                    self.validate_expr_and_subqueries(a, &scopes)?;
-                }
-                let nulls = vec![SqlValue::Null; ff.args.len()];
-                if let Some(r) = self.catalog.call_tvf(schema, &ff.name.name, &nulls, None)? {
-                    r.columns
-                } else if let Some(r) = call_builtin_tvf(&lower, &nulls, &env.fn_ctx)? {
-                    r.columns
-                } else {
-                    return Err(SqlError::runtime(format!("no such table: {}", ff.name.name)));
-                }
-            }
-        };
-
-        let mut columns = lrel.columns;
-        let mut star_hidden = lrel.star_hidden;
-        let mut using_hidden = lrel.using_hidden;
-        let mut source_ids = lrel.source_ids;
-        for (i, name) in r_col_names.iter().enumerate() {
-            columns.push(ScopeColumn {
-                table: Some(alias.clone()),
-                name: name.clone(),
-                affinity: Affinity::Blob,
-                collation: "BINARY".to_string(),
-                is_rowid_alias: false,
-                holds_json: is_each_value(&r_col_names, i),
-            });
-            star_hidden.push(false);
-            using_hidden.push(false);
-            source_ids.push(rhs_sid);
-        }
-        if let Some(on_expr) = on {
-            if !checked_on {
-                let mut on_scopes = outer_scopes.to_vec();
-                let mut on_sc = EvalScope::simple(&columns, &[]);
-                on_sc.hidden_unqualified = Some(&using_hidden);
-                on_sc.source_ids = Some(&source_ids);
-                on_scopes.push(on_sc);
-                self.validate_expr_and_subqueries(on_expr, &on_scopes)?;
-            }
-        }
-        Ok(Relation {
-            columns,
-            star_hidden,
-            using_hidden,
-            source_ids,
-            rows: out_rows,
-        })
     }
 
     fn eval_join(
@@ -4379,14 +4270,21 @@ impl<'a> QueryExec<'a> {
             }
         }
 
+        // The rows are joined on these columns of the left side: `(columns, r_idx)`.
+        let key_pairs: Vec<(Vec<usize>, usize)> = using_pairs
+            .iter()
+            .map(|&(li, ri)| (lrel.merged_columns(li), ri))
+            .collect();
+
         let coalesce_using = is_right && !using_pairs.is_empty();
         let lwidth = lrel.columns.len();
         let rwidth = rrel.columns.len();
 
         // Build output schema. For RIGHT/FULL OUTER JOIN USING, prepend a coalesced
         // unqualified column right before each left USING column and mark both `t1.a` and
-        // `t2.a` as `using_hidden`, so `a`/`*` return `coalesce(t1.a, t2.a)` while `t1.a`
-        // remains NULL on unmatched right rows and `t1.*`/`t2.*` stay intact!
+        // `t2.a` as `using_hidden`, so `a`/`*` return `coalesce(t1.a, t2.a)` (FULL) or `t2.a`
+        // (RIGHT, where it always has a row) while `t1.a` remains NULL on unmatched right rows
+        // and `t1.*`/`t2.*` stay intact!
         let mut combined_cols = Vec::with_capacity(lwidth + rwidth + using_pairs.len());
         let mut combined_star_hidden = Vec::with_capacity(lwidth + rwidth + using_pairs.len());
         let mut combined_using_hidden = Vec::with_capacity(lwidth + rwidth + using_pairs.len());
@@ -4399,12 +4297,14 @@ impl<'a> QueryExec<'a> {
 
         for (li, lc) in lrel.columns.iter().enumerate() {
             let lsid = lrel.source_ids[li];
-            if coalesce_using && using_by_left.contains_key(&li) {
+            let shared_with = using_by_left.get(&li).filter(|_| coalesce_using);
+            if let Some(&ri) = shared_with {
+                let shown = if is_left { lc } else { &rrel.columns[ri] };
                 combined_cols.push(ScopeColumn {
                     table: None,
                     name: lc.name.clone(),
-                    affinity: lc.affinity,
-                    collation: lc.collation.clone(),
+                    affinity: shown.affinity,
+                    collation: shown.collation.clone(),
                     is_rowid_alias: false,
                     holds_json: false,
                 });
@@ -4437,8 +4337,8 @@ impl<'a> QueryExec<'a> {
                 if coalesce_using {
                     if let Some(&ri) = using_by_left.get(&li) {
                         let rv = rrow.map_or(SqlValue::Null, |r| r[ri].clone());
-                        let coalesced = if lv.is_null() { rv } else { lv.clone() };
-                        row.push(coalesced);
+                        let is_right_value = !is_left || lv.is_null();
+                        row.push(if is_right_value { rv } else { lv.clone() });
                     }
                 }
                 row.push(lv);
@@ -4454,7 +4354,7 @@ impl<'a> QueryExec<'a> {
         // Fast hash-join path for simple equi-joins (no outer correlation, single equality key
         // with built-in UTF-8 BINARY collation and compatible affinities, or single USING column).
         if let Some((lk, rk, aff, coll_name)) =
-            detect_simple_equijoin(&lrel, &rrel, on, &using_pairs)
+            detect_simple_equijoin(&lrel, &rrel, on, &key_pairs)
         {
             let is_builtin_utf8_binary = matches!(
                 env.lookup_collation(&coll_name),
@@ -4471,7 +4371,10 @@ impl<'a> QueryExec<'a> {
                     combined_star_hidden,
                     combined_using_hidden,
                     combined_source_ids,
-                    lk,
+                    match key_pairs.first() {
+                        Some((columns, _)) => columns,
+                        None => std::slice::from_ref(&lk),
+                    },
                     rk,
                     aff,
                     is_left,
@@ -4506,7 +4409,8 @@ impl<'a> QueryExec<'a> {
             for (ridx, rrow) in rrel.rows.iter().enumerate() {
                 self.charge_steps(1)?;
                 let mut ok = true;
-                for &(li, ri) in &using_pairs {
+                for (left_key, ri) in &key_pairs {
+                    let (li, ri) = (left_key[0], *ri);
                     let aff = comparison_affinity(
                         Some(lrel.columns[li].affinity),
                         Some(rrel.columns[ri].affinity),
@@ -4524,7 +4428,7 @@ impl<'a> QueryExec<'a> {
                     let coll = env.lookup_opt_collation(cname)?;
                     if compare_op(
                         CompareOp::Eq,
-                        lrow[li].clone(),
+                        first_value(lrow, left_key).clone(),
                         rrow[ri].clone(),
                         Some(aff),
                         coll,
@@ -4594,7 +4498,7 @@ impl<'a> QueryExec<'a> {
         combined_star_hidden: Vec<bool>,
         combined_using_hidden: Vec<bool>,
         combined_source_ids: Vec<u32>,
-        lk: usize,
+        left_key: &[usize],
         rk: usize,
         aff: Affinity,
         is_left: bool,
@@ -4611,8 +4515,8 @@ impl<'a> QueryExec<'a> {
                 if coalesce_using {
                     if let Some(&ri) = using_by_left.get(&li) {
                         let rv = rrow.map_or(SqlValue::Null, |r| r[ri].clone());
-                        let coalesced = if lv.is_null() { rv } else { lv.clone() };
-                        row.push(coalesced);
+                        let is_right_value = !is_left || lv.is_null();
+                        row.push(if is_right_value { rv } else { lv.clone() });
                     }
                 }
                 row.push(lv);
@@ -4710,7 +4614,7 @@ impl<'a> QueryExec<'a> {
             self.charge_steps(1)?;
             let mut matched_any = false;
             if use_small_ints {
-                if let SqlValue::Int(k) = lrow[lk] {
+                if let SqlValue::Int(k) = *first_value(&lrow, left_key) {
                     if (0..4096).contains(&k) {
                         if let Some(indices) = small_int_buckets
                             .get(k as usize)
@@ -4756,7 +4660,7 @@ impl<'a> QueryExec<'a> {
                     }
                 }
             }
-            let lv = coerce_numeric(&lrow[lk]);
+            let lv = coerce_numeric(first_value(&lrow, left_key));
             let mut matched_any = false;
             if let Some(key) = HashKey::from_sql(&lv) {
                 let matched_slice: Option<&[usize]> = if use_small_ints {
@@ -4794,7 +4698,7 @@ impl<'a> QueryExec<'a> {
                         if aff == Affinity::Text
                             && compare_op(
                                 CompareOp::Eq,
-                                lrow[lk].clone(),
+                                first_value(&lrow, left_key).clone(),
                                 rrow[rk].clone(),
                                 Some(aff),
                                 None,
@@ -4828,7 +4732,7 @@ impl<'a> QueryExec<'a> {
                                     let rrow = &rrel.rows[ridx];
                                     if compare_op(
                                         CompareOp::Eq,
-                                        lrow[lk].clone(),
+                                        first_value(&lrow, left_key).clone(),
                                         rrow[rk].clone(),
                                         Some(aff),
                                         None,
@@ -4853,7 +4757,7 @@ impl<'a> QueryExec<'a> {
                                         let rrow = &rrel.rows[ridx];
                                         if compare_op(
                                             CompareOp::Eq,
-                                            lrow[lk].clone(),
+                                            first_value(&lrow, left_key).clone(),
                                             rrow[rk].clone(),
                                             Some(aff),
                                             None,
@@ -9357,14 +9261,20 @@ fn expr_has_column_ref(expr: &Expr) -> bool {
     }
 }
 
+/// The first of the columns `key` of a row that is not `NULL`.
+fn first_value<'r>(row: &'r [SqlValue], key: &[usize]) -> &'r SqlValue {
+    let mut values = key.iter().map(|&i| &row[i]);
+    values.find(|v| !v.is_null()).unwrap_or(&row[key[0]])
+}
+
 fn detect_simple_equijoin(
     lrel: &Relation,
     rrel: &Relation,
     on: Option<&Expr>,
-    using_pairs: &[(usize, usize)],
+    using_pairs: &[(Vec<usize>, usize)],
 ) -> Option<(usize, usize, Affinity, String)> {
     if using_pairs.len() == 1 && on.is_none() {
-        let (li, ri) = using_pairs[0];
+        let (li, ri) = (using_pairs[0].0[0], using_pairs[0].1);
         let aff = comparison_affinity(
             Some(lrel.columns[li].affinity),
             Some(rrel.columns[ri].affinity),
