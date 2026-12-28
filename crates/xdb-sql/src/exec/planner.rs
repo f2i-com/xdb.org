@@ -702,19 +702,20 @@ pub(super) fn narrow_bounds(
 
 impl CatalogSubqueryRunner<'_> {
     /// Rows of `table` that can satisfy `where_expr`, read through its key or an index and
-    /// returned in table order. `None` if nothing but a full scan would find them.
+    /// returned in table order. `None` if nothing but a full scan would find them. Subqueries that
+    /// had to run for it are kept in `env`, if it keeps any.
     pub fn candidate_rows(
         &self,
         table: &str,
         alias: &str,
         where_expr: &Expr,
         outer_scopes: &[EvalScope<'_>],
+        env: &EvalEnv<'_>,
     ) -> SqlResult<Option<Vec<ScannedRow>>> {
         let exec = &self.exec;
         let Some(tmeta) = exec.catalog.get_table_arc(None, table)? else {
             return Ok(None);
         };
-        let env = exec.make_env();
         let hint = exec.extract_scan_hint(
             None,
             &tmeta,
@@ -722,7 +723,7 @@ impl CatalogSubqueryRunner<'_> {
             where_expr,
             true,
             outer_scopes,
-            &env,
+            env,
         );
         let hint = match hint {
             TableScanHint::FullScan => return Ok(None),

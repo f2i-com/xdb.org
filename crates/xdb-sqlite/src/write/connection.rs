@@ -10825,9 +10825,9 @@ impl SqliteConnection {
                         )?;
                         updates.push((Some(target_rid), old_row, new_rid, new_row));
                     } else {
-                        for sc in &stmt.set {
+                        for value in assigned_values(&stmt.set)? {
                             validate_single_table_expr_columns(
-                                &sc.expr,
+                                value,
                                 table,
                                 target_alias,
                                 stmt.table.alias.is_some(),
@@ -10849,9 +10849,9 @@ impl SqliteConnection {
                         )?;
                     }
                 }
-                for sc in &stmt.set {
+                for value in assigned_values(&stmt.set)? {
                     validate_single_table_expr_columns(
-                        &sc.expr,
+                        value,
                         table,
                         target_alias,
                         stmt.table.alias.is_some(),
@@ -10861,6 +10861,12 @@ impl SqliteConnection {
             }
         } else {
             let view = self.live_view()?;
+            let catalog = crate::sql::live_catalog_for(&view, &qopts);
+            let sub_runner =
+                CatalogSubqueryRunner::with_ctes(&catalog, &qopts, params, stmt.with.as_ref())?;
+            // Nothing is written before all rows have been chosen and computed, so that a subquery has
+            // the same result for each of them.
+            let eval_env = EvalEnv::new(&qopts, params, &sub_runner).with_subquery_cache(true);
             // Read candidate rows matching WHERE (using fast point/range/index seek when no FROM!).
             let mut _existing_mem = ConnMemGuard::new(&self.pager);
             let existing_rows = if stmt.from.is_none() {
@@ -10869,9 +10875,8 @@ impl SqliteConnection {
                     table,
                     target_alias,
                     stmt.where_clause.as_ref(),
-                    stmt.with.as_ref(),
-                    params,
-                    &qopts,
+                    &sub_runner,
+                    &eval_env,
                     &mut _existing_mem,
                 )?
             } else {
@@ -11009,10 +11014,6 @@ impl SqliteConnection {
 
             // Snapshot all rows to update first (SQLite Halloween problem protection!).
             let base_scope_cols = build_table_scope_columns(table, target_alias);
-            let catalog = crate::sql::live_catalog_for(&view, &qopts);
-            let sub_runner =
-                CatalogSubqueryRunner::with_ctes(&catalog, &qopts, params, stmt.with.as_ref())?;
-            let eval_env = EvalEnv::new(&qopts, params, &sub_runner);
 
             if let Some((ref extra_cols, ref extra_rows)) = from_rows_extra {
                 let mut combined_cols = base_scope_cols.clone();
@@ -11193,15 +11194,7 @@ impl SqliteConnection {
                             &qopts,
                         )?;
                     }
-                    for sc in &stmt.set {
-                        validate_dml_expr_with_catalog(
-                            &sc.expr,
-                            scope,
-                            &catalog,
-                            stmt.with.as_ref(),
-                            &qopts,
-                        )?;
-                    }
+                    validate_set_with_catalog(&stmt.set, scope, &catalog, stmt.with.as_ref(), &qopts)?;
                 }
                 drop(eval_env);
                 drop(sub_runner);
@@ -11295,15 +11288,7 @@ impl SqliteConnection {
                             )?;
                         }
                     }
-                    for sc in &stmt.set {
-                        validate_dml_expr_with_catalog(
-                            &sc.expr,
-                            scope,
-                            &catalog,
-                            stmt.with.as_ref(),
-                            &qopts,
-                        )?;
-                    }
+                    validate_set_with_catalog(&stmt.set, scope, &catalog, stmt.with.as_ref(), &qopts)?;
                 }
                 drop(eval_env);
                 drop(sub_runner);
@@ -12255,21 +12240,22 @@ impl SqliteConnection {
             }
         } else {
             let view = self.live_view()?;
+            let catalog = crate::sql::live_catalog_for(&view, &qopts);
+            let sub_runner =
+                CatalogSubqueryRunner::with_ctes(&catalog, &qopts, params, stmt.with.as_ref())?;
+            // Nothing is written before all rows have been chosen and computed, so that a subquery has
+            // the same result for each of them.
+            let eval_env = EvalEnv::new(&qopts, params, &sub_runner).with_subquery_cache(true);
             let existing_rows = self.read_candidate_table_rows(
                 &view,
                 table,
                 alias,
                 stmt.where_clause.as_ref(),
-                stmt.with.as_ref(),
-                params,
-                &qopts,
+                &sub_runner,
+                &eval_env,
                 &mut _existing_mem,
             )?;
             let scope_cols = build_table_scope_columns(table, alias);
-            let catalog = crate::sql::live_catalog_for(&view, &qopts);
-            let sub_runner =
-                CatalogSubqueryRunner::with_ctes(&catalog, &qopts, params, stmt.with.as_ref())?;
-            let eval_env = EvalEnv::new(&qopts, params, &sub_runner);
 
             let had_existing = !existing_rows.is_empty();
             let mut loop_sql_err: Option<SqlError> = None;
@@ -14233,18 +14219,15 @@ impl SqliteConnection {
         table: &TableInfo,
         alias: &str,
         where_clause: Option<&Expr>,
-        with: Option<&xdb_parser::WithClause>,
-        params: &QueryParams,
-        qopts: &QueryOptions,
+        runner: &CatalogSubqueryRunner<'_>,
+        env: &EvalEnv<'_>,
         mem: &mut ConnMemGuard,
     ) -> SqliteResult<Vec<(Option<i64>, Vec<SqlValue>)>> {
         if let Some(where_expr) = where_clause {
-            let catalog = crate::sql::live_catalog_for(view, qopts);
-            let planner = CatalogSubqueryRunner::with_ctes(&catalog, qopts, params, with)?;
             let outer: Vec<EvalScope<'_>> =
                 self.trigger_ctx.iter().map(|c| c.as_eval_scope()).collect();
             if let Some(found) =
-                planner.candidate_rows(&table.name, alias, where_expr, &outer)?
+                runner.candidate_rows(&table.name, alias, where_expr, &outer, env)?
             {
                 let mut rows = Vec::with_capacity(found.len());
                 for r in found {
@@ -14914,7 +14897,7 @@ impl SqliteConnection {
         let catalog = crate::sql::live_catalog_for(&view_db, &qopts);
         let sub_runner =
             CatalogSubqueryRunner::with_ctes(&catalog, &qopts, params, stmt.with.as_ref())?;
-        let eval_env = EvalEnv::new(&qopts, params, &sub_runner);
+        let eval_env = EvalEnv::new(&qopts, params, &sub_runner).with_subquery_cache(true);
         let mut pairs_mem = ConnMemGuard::new(&self.pager);
         let mut pairs: Vec<(Vec<SqlValue>, Vec<SqlValue>)> = Vec::new();
         let mut loop_sql_err: Option<SqlError> = None;
@@ -14950,18 +14933,15 @@ impl SqliteConnection {
                         }
                     }
                 } else if let Expr::Subquery { select, .. } = &sc.expr {
-                    let (cols, rows) = eval_env.subqueries.run_select(select, scope)?;
-                    if cols.len() != sc.columns.len() {
+                    let (width, row) = eval_env.first_row(select, scope)?;
+                    if width != sc.columns.len() {
                         return Err(SqlError::runtime(format!(
-                            "{} columns assigned {} values",
-                            sc.columns.len(),
-                            cols.len()
+                            "{} columns assigned {width} values",
+                            sc.columns.len()
                         )));
                     }
-                    let vals = rows
-                        .into_iter()
-                        .next()
-                        .unwrap_or_else(|| vec![SqlValue::Null; sc.columns.len()]);
+                    let vals =
+                        row.unwrap_or_else(|| vec![SqlValue::Null; sc.columns.len()]);
                     for (c, v) in sc.columns.iter().zip(vals.into_iter()) {
                         if let Some(pos) = scope_cols
                             .iter()
@@ -15079,15 +15059,7 @@ impl SqliteConnection {
             if let Some(ref we) = stmt.where_clause {
                 validate_dml_expr_with_catalog(we, scope, &catalog, stmt.with.as_ref(), &qopts)?;
             }
-            for sc in &stmt.set {
-                validate_dml_expr_with_catalog(
-                    &sc.expr,
-                    scope,
-                    &catalog,
-                    stmt.with.as_ref(),
-                    &qopts,
-                )?;
-            }
+            validate_set_with_catalog(&stmt.set, scope, &catalog, stmt.with.as_ref(), &qopts)?;
         }
         drop(eval_env);
         drop(sub_runner);
@@ -15218,7 +15190,7 @@ impl SqliteConnection {
         let catalog = crate::sql::live_catalog_for(&view_db, &qopts);
         let sub_runner =
             CatalogSubqueryRunner::with_ctes(&catalog, &qopts, params, stmt.with.as_ref())?;
-        let eval_env = EvalEnv::new(&qopts, params, &sub_runner);
+        let eval_env = EvalEnv::new(&qopts, params, &sub_runner).with_subquery_cache(true);
         let mut del_mem = ConnMemGuard::new(&self.pager);
         let mut to_del: Vec<Vec<SqlValue>> = Vec::new();
         let had_all_rows = !all_rows.is_empty();
@@ -17442,6 +17414,50 @@ fn validate_dml_expr_with_catalog(
     }
 }
 
+fn validate_set_with_catalog(
+    sets: &[SetClause],
+    scopes: &[EvalScope<'_>],
+    catalog: &dyn xdb_sql::SqlCatalog,
+    with_clause: Option<&xdb_parser::WithClause>,
+    qopts: &QueryOptions,
+) -> SqliteResult<()> {
+    for set in sets {
+        xdb_sql::eval::reject_aggregates_and_windows(&set.expr, qopts)
+            .and_then(|()| {
+                xdb_sql::validate_assignment(catalog, set, qopts, scopes, with_clause)
+            })
+            .map_err(|e| match e {
+                SqlError::ResourceLimit(limit) => SqliteError::ResourceLimit(limit),
+                e => SqliteError::Sql(e.to_string()),
+            })?;
+    }
+    Ok(())
+}
+
+/// The single values assigned in clauses without subqueries.
+fn assigned_values(sets: &[SetClause]) -> SqliteResult<Vec<&Expr>> {
+    let mut values = Vec::with_capacity(sets.len());
+    for set in sets {
+        match (&set.expr, set.columns.len()) {
+            (Expr::Vector { .. }, 1) => {
+                return Err(SqliteError::Sql("row value misused".to_string()));
+            }
+            (value, 1) => values.push(value),
+            (Expr::Vector { items, .. }, n) if items.len() == n => values.extend(items),
+            (value, n) => {
+                let given = match value {
+                    Expr::Vector { items, .. } => items.len(),
+                    _ => 1,
+                };
+                return Err(SqliteError::Sql(format!(
+                    "{n} columns assigned {given} values"
+                )));
+            }
+        }
+    }
+    Ok(values)
+}
+
 fn validate_returning_clauses(
     table: &TableInfo,
     ret: &[ResultColumn],
@@ -19605,15 +19621,14 @@ fn apply_set_clauses_sql_err(
                     .map_err(map_assign_err)?;
             }
         } else if let Expr::Subquery { select, .. } = &sc.expr {
-            let (cols, rows) = env.subqueries.run_select(select, scopes)?;
-            if cols.len() != sc.columns.len() {
+            let (width, row) = env.first_row(select, scopes)?;
+            if width != sc.columns.len() {
                 return Err(SqlError::runtime(format!(
-                    "{} columns assigned {} values",
-                    sc.columns.len(),
-                    cols.len()
+                    "{} columns assigned {width} values",
+                    sc.columns.len()
                 )));
             }
-            if let Some(first_row) = rows.into_iter().next() {
+            if let Some(first_row) = row {
                 for (c, val) in sc.columns.iter().zip(first_row.into_iter()) {
                     assign_column(table, &c.name, val, &mut new_rowid, &mut new_row)
                         .map_err(map_assign_err)?;
@@ -19808,15 +19823,14 @@ fn apply_set_clauses(
                 assign_column(table, &c.name, val, &mut new_rowid, &mut new_row)?;
             }
         } else if let Expr::Subquery { select, .. } = &sc.expr {
-            let (cols, rows) = env.subqueries.run_select(select, scopes)?;
-            if cols.len() != sc.columns.len() {
+            let (width, row) = env.first_row(select, scopes)?;
+            if width != sc.columns.len() {
                 return Err(SqliteError::Sql(format!(
-                    "{} columns assigned {} values",
-                    sc.columns.len(),
-                    cols.len()
+                    "{} columns assigned {width} values",
+                    sc.columns.len()
                 )));
             }
-            if let Some(first_row) = rows.into_iter().next() {
+            if let Some(first_row) = row {
                 for (c, val) in sc.columns.iter().zip(first_row.into_iter()) {
                     assign_column(table, &c.name, val, &mut new_rowid, &mut new_row)?;
                 }

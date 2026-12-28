@@ -6848,6 +6848,215 @@ fn joins_on_several_key_columns_match_sqlite() {
     check(&setup, &cases, None);
 }
 
+/// `UPDATE` and `DELETE` keep the result of a subquery that is the same for every row, and look up the others.
+#[test]
+fn writes_with_subqueries_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE room(id INTEGER PRIMARY KEY, last INT, n INT)"#,
+        r#"CREATE TABLE msg(id INTEGER PRIMARY KEY, room INT, usr INT, body TEXT)"#,
+        r#"CREATE TABLE usr(id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE, old INT)"#,
+        r#"CREATE TABLE tag(msg INT, name TEXT, PRIMARY KEY(msg, name)) WITHOUT ROWID"#,
+        r#"CREATE TABLE log(n INTEGER PRIMARY KEY, w TEXT)"#,
+        r#"INSERT INTO room WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 9) SELECT i, 0, 0 FROM c"#,
+        r#"INSERT INTO usr WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 12) SELECT i, 'u' || i, i % 4 = 0 FROM c"#,
+        r#"INSERT INTO msg WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 150) SELECT i, i % 8 + 1, i % 15 + 1, 'm' || (i % 40) FROM c"#,
+        r#"INSERT INTO tag WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 90) SELECT i * 2, 't' || (i % 9) FROM c"#,
+        r#"CREATE INDEX msg_room ON msg(room)"#,
+        r#"CREATE VIEW v AS SELECT id, last, n FROM room"#,
+        r#"CREATE TRIGGER vu INSTEAD OF UPDATE ON v BEGIN INSERT INTO log(w) VALUES (old.id || ':' || coalesce(new.last, 'none') || ':' || new.n); END"#,
+        r#"CREATE TRIGGER vd INSTEAD OF DELETE ON v BEGIN INSERT INTO log(w) VALUES ('d' || old.id); END"#,
+    ];
+    let cases = [
+        (
+            r#"UPDATE room SET last = (SELECT max(id) FROM msg WHERE room = room.id)"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT * FROM room"#,
+            r#"1,0,0; 2,0,0; 3,0,0; 4,0,0; 5,0,0; 6,0,0; 7,0,0; 8,0,0; 9,0,0"#,
+        ),
+        (
+            r#"UPDATE room SET last = (SELECT max(id) FROM msg m WHERE m.room = room.id), n = (SELECT count(*) FROM msg m WHERE m.room = room.id)"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT * FROM room"#,
+            r#"1,0,0; 2,0,0; 3,0,0; 4,0,0; 5,0,0; 6,0,0; 7,0,0; 8,0,0; 9,0,0"#,
+        ),
+        (
+            r#"UPDATE room SET (last, n) = (SELECT min(id), count(*) FROM msg m WHERE m.room = room.id AND m.id > 20)"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT * FROM room"#,
+            r#"1,0,0; 2,0,0; 3,0,0; 4,0,0; 5,0,0; 6,0,0; 7,0,0; 8,0,0; 9,0,0"#,
+        ),
+        (
+            r#"UPDATE room SET (last, n) = (SELECT max(id), count(*) FROM msg) WHERE id > 4 RETURNING id, last, n"#,
+            r#"5,150,150; 6,150,150; 7,150,150; 8,150,150; 9,150,150"#,
+        ),
+        (
+            r#"UPDATE msg SET body = (SELECT name FROM usr WHERE usr.id = msg.usr) WHERE id IN (SELECT msg FROM tag WHERE name = 't3')"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT id, body FROM msg WHERE id % 18 = 6 ORDER BY id"#,
+            r#"6,'m6'; 24,'m24'; 42,'m2'; 60,'m20'; 78,'m38'; 96,'m16'; 114,'m34'; 132,'m12'; 150,'m30'"#,
+        ),
+        (
+            r#"UPDATE msg SET body = body || '!' WHERE EXISTS (SELECT 1 FROM tag WHERE tag.msg = msg.id AND tag.name = 't5') RETURNING id, body"#,
+            r#"10,'m10!'; 100,'m20!'; 118,'m38!'; 136,'m16!'; 28,'m28!'; 46,'m6!'; 64,'m24!'; 82,'m2!'"#,
+        ),
+        (
+            r#"UPDATE msg SET body = 'x' WHERE usr = (SELECT id FROM usr WHERE name = 'U7')"#,
+            r#""#,
+        ),
+        (r#"SELECT count(*) FROM msg WHERE body = 'x'"#, r#"0"#),
+        (
+            r#"WITH q(k) AS (SELECT id FROM usr WHERE old) UPDATE msg SET body = 'old' WHERE usr IN (SELECT k FROM q)"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT count(*), sum(id) FROM msg WHERE body = 'old'"#,
+            r#"0,NULL"#,
+        ),
+        (
+            r#"UPDATE room SET n = x.c FROM (SELECT room, count(*) AS c FROM msg GROUP BY room) x WHERE x.room = room.id AND room.id IN (SELECT room FROM msg WHERE id < 5)"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT id, n FROM room"#,
+            r#"1,0; 2,0; 3,0; 4,0; 5,0; 6,0; 7,0; 8,0; 9,0"#,
+        ),
+        (
+            r#"UPDATE v SET last = (SELECT max(id) FROM msg WHERE msg.room = v.id), n = (SELECT count(*) FROM usr) WHERE id IN (SELECT room FROM msg WHERE id < 40)"#,
+            r#""#,
+        ),
+        (
+            r#"DELETE FROM v WHERE NOT EXISTS (SELECT 1 FROM msg WHERE msg.room = v.id)"#,
+            r#""#,
+        ),
+        (r#"SELECT w FROM log ORDER BY n"#, r#""#),
+        (
+            r#"DELETE FROM msg WHERE usr NOT IN (SELECT id FROM usr)"#,
+            r#""#,
+        ),
+        (r#"SELECT count(*), sum(id) FROM msg"#, r#"150,11325"#),
+        (
+            r#"DELETE FROM msg WHERE room = 3 AND id NOT IN (SELECT id FROM msg WHERE room = 3 ORDER BY id DESC LIMIT 4) RETURNING id"#,
+            r#"2; 10; 18; 26; 34; 42; 50; 58; 66; 74; 82; 90; 98; 106; 114"#,
+        ),
+        (
+            r#"DELETE FROM msg WHERE id NOT IN (SELECT min(id) FROM msg GROUP BY room, usr)"#,
+            r#""#,
+        ),
+        (r#"SELECT count(*), sum(id) FROM msg"#, r#"150,11325"#),
+        (
+            r#"DELETE FROM tag WHERE NOT EXISTS (SELECT 1 FROM msg WHERE msg.id = tag.msg)"#,
+            r#""#,
+        ),
+        (r#"SELECT count(*), sum(msg) FROM tag"#, r#"90,8190"#),
+        (
+            r#"DELETE FROM usr WHERE id NOT IN (SELECT usr FROM msg UNION SELECT NULL)"#,
+            r#""#,
+        ),
+        (r#"SELECT count(*) FROM usr"#, r#"12"#),
+        (r#"SELECT total_changes()"#, r#"261"#),
+    ];
+    check(&setup, &cases, None);
+}
+
+/// `SET (a, b) = ...`, also if there is no row to change.
+#[test]
+fn assignments_to_several_columns_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b TEXT, c)"#,
+        r#"CREATE TABLE u(id INTEGER PRIMARY KEY, a, b)"#,
+        r#"CREATE VIEW v AS SELECT id, a, b FROM t"#,
+        r#"CREATE TRIGGER vu INSTEAD OF UPDATE ON v BEGIN UPDATE t SET (a, b) = (new.b, new.a) WHERE id = old.id; END"#,
+        r#"INSERT INTO u VALUES (1, 'x', 5), (2, 7, NULL)"#,
+    ];
+    let cases = [
+        (r#"UPDATE t SET (a, b) = (1, 2)"#, r#""#),
+        (
+            r#"UPDATE t SET (a, b) = (SELECT a, b FROM u WHERE u.id = t.id)"#,
+            r#""#,
+        ),
+        (
+            r#"UPDATE t SET (a, b) = (SELECT 1)"#,
+            r#"error: 2 columns assigned 1 values"#,
+        ),
+        (
+            r#"UPDATE t SET (a, b) = (SELECT 1, 2, 3) WHERE id = 1"#,
+            r#"error: 2 columns assigned 3 values"#,
+        ),
+        (
+            r#"UPDATE t SET (a, b) = (1, 2, 3)"#,
+            r#"error: 2 columns assigned 3 values"#,
+        ),
+        (
+            r#"UPDATE t SET (a, b) = 1"#,
+            r#"error: 2 columns assigned 1 values"#,
+        ),
+        (
+            r#"UPDATE t SET a = (1, 2) WHERE id = 1"#,
+            r#"error: row value misused"#,
+        ),
+        (
+            r#"UPDATE t SET (a, b) = (SELECT * FROM u)"#,
+            r#"error: 2 columns assigned 3 values"#,
+        ),
+        (
+            r#"UPDATE t SET (a, b) = (SELECT nope, 1 FROM u)"#,
+            r#"error: no such column: nope"#,
+        ),
+        (
+            r#"UPDATE t SET (a, b) = (nope, 1) WHERE id = 5"#,
+            r#"error: no such column: nope"#,
+        ),
+        (r#"UPDATE v SET (a, b) = (SELECT 1, 2)"#, r#""#),
+        (
+            r#"INSERT INTO t VALUES (1, 0, 'one', 1), (2, 0, 'two', 2), (3, 0, 'three', 3)"#,
+            r#""#,
+        ),
+        (r#"UPDATE t SET (a, b) = (5, 6) WHERE id = 1"#, r#""#),
+        (r#"UPDATE t SET (a, b) = (5, 6) WHERE id = 9"#, r#""#),
+        (r#"UPDATE t SET (a, b) = (5, 6) WHERE c = 9"#, r#""#),
+        (r#"SELECT * FROM t"#, r#""#),
+        (
+            r#"UPDATE t SET (a, b) = (SELECT a, b FROM u WHERE u.id = t.id), c = 'done'"#,
+            r#""#,
+        ),
+        (r#"SELECT * FROM t"#, r#""#),
+        (
+            r#"UPDATE t SET (c, a) = (SELECT 1)"#,
+            r#"error: 2 columns assigned 1 values"#,
+        ),
+        (
+            r#"UPDATE t SET (c, a) = (SELECT 1, 2, 3)"#,
+            r#"error: 2 columns assigned 3 values"#,
+        ),
+        (
+            r#"UPDATE t SET a = (SELECT 1, 2)"#,
+            r#"error: sub-select returns 2 columns - expected 1"#,
+        ),
+        (
+            r#"UPDATE t SET (c, a) = (SELECT 'k', id FROM u ORDER BY id DESC) WHERE id > 1 RETURNING *"#,
+            r#""#,
+        ),
+        (
+            r#"UPDATE v SET (a, b) = (SELECT 'left', 'right') WHERE id = 3"#,
+            r#""#,
+        ),
+        (
+            r#"UPDATE v SET (a, b) = (SELECT 1, 2) WHERE id = 30"#,
+            r#""#,
+        ),
+        (r#"SELECT * FROM t"#, r#""#),
+    ];
+    check(&setup, &cases, None);
+}
+
 /// Steps charged by `sql` on a database of 2,000 users and 6,000 posts.
 fn steps_for(sql: &str) -> u64 {
     let meter = Arc::new(BudgetMeter::new(ResourceLimits::default()));

@@ -268,6 +268,11 @@ pub trait SubqueryRunner {
     }
 }
 
+/// The error for a scalar subquery that does not have one column.
+fn wrong_width(columns: usize) -> SqlError {
+    SqlError::runtime(format!("sub-select returns {columns} columns - expected 1"))
+}
+
 /// No-op subquery runner used for standalone expressions and `VIRTUAL` generated columns.
 #[derive(Debug, Default)]
 pub struct NoSubqueries;
@@ -594,6 +599,20 @@ impl<'a> EvalEnv<'a> {
             return Ok(None);
         }
         self.get_cached_select_verified(select, key, first_row)
+    }
+
+    /// The number of columns of a subquery and its first row. An uncorrelated one is evaluated once
+    /// and kept in this cache, unless caching is off.
+    pub fn first_row(
+        &self,
+        select: &SelectStmt,
+        scopes: &[EvalScope<'_>],
+    ) -> SqlResult<(usize, Option<Vec<SqlValue>>)> {
+        if let Some(cached) = self.get_cached_select(select, scopes, true)? {
+            return Ok((cached.cols.len(), cached.rows.first().cloned()));
+        }
+        let (cols, _, _, rows) = self.subqueries.run_select_first_row(select, scopes)?;
+        Ok((cols.len(), rows.into_iter().next()))
     }
 
     /// Rows of an uncorrelated one-column subquery, evaluated once and kept in this cache.
@@ -1426,9 +1445,7 @@ pub fn eval_expr_tagged(
         Expr::Subquery { select, .. } => {
             if let Some(cached) = env.get_cached_select(select, scopes, true)? {
                 if cached.cols.len() != 1 {
-                    return Err(SqlError::runtime(
-                        "sub-select returns more than 1 column",
-                    ));
+                    return Err(wrong_width(cached.cols.len()));
                 }
                 let val = cached
                     .rows
@@ -1443,9 +1460,7 @@ pub fn eval_expr_tagged(
             }
             let (cols, _, _, rows) = env.subqueries.run_select_first_row(select, scopes)?;
             if cols.len() != 1 {
-                return Err(SqlError::runtime(
-                    "sub-select returns more than 1 column",
-                ));
+                return Err(wrong_width(cols.len()));
             }
             let val = rows
                 .first()
@@ -2040,9 +2055,7 @@ fn eval_compare_operand<'a>(
             env.fn_ctx.charge_steps(1)?;
             if let Some(cached) = env.get_cached_select(select, scopes, true)? {
                 if cached.cols.len() != 1 {
-                    return Err(SqlError::runtime(
-                        "sub-select returns more than 1 column",
-                    ));
+                    return Err(wrong_width(cached.cols.len()));
                 }
                 let val = cached
                     .rows
@@ -2062,9 +2075,7 @@ fn eval_compare_operand<'a>(
             }
             let (cols, affs, _, rows) = env.subqueries.run_select_first_row(select, scopes)?;
             if cols.len() != 1 {
-                return Err(SqlError::runtime(
-                    "sub-select returns more than 1 column",
-                ));
+                return Err(wrong_width(cols.len()));
             }
             let val = rows
                 .first()

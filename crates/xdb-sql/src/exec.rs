@@ -268,6 +268,15 @@ impl SubqueryRunner for CatalogSubqueryRunner<'_> {
         self.exec.run_in_table_with_meta(schema, table, args)
     }
 
+    fn prepare_probe(
+        &self,
+        stmt: &SelectStmt,
+        outer_scopes: &[EvalScope<'_>],
+        wanted: crate::eval::Wanted,
+    ) -> Option<Rc<dyn crate::eval::Probe + '_>> {
+        self.exec.prepare_probe(stmt, outer_scopes, wanted)
+    }
+
     fn is_select_uncorrelated(&self, stmt: &SelectStmt, outer_scopes: &[EvalScope<'_>]) -> bool {
         self.exec.is_select_uncorrelated(stmt, outer_scopes)
     }
@@ -10767,6 +10776,42 @@ pub fn validate_expr_schema(
         None => base,
     };
     exec.validate_expr_and_subqueries(expr, outer_scopes)
+}
+
+/// Check `SET column = value` or `SET (column, ...) = (value, ...)` without computing the value.
+pub fn validate_assignment(
+    catalog: &dyn SqlCatalog,
+    set: &xdb_parser::SetClause,
+    options: &QueryOptions,
+    outer_scopes: &[EvalScope<'_>],
+    outer_with: Option<&WithClause>,
+) -> SqlResult<()> {
+    let columns = set.columns.len();
+    let params = QueryParams::default();
+    let base = QueryExec::new(catalog, options, &params).with_validate_only();
+    let exec = match outer_with {
+        Some(w) => base.materialize_with(w, outer_scopes)?,
+        None => base,
+    };
+    let values = match &set.expr {
+        value if columns == 1 => return exec.validate_expr_and_subqueries(value, outer_scopes),
+        Expr::Vector { items, .. } => {
+            for item in items {
+                exec.validate_expr_and_subqueries(item, outer_scopes)?;
+            }
+            items.len()
+        }
+        Expr::Subquery { select, .. } => exec
+            .validate_subquery_schema(select, outer_scopes, 1)?
+            .unwrap_or(columns),
+        _ => 1,
+    };
+    if values == columns {
+        return Ok(());
+    }
+    Err(SqlError::runtime(format!(
+        "{columns} columns assigned {values} values"
+    )))
 }
 
 /// Execute a parsed [`SelectStmt`] against `catalog`, returning full column metadata
