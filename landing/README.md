@@ -61,7 +61,8 @@ There are at least two warm-ups, and more until each engine has worked for 150 m
 WebAssembly while it runs. Then come 7 measured pairs, or 11 in the full suite. Work that is too short for the browser's timer is
 repeated within a sample, equally often for both. Pairs during which the tab was hidden are thrown away and measured again.
 
-**Writes.** Every sample, warm-ups included, starts from a new copy of the untouched database whose schema has been read. The timed part
+**Writes.** Every sample, warm-ups included, starts from a new copy of the untouched database whose schema has been read. A short write
+is repeated on up to 80 such copies, together at most 100 MB. The timed part
 is `BEGIN`, the work and `COMMIT`.
 
 **Results.** The table shows medians and the range of the middle half. The ratio is SQLite's time divided by XDB's: 12 ms against 8 ms

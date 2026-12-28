@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { before, test } from 'node:test'
+import { fillPage } from '../scripts/fill-page.mjs'
 import init from '../src/engine/index.js'
 import { mapFile } from '../src/filemap.ts'
 import { examples } from '../src/marina.ts'
@@ -213,4 +214,16 @@ test('the map knows cells, parents, and what a run changed', () => {
   const cut = mapFile(session.bytes.slice(0, 20 * 1024), [])
   assert.deepEqual([cut.pages.length, cut.declared], [20, wrote.map.pages.length])
   session.close()
+})
+
+test('a page with charts gets its own head', () => {
+  const html = readFileSync('index.html', 'utf8')
+  const body = '<svg><title>XDB 0.1.5: 2 ms</title></svg><svg><title>a $& b</title></svg>'
+  const page = fillPage(html, '/benchmarks/', { title: 'A & "B"', description: 'Said <so>' }, body, 'x.woff2')
+  assert.ok(page.includes(body))
+  assert.match(page, /<title>A &amp; &quot;B&quot;<\/title>/)
+  assert.match(page, /<meta name="description" content="Said &lt;so>" \/>/)
+  assert.match(page, /<link rel="canonical" href="https:\/\/xdb\.org\/benchmarks\/" \/>/)
+  assert.throws(() => fillPage(html, '/', { title: '', description: '' }, '<p style="color:red">', ''), /blocks style/)
+  assert.throws(() => fillPage(html.replace('<!--app-->', ''), '/', { title: '', description: '' }, '', ''), /not as expected/)
 })

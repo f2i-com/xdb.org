@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { Request, Response } from './engine.worker.ts'
 import { examples, sampleName } from './marina.ts'
 import type { LimitReply, Reply } from './reply.ts'
@@ -108,7 +108,8 @@ export function useEngine(wanted: boolean) {
   }, [wanted, start, post, takeLink])
 
   const isSample = reply.name === sampleName
-  useEffect(() => {
+  // In place as soon as the page shows the change, so not a plain effect.
+  useLayoutEffect(() => {
     if (!unsaved || isSample) return
     const ask = (event: BeforeUnloadEvent) => event.preventDefault()
     window.addEventListener('beforeunload', ask)

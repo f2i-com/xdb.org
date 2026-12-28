@@ -23,6 +23,9 @@ export const quickSettings: Settings = { mode: 'quick', warmUps: 2, warmMs: 150,
 export const singleSettings: Settings = { ...quickSettings, mode: 'single', timeoutMs: 60_000 }
 export const fullSettings: Settings = { mode: 'full', warmUps: 3, warmMs: 300, pairs: 11, target: 4, timeoutMs: 60_000 }
 
+/** Most bytes of copies that one engine holds for a sample of writes. */
+const copiesLimit = 100_000_000
+
 /** Raise this when the way of measuring changes. */
 export const method = 1
 
@@ -238,7 +241,8 @@ export async function run(plan: Plan): Promise<{ outcomes: Outcome[]; engines: R
       // One repeat count for both, long enough for the quicker engine.
       const tick = Math.max(reports.xdb.loaded!.tick, reports.sqlite.loaded!.tick)
       const target = Math.max(settings.target, tick * 20)
-      const most = workload.writes ? Math.max(1, Math.min(20, Math.floor(16_000_000 / files.get(workload.fixture)!.length))) : 2000
+      // Each run of a write has its own copy, and together they have to fit.
+      const most = workload.writes ? Math.max(1, Math.min(80, Math.floor(copiesLimit / files.get(workload.fixture)!.length))) : 2000
       for (let i = 0; i < 6; i++) {
         tell('warm-up', 1, settings.warmUps)
         const taken = await pair(firstOf(index, i), outcome.repeat, `c${i}`)

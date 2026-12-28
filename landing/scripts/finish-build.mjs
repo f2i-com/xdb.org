@@ -3,33 +3,17 @@
 // and collects the licences of everything the site serves.
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
 import { brotliCompressSync, brotliDecompressSync } from 'node:zlib'
+import { fillPage } from './fill-page.mjs'
 
 const { render, pages } = await import('../build-ssr/prerender.js')
 const assets = await readdir('dist/assets')
 const font = assets.find((name) => /^geologica-latin-shrp.*\.woff2$/.test(name))
 if (!font) throw new Error('The font is missing in dist/assets.')
 const html = await readFile('dist/index.html', 'utf8')
-const escape = (text) => text.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;')
 
-for (const [path, { title, description }] of Object.entries(pages)) {
-  const body = render(path)
-  if (/\sstyle="/.test(body)) throw new Error('The Content-Security-Policy blocks style attributes in the page.')
-  let page = html
-  const put = (pattern, text) => {
-    if (page.split(pattern).length !== 2) throw new Error(`dist/index.html is not as expected: ${pattern}`)
-    page = page.replace(pattern, () => text)
-  }
-  put('<!--app-->', body)
-  put(/<title>[^<]*<\/title>/, `<title>${escape(title)}</title>\n    <link rel="preload" href="/assets/${font}" as="font" type="font/woff2" crossorigin />`)
-  put(/<meta name="description" [^>]*>/, `<meta name="description" content="${escape(description)}" />`)
-  put(/<link rel="canonical" [^>]*>/, `<link rel="canonical" href="https://xdb.org${path}" />`)
-  put(/<meta property="og:url" [^>]*>/, `<meta property="og:url" content="https://xdb.org${path}" />`)
-  if (path !== '/') {
-    put(/<meta property="og:title" [^>]*>/, `<meta property="og:title" content="${escape(title)}" />`)
-    put(/<meta property="og:description" [^>]*>/, `<meta property="og:description" content="${escape(description)}" />`)
-  }
+for (const [path, about] of Object.entries(pages)) {
   await mkdir(`dist${path}`, { recursive: true })
-  await writeFile(`dist${path}index.html`, page)
+  await writeFile(`dist${path}index.html`, fillPage(html, path, about, render(path), font))
 }
 
 const engines = assets.filter((name) => name.endsWith('.wasm'))

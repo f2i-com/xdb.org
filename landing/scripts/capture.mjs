@@ -30,7 +30,7 @@ try {
   const report = JSON.parse(await readFile(await file.path(), 'utf8'))
   report.capture = {
     machine: values.machine,
-    browser: `${values.browser} ${browser.version()}, without a window`,
+    browser: `${{ chrome: 'Chrome', firefox: 'Firefox', webkit: 'WebKit' }[values.browser]} ${browser.version()}, without a window`,
     command: 'npm run capture',
   }
   const text = JSON.stringify(report, null, 1)
