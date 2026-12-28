@@ -20,7 +20,7 @@ Designed to run standalone (native Rust library, browser/Node/Bun/Deno WebAssemb
   - Indexes are used for joins in any order, correlated subqueries, `OR` and `IN (SELECT ...)`, `UPDATE` / `DELETE`, and `WITHOUT ROWID` tables, also through views, `FROM` subqueries and CTEs. `EXISTS` and `LIMIT` stop reading once they have enough rows, including `WHERE ... ORDER BY ... LIMIT` over an indexed column. Lookups in an index that holds every column a query needs do not read the table.
   - **XDB dialect extensions:** `FROM`-first queries, `GROUP BY ALL`, `ORDER BY ALL`, `::` cast operator, `* EXCLUDE(...)` / `* REPLACE(...)`, and `ILIKE`.
 - **Deterministic sandbox metering (`xdb_core::meter`):** Explicit ceilings on work units (`max_steps`), heap allocations (`max_memory_bytes`), and page reads (`max_page_reads`) so untrusted SQL or corrupt database files cannot hang or OOM the host.
-- **Compact hardened WebAssembly (~720 KB Brotli):** Isolated `crates/xdb-wasm` workspace (`wasm-bindgen = "=0.2.126"`, `opt-level = "z"`, `lto = "fat"`, `overflow-checks = true`) exposing both read-only `WasmDatabase` and full read-write `WasmConnection` with `seed_json()` and `export_bytes()`.
+- **Compact hardened WebAssembly (~790 KB Brotli):** Isolated `crates/xdb-wasm` workspace (`wasm-bindgen = "=0.2.126"`, `opt-level = "z"`, `lto = "fat"`, `overflow-checks = true`) exposing both read-only `WasmDatabase` and full read-write `WasmConnection` with `seed_json()` and `export_bytes()`.
 
 ---
 

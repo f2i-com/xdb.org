@@ -191,10 +191,7 @@ pub(super) fn sort_dedup_keys(keys: &mut Vec<Vec<SqlValue>>, collations: &[Optio
     keys.dedup_by(|a, b| compare(a, b) == Ordering::Equal);
 }
 
-pub(super) fn sort_dedup_values(vals: &mut Vec<SqlValue>, coll: Option<&Collation>) {
-    vals.sort_by(|a, b| mem_compare(a, b, coll));
-    vals.dedup_by(|a, b| mem_compare(a, b, coll) == Ordering::Equal);
-}
+pub(super) use crate::eval::sort_dedup_values;
 
 /// Deterministic expression whose value cannot change during one scan. Column references are
 /// accepted only when `outer` vouches for them.

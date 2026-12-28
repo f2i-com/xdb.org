@@ -440,6 +440,16 @@ fn select_key(select: &SelectStmt) -> SelectKey {
     (address, select.span.start, select.span.end)
 }
 
+/// One function, as every sort with a comparison of its own adds several KB to the WASM build.
+pub(crate) fn sort_values(values: &mut [SqlValue], coll: Option<&Collation>) {
+    values.sort_by(|a, b| mem_compare(a, b, coll));
+}
+
+pub(crate) fn sort_dedup_values(values: &mut Vec<SqlValue>, coll: Option<&Collation>) {
+    sort_values(values, coll);
+    values.dedup_by(|a, b| mem_compare(a, b, coll) == Ordering::Equal);
+}
+
 /// Results of subqueries that are the same for every row of a statement, to go on with in another
 /// [`EvalEnv`] of that statement.
 #[derive(Debug, Default)]
@@ -2741,8 +2751,7 @@ impl<'a> CachedSelect<'a> {
             }
             InLookupIndex::Hashed { coll: hc, set }
         } else {
-            coerced.sort_by(|a, b| mem_compare(a, b, coll));
-            coerced.dedup_by(|a, b| mem_compare(a, b, coll) == Ordering::Equal);
+            sort_dedup_values(&mut coerced, coll);
             InLookupIndex::Sorted(coerced)
         };
         let lookup = Rc::new(SortedInLookup {
@@ -2919,8 +2928,7 @@ fn build_1col_lookup_from_vals<'a>(
         }
         InLookupIndex::Hashed { coll: hc, set }
     } else {
-        coerced.sort_by(|a, b| mem_compare(a, b, coll));
-        coerced.dedup_by(|a, b| mem_compare(a, b, coll) == Ordering::Equal);
+        sort_dedup_values(&mut coerced, coll);
         InLookupIndex::Sorted(coerced)
     };
     Ok(Rc::new(SortedInLookup {

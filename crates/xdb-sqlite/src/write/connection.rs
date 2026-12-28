@@ -4766,9 +4766,7 @@ impl SqliteConnection {
                     last_insert_rowid: self.last_insert_rowid,
                 })
             }
-            other => Err(SqliteError::Sql(format!(
-                "unsupported statement in Phase 3 engine: {other:?}"
-            ))),
+            _ => Err(SqliteError::Sql("this statement is not supported".to_string())),
         }
     }
 
@@ -5763,7 +5761,7 @@ impl SqliteConnection {
                     wr_mem.reserve(estimate_sql_row_bytes(&rec))?;
                     wr_entries.push(rec);
                 }
-                wr_entries.sort_by(|a, b| compare_index_values(a, b, &ki));
+                sort_index_entries(&mut wr_entries, &ki);
                 let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(wr_entries.len());
                 for e in &wr_entries {
                     let p = encode_record_with_format(e, enc, sf);
@@ -5797,7 +5795,7 @@ impl SqliteConnection {
                         idx_entries.push(entry_vals);
                     }
                 }
-                idx_entries.sort_by(|a, b| compare_index_values(a, b, &ki));
+                sort_index_entries(&mut idx_entries, &ki);
                 let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(idx_entries.len());
                 for e in &idx_entries {
                     let p = encode_record_with_format(e, enc, sf);
@@ -6118,7 +6116,7 @@ impl SqliteConnection {
                         wr_mem.reserve(estimate_sql_row_bytes(&rec))?;
                         entries.push(rec);
                     }
-                    entries.sort_by(|a, b| compare_index_values(a, b, &ki));
+                    sort_index_entries(&mut entries, &ki);
                     for pair in entries.windows(2) {
                         if key_tuples_equal(
                             &pair[0][..pk_idx.key_count],
@@ -6183,7 +6181,7 @@ impl SqliteConnection {
                         entries.push(entry_vals);
                     }
                 }
-                entries.sort_by(|a, b| compare_index_values(a, b, &ki));
+                sort_index_entries(&mut entries, &ki);
                 if ix.unique {
                     for pair in entries.windows(2) {
                         let a_prefix = &pair[0][..ix.key_count];
@@ -6348,7 +6346,7 @@ impl SqliteConnection {
                             .meter()
                             .charge_steps(idx_nrows.saturating_mul(log_n))?;
                     }
-                    entries.sort_by(|a, b| compare_index_values(a, b, &ki));
+                    sort_index_entries(&mut entries, &ki);
                     let n_keys = ix.key_count;
                     let mut distinct = vec![1u64; n_keys];
                     for pair in entries.windows(2) {
@@ -6924,7 +6922,7 @@ impl SqliteConnection {
         drop(view);
 
         // Sort in memory by exact index key order (O(N) UNIQUE check + O(N) bottom-up B-tree build!).
-        entries.sort_by(|a, b| compare_index_values(a, b, &key_info));
+        sort_index_entries(&mut entries, &key_info);
         if idx_info.unique {
             for pair in entries.windows(2) {
                 let a_prefix = &pair[0][..idx_info.key_count];
@@ -17947,11 +17945,7 @@ fn sort_int_index_entries(
         return Ok(());
     }
     if n < 256 {
-        if is_desc {
-            entries.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        } else {
-            entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        }
+        sort_int_keys(entries, is_desc);
         return Ok(());
     }
 
@@ -18054,12 +18048,20 @@ fn sort_int_index_entries(
         return Ok(());
     }
 
-    if is_desc {
-        entries.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    } else {
-        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    }
+    sort_int_keys(entries, is_desc);
     Ok(())
+}
+
+fn sort_int_keys(entries: &mut [(i64, i64)], is_desc: bool) {
+    entries.sort_unstable_by(|a, b| {
+        let by_key = if is_desc { b.0.cmp(&a.0) } else { a.0.cmp(&b.0) };
+        by_key.then_with(|| a.1.cmp(&b.1))
+    });
+}
+
+/// One function, as every sort with a comparison of its own adds several KB to the WASM build.
+fn sort_index_entries(entries: &mut [Vec<SqlValue>], key_info: &KeyInfo) {
+    entries.sort_by(|a, b| compare_index_values(a, b, key_info));
 }
 
 fn encode_table_record_into(

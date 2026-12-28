@@ -1204,7 +1204,7 @@ impl<'env> Compiler<'_, '_, 'env> {
                     && (values.iter().all(|v| matches!(v, SqlValue::Int(_)))
                         || values.iter().all(SqlValue::is_text));
                 if sorted {
-                    values.sort_by(|a, b| mem_compare(a, b, by.coll));
+                    super::sort_values(&mut values, by.coll);
                 }
                 Ok(Some(CompiledRowPredKind::ColInList {
                     by,
