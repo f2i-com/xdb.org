@@ -194,7 +194,8 @@ pub struct RowOrder<'a> {
 #[derive(Debug, Clone)]
 pub struct IndexedValue {
     pub value: SqlValue,
-    /// The first row that has the value, if the index has only this column.
+    /// The first row that has the value, if the index has only this column. In a table without
+    /// rowids, the number of the value in the index.
     pub first_rowid: i64,
     /// How many rows have it. Only right if that was asked for.
     pub count: u64,

@@ -11,8 +11,9 @@ use std::sync::Arc;
 use xdb_parser::FromTable;
 
 use super::hashing::{charge_looks, finish, hash_value, mix, Equality, KeyIndex};
+use super::ordered::{hint_in_order, index_in_order, walk_budget};
 use super::*;
-use crate::catalog::{IndexedValue, TableMeta};
+use crate::catalog::{IndexedValue, TableMeta, VisitRow};
 
 /// One row for each group, and the results of its aggregates.
 pub(super) type GroupedRows = (Vec<Vec<SqlValue>>, Vec<PrecomputedRow>);
@@ -201,7 +202,7 @@ impl QueryExec<'_> {
             return Ok(None);
         }
 
-        let compiled = match &core.where_clause {
+        let mut compiled = match &core.where_clause {
             Some(e) => self.row_filter(rel, e, outer_scopes, env)?,
             None => None,
         };
@@ -248,6 +249,10 @@ impl QueryExec<'_> {
                 row[column] = v.value;
                 online.add(&row, i64::try_from(v.count).unwrap_or(i64::MAX))?;
             }
+        } else if let Some(row) =
+            self.extreme_row(core, &source, &online, &mut compiled, outer_scopes, env)?
+        {
+            online.add(&row, 1)?;
         } else {
             self.visit_where(core, &source, compiled, outer_scopes, env, &mut |row| {
                 online.add(row, 1)?;
@@ -323,13 +328,20 @@ impl QueryExec<'_> {
         if core.where_clause.is_some()
             || ft.not_indexed
             || ft.indexed_by.is_some()
-            || !tmeta.has_rowid
             || source.slots > 0
             || source.needed.as_deref() != Some(&[column])
         {
             return Ok(None);
         }
-        let index = tmeta.indexes.iter().find(|ix| {
+        let schema = ft.schema.as_ref().map(|n| n.name.as_str());
+        let pk = self.key_of_table(schema, tmeta)?;
+        let index = pk.iter().chain(&tmeta.indexes).find(|ix| {
+            let has_order = if tmeta.has_rowid {
+                ix.key_columns.len() == 1
+            } else {
+                // The primary key has the order of the table.
+                pk.as_ref().is_some_and(|pk| std::ptr::eq(pk, *ix))
+            };
             let tells_apart = |name: &str| {
                 let own = self.options.collations.find(name).and_then(Equality::new);
                 own.is_some_and(|own| {
@@ -339,16 +351,134 @@ impl QueryExec<'_> {
             };
             !ix.partial
                 && ix.key_columns.first() == Some(&Some(column))
-                && (ix.key_columns.len() == 1 || !order_matters)
+                && (has_order || !order_matters)
                 && tells_apart(&ix.key_collations[0])
         });
         let Some(index) = index else {
             return Ok(None);
         };
-        let schema = ft.schema.as_ref().map(|n| n.name.as_str());
         let meter = self.options.meter.as_deref();
         let values = (self.catalog).values_in_index(schema, &index.name, with_counts, meter)?;
         Ok(values.map(|values| (column, values)))
+    }
+
+    /// The row with the result of a `min()` or `max()` that is the only aggregate, found by going
+    /// through the rows in the order of its column. `None` if there is no such row or way.
+    fn extreme_row<'env>(
+        &self,
+        core: &SelectCore,
+        source: &ScannedTable<'_>,
+        online: &OnlineAggregation<'_, 'env>,
+        compiled: &mut Option<CompiledRowPred<'_, 'env>>,
+        outer_scopes: &[EvalScope<'_>],
+        env: &EvalEnv<'env>,
+    ) -> SqlResult<Option<Vec<SqlValue>>> {
+        let ScannedTable { ft, tmeta, .. } = source;
+        let Some((column, collation, desc)) = online.extreme_column() else {
+            return Ok(None);
+        };
+        if ft.indexed_by.is_some() {
+            return Ok(None);
+        }
+        let order = RowOrder {
+            // The columns after those of the table are its rowid.
+            column: Some(column).filter(|&i| i < tmeta.columns.len()),
+            collation: collation.name(),
+            desc,
+        };
+        let schema = ft.schema.as_ref().map(|n| n.name.as_str());
+        let hint = self.hint_for(core, source, outer_scopes, env);
+        let pk = self.key_of_table(schema, tmeta)?;
+        let walk = hint_in_order(tmeta, pk.as_ref(), &hint, &order).or_else(|| {
+            let all = matches!(hint, TableScanHint::FullScan);
+            all.then(|| index_in_order(tmeta, &order, false))?
+        });
+        let Some(walk) = walk else {
+            return Ok(None);
+        };
+        let by_index = matches!(walk, TableScanHint::IndexOrder { .. });
+        if by_index && ft.not_indexed {
+            return Ok(None);
+        }
+        let rows = || self.catalog.estimate_table_rows(schema, &ft.name.name);
+        let mut budget = walk_budget(&walk, if by_index { rows() } else { None });
+        let mut found = None;
+        let mut accept = self.accept_where(core, source, compiled, outer_scopes, env, |row| {
+            // NULL is the lowest value, and does not count.
+            if row[column].is_null() {
+                return Ok(!desc);
+            }
+            found = Some(row.to_vec());
+            Ok(false)
+        });
+        self.catalog.visit_table_ordered(
+            schema,
+            &ft.name.name,
+            &walk,
+            &order,
+            0,
+            source.needed.as_deref(),
+            self.options.meter.as_deref(),
+            &mut |rowid, vals| {
+                budget -= 1;
+                Ok(accept(rowid, vals)? && budget > 0)
+            },
+        )?;
+        drop(accept);
+        Ok(found)
+    }
+
+    /// How to read the rows of a table that `WHERE` may accept.
+    fn hint_for(
+        &self,
+        core: &SelectCore,
+        source: &ScannedTable<'_>,
+        outer_scopes: &[EvalScope<'_>],
+        env: &EvalEnv<'_>,
+    ) -> TableScanHint {
+        let ScannedTable { ft, tmeta, .. } = source;
+        let schema = ft.schema.as_ref().map(|n| n.name.as_str());
+        match &core.where_clause {
+            Some(e) if !ft.not_indexed => {
+                self.extract_scan_hint(schema, tmeta, source.alias, e, true, outer_scopes, env)
+            }
+            _ => TableScanHint::FullScan,
+        }
+    }
+
+    /// Passes on to `visit` the rows of a table that `WHERE` accepts. `compiled` is the
+    /// [`Self::row_filter`] for them.
+    fn accept_where<'a, 'env>(
+        &'a self,
+        core: &'a SelectCore,
+        source: &'a ScannedTable<'_>,
+        compiled: &'a mut Option<CompiledRowPred<'_, 'env>>,
+        outer_scopes: &'a [EvalScope<'_>],
+        env: &'a EvalEnv<'env>,
+        mut visit: impl FnMut(&[SqlValue]) -> SqlResult<bool> + 'a,
+    ) -> Box<VisitRow<'a>> {
+        let mut with_rowid: Vec<SqlValue> = Vec::new();
+        Box::new(move |rowid, vals| {
+            self.charge_steps(1)?;
+            let row: &[SqlValue] = if source.slots == 0 {
+                vals
+            } else {
+                with_rowid.clear();
+                with_rowid.extend_from_slice(vals);
+                let rid = rowid.map_or(SqlValue::Null, SqlValue::Int);
+                with_rowid.extend(std::iter::repeat_n(rid, source.slots));
+                &with_rowid
+            };
+            let keep = match &core.where_clause {
+                Some(e) => self.keep_row(&source.rel, compiled, e, row, outer_scopes, env)?,
+                None => true,
+            };
+            if keep {
+                visit(row)
+            } else {
+                Ok(true)
+            }
+        })
     }
 
     /// Call `visit` for the rows of a table that `WHERE` accepts, until it returns `false`.
@@ -362,45 +492,15 @@ impl QueryExec<'_> {
         env: &EvalEnv<'env>,
         visit: &mut dyn FnMut(&[SqlValue]) -> SqlResult<bool>,
     ) -> SqlResult<()> {
-        let ScannedTable { ft, tmeta, .. } = source;
-        let schema = ft.schema.as_ref().map(|n| n.name.as_str());
-        let where_expr = core.where_clause.as_ref();
-        let hint = match where_expr {
-            Some(e) if !ft.not_indexed => {
-                self.extract_scan_hint(schema, tmeta, source.alias, e, true, outer_scopes, env)
-            }
-            _ => TableScanHint::FullScan,
-        };
-        let mut with_rowid: Vec<SqlValue> = Vec::new();
+        let ft = source.ft;
+        let hint = self.hint_for(core, source, outer_scopes, env);
         self.catalog.visit_table(
-            schema,
+            ft.schema.as_ref().map(|n| n.name.as_str()),
             &ft.name.name,
             &hint,
             source.needed.as_deref(),
             self.options.meter.as_deref(),
-            &mut |rowid, vals| {
-                self.charge_steps(1)?;
-                let row: &[SqlValue] = if source.slots == 0 {
-                    vals
-                } else {
-                    with_rowid.clear();
-                    with_rowid.extend_from_slice(vals);
-                    let rid = rowid.map_or(SqlValue::Null, SqlValue::Int);
-                    with_rowid.extend(std::iter::repeat_n(rid, source.slots));
-                    &with_rowid
-                };
-                let keep = match where_expr {
-                    Some(e) => {
-                        self.keep_row(&source.rel, &mut compiled, e, row, outer_scopes, env)?
-                    }
-                    None => true,
-                };
-                if keep {
-                    visit(row)
-                } else {
-                    Ok(true)
-                }
-            },
+            &mut *self.accept_where(core, source, &mut compiled, outer_scopes, env, visit),
         )
     }
 
@@ -952,6 +1052,25 @@ impl OnlineAggregation<'_, '_> {
         let only_counts = plan.calls.iter().all(|c| matches!(c.kind, Kind::Count));
         let order_matters = !plan.keys.is_empty() || plan.keeps_row || !only_counts;
         column.filter(|_| all_fit).map(|c| (c, order_matters))
+    }
+
+    /// If one row has the result, of a `min()` or `max()` of a column: that column, how its values
+    /// compare, and whether it is the highest.
+    fn extreme_column(&self) -> Option<(usize, BuiltinCollation, bool)> {
+        let (true, [call]) = (self.plan.keys.is_empty(), self.plan.calls.as_slice()) else {
+            return None;
+        };
+        match (&call.kind, call.args.as_slice(), &call.filter) {
+            (Kind::Extreme { max }, [Input::Column(i)], None) => {
+                let kind = match call.collation {
+                    Some(Collation::Builtin { kind, .. }) => *kind,
+                    Some(_) => return None,
+                    None => BuiltinCollation::Binary,
+                };
+                Some((*i, kind, *max))
+            }
+            _ => None,
+        }
     }
 
     /// Does it matter how many rows have the same value?

@@ -95,16 +95,22 @@ impl QueryExec<'_> {
 impl QueryExec<'_> {
     /// Does a walk by `hint`, which has the order of the first term, have the order of all `terms`
     /// too? The terms after the first have to be the next columns of its index. Rows that are equal
-    /// by all terms have to come in rowid order, or there must be none because the rowid is a term.
+    /// by all terms have to come in table order, or there must be none because the rowid or all of
+    /// the primary key are terms.
     pub(super) fn walk_has_order(
         &self,
         core: &SelectCore,
         terms: &[OrderingTerm],
         tmeta: &TableMeta,
+        pk: Option<&IndexMeta>,
         alias: &str,
         hint: &TableScanHint,
     ) -> bool {
         let (name, fixed) = match hint {
+            TableScanHint::FullScan => match pk {
+                Some(pk) => (&pk.name, 0),
+                None => return false,
+            },
             TableScanHint::IndexOrder { index_name, .. }
             | TableScanHint::IndexRange { index_name, .. } => (index_name, 0),
             TableScanHint::IndexEq { index_name, values }
@@ -113,12 +119,13 @@ impl QueryExec<'_> {
             } => (index_name, values.len()),
             _ => return false,
         };
-        let Some(ix) = tmeta.indexes.iter().find(|ix| ix.name == *name) else {
+        let Some(ix) = tmeta.indexes.iter().chain(pk).find(|ix| ix.name == *name) else {
             return false;
         };
-        if !tmeta.has_rowid || ix.partial {
+        if ix.partial || !tmeta.has_rowid && pk.is_none() {
             return false;
         }
+        let is_pk = pk.is_some_and(|pk| std::ptr::eq(pk, ix));
         let mut backward = None;
         for (at, term) in (fixed..).zip(terms) {
             let Some(term) = self.order_term(core, term) else {
@@ -126,12 +133,15 @@ impl QueryExec<'_> {
             };
             // The rowid follows the last key column.
             let is_last = at == ix.key_columns.len();
+            if is_last && is_pk {
+                return true;
+            }
             let key = ix.key_columns.get(at).copied();
             let against = term.desc != ix.key_desc.get(at).copied().unwrap_or(false);
             if *backward.get_or_insert(against) != against {
                 return false;
             }
-            if is_rowid_column_ref(term.expr, tmeta, alias) {
+            if tmeta.has_rowid && is_rowid_column_ref(term.expr, tmeta, alias) {
                 return is_last || key.is_some_and(|key| key.is_some() && is_rowid(tmeta, key));
             }
             let Some(column) = match_table_col_ref(term.expr, tmeta, alias) else {
@@ -152,7 +162,7 @@ impl QueryExec<'_> {
                 return false;
             }
         }
-        fixed + terms.len() == ix.key_columns.len() && backward == Some(false)
+        fixed + terms.len() == ix.key_columns.len() && (is_pk || backward == Some(false))
     }
 
     /// The walk of a whole index that has the order of all `terms`, of which there are several.
@@ -161,20 +171,21 @@ impl QueryExec<'_> {
         core: &SelectCore,
         terms: &[OrderingTerm],
         tmeta: &TableMeta,
+        pk: Option<&IndexMeta>,
         alias: &str,
     ) -> Option<TableScanHint> {
         if terms.len() < 2 {
             return None;
         }
-        tmeta.indexes.iter().find_map(|ix| {
-            let hint = TableScanHint::IndexOrder {
-                index_name: ix.name.clone(),
-                desc: false,
-                limit: usize::MAX,
-            };
-            self.walk_has_order(core, terms, tmeta, alias, &hint)
-                .then_some(hint)
-        })
+        let of_index = tmeta.indexes.iter().map(|ix| TableScanHint::IndexOrder {
+            index_name: ix.name.clone(),
+            desc: false,
+            limit: usize::MAX,
+        });
+        pk.map(|_| TableScanHint::FullScan)
+            .into_iter()
+            .chain(of_index)
+            .find(|hint| self.walk_has_order(core, terms, tmeta, pk, alias, hint))
     }
 }
 
@@ -183,16 +194,18 @@ pub(super) fn is_rowid(tmeta: &TableMeta, column: Option<usize>) -> bool {
     column.is_none() || column == tmeta.ipk_column
 }
 
-/// The scan that yields the rows of `hint` in the given order, if there is one.
+/// The scan that yields the rows of `hint` in the given order, if there is one. A table without
+/// rowids needs its primary key for that: `FullScan` is a walk of it then.
 pub(super) fn hint_in_order(
     tmeta: &TableMeta,
+    pk: Option<&IndexMeta>,
     hint: &TableScanHint,
     order: &RowOrder<'_>,
 ) -> Option<TableScanHint> {
-    if !tmeta.has_rowid {
+    if !tmeta.has_rowid && pk.is_none() {
         return None;
     }
-    let by_rowid = is_rowid(tmeta, order.column);
+    let by_rowid = tmeta.has_rowid && is_rowid(tmeta, order.column);
     // Is column `n` of the index the one to sort by? The rowid follows the last key column.
     let sorts = |ix: &IndexMeta, n: usize| match ix.key_columns.get(n) {
         Some(key) => {
@@ -202,8 +215,9 @@ pub(super) fn hint_in_order(
         }
         None => by_rowid && n > 0,
     };
-    let named = |name: &str| tmeta.indexes.iter().find(|ix| ix.name == *name);
+    let named = |name: &str| tmeta.indexes.iter().chain(pk).find(|ix| ix.name == *name);
     match hint {
+        TableScanHint::FullScan if pk.is_some_and(|pk| sorts(pk, 0)) => Some(hint.clone()),
         TableScanHint::FullScan
         | TableScanHint::RowidRange { .. }
         | TableScanHint::RowidIn { .. }
@@ -211,16 +225,8 @@ pub(super) fn hint_in_order(
         {
             Some(hint.clone())
         }
-        TableScanHint::FullScan => tmeta
-            .indexes
-            .iter()
-            .filter(|ix| !ix.partial && sorts(ix, 0))
-            .min_by_key(|ix| ix.key_columns.len())
-            .map(|ix| TableScanHint::IndexOrder {
-                index_name: ix.name.clone(),
-                desc: order.desc,
-                limit: usize::MAX,
-            }),
+        // Without rowids, there is no way back to the order of the table between equal keys.
+        TableScanHint::FullScan => index_in_order(tmeta, order, !tmeta.has_rowid),
         TableScanHint::IndexRange { index_name, .. } => named(index_name)
             .is_some_and(|ix| sorts(ix, 0))
             .then(|| hint.clone()),
@@ -247,6 +253,7 @@ pub(super) fn hint_in_order(
                         .all(|(a, b)| a.eq_ignore_ascii_case(b))
             };
             std::iter::once(chosen)
+                .chain(pk)
                 .chain(&tmeta.indexes)
                 .find(|ix| same_start(ix) && sorts(ix, n))
                 .map(|ix| TableScanHint::IndexEq {
@@ -258,9 +265,33 @@ pub(super) fn hint_in_order(
     }
 }
 
+/// The walk of a whole index that yields all rows in the given order.
+pub(super) fn index_in_order(
+    tmeta: &TableMeta,
+    order: &RowOrder<'_>,
+    has_one_column: bool,
+) -> Option<TableScanHint> {
+    tmeta
+        .indexes
+        .iter()
+        .filter(|ix| {
+            !ix.partial
+                && order.column.is_some()
+                && ix.key_columns.first() == Some(&order.column)
+                && ix.key_collations[0].eq_ignore_ascii_case(order.collation)
+                && (ix.key_columns.len() == 1 || !has_one_column)
+        })
+        .min_by_key(|ix| ix.key_columns.len())
+        .map(|ix| TableScanHint::IndexOrder {
+            index_name: ix.name.clone(),
+            desc: order.desc,
+            limit: usize::MAX,
+        })
+}
+
 /// If a walk of this whole index is given up, a table scan and a sort take its place, and rows with
 /// equal keys have to come in the same order: other `OFFSET`s of the same query may not give up.
-/// In an index on the sorted column alone they are in rowid order. Returns whether it is reversed,
+/// In an index on the sorted column alone they are in table order. Returns whether it is reversed,
 /// or `None` if other columns of the index come before the rowid.
 pub(super) fn ties_reversed(
     tmeta: &TableMeta,
@@ -295,6 +326,9 @@ impl QueryExec<'_> {
         hint: &TableScanHint,
         order: &RowOrder<'_>,
     ) -> Option<LookupOrder<'_>> {
+        if !tmeta.has_rowid {
+            return None;
+        }
         let (name, fixed, has_range) = match hint {
             TableScanHint::IndexEq { index_name, values } => (index_name, values.len(), false),
             TableScanHint::IndexRange { index_name, .. } => (index_name, 0, true),

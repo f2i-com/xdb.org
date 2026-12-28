@@ -918,11 +918,12 @@ impl<'a> QueryExec<'a> {
         let seek = fixed.and_then(|fixed| self.seek_of(fixed, outer_scopes, &env));
         let access = match seek {
             Some(mut seek) => {
+                let pk = self.key_of_table(schema, &tmeta)?;
                 // The same index as without a probe, so that rows with equal keys come in the
                 // same order.
                 let first = self.first_rows_of_table(core, terms, 1, &tmeta, &alias);
                 let sorted = first.as_ref().and_then(|first| {
-                    seek.hint = hint_in_order(&tmeta, &seek.hint, &first.order)?;
+                    seek.hint = hint_in_order(&tmeta, pk.as_ref(), &seek.hint, &first.order)?;
                     Some(first)
                 });
                 if let (Some(first), Some(order)) = (sorted, &mut order) {
@@ -964,7 +965,7 @@ impl<'a> QueryExec<'a> {
                             },
                             desc,
                         };
-                        to_first_value = hint_in_order(&tmeta, &seek.hint, &by_value)
+                        to_first_value = hint_in_order(&tmeta, pk.as_ref(), &seek.hint, &by_value)
                             .and_then(|hint| Some((prepare(&hint, Some(&by_value))?, hint)));
                         aggregates.first_of = to_first_value.is_some().then_some(column);
                     }

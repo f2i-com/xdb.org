@@ -2609,6 +2609,9 @@ impl SqlCatalog for SqliteSqlCatalog<'_> {
         let Some(cids) = stored_columns(reader.info(), needed_columns) else {
             return Ok(false);
         };
+        if reader.info().without_rowid {
+            return self.walk_keyed_in_order(&reader, hint, order, skip, &cids, meter, visit);
+        }
         let mut buf = vec![SqlValue::Null; reader.info().columns.len()];
         self.walk_in_order(&reader, hint, order, skip, &cids, meter, &mut |rowid, row| {
             row.read_into(&mut buf, &cids)?;

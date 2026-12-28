@@ -39,6 +39,7 @@ fn index_key(hint: &TableScanHint) -> Option<(&str, IndexKey<'_>)> {
             low,
             high,
         } => (index_name, (&[], Some((low, high)))),
+        TableScanHint::IndexOrder { index_name, .. } => (index_name, (&[], None)),
         _ => return None,
     })
 }
@@ -224,6 +225,8 @@ pub(crate) struct IndexLookup {
     descending: bool,
     buf: Vec<SqlValue>,
     key: Vec<SqlValue>,
+    /// How many rows to pass over before the first one that is visited.
+    pub skip: usize,
 }
 
 impl IndexLookup {
@@ -247,10 +250,7 @@ impl IndexLookup {
         // The rowid comes after the last key column.
         let has_rowid = !reader.info().without_rowid;
         let after_key = usize::from(has_rowid && range.is_some() && n > 0);
-        if info.partial || used == 0 || used > info.key_count + after_key {
-            return Ok(None);
-        }
-        if order.is_some() && !has_rowid {
+        if info.partial || used > info.key_count + after_key || used == 0 && order.is_none() {
             return Ok(None);
         }
         let backward = match order {
@@ -294,7 +294,15 @@ impl IndexLookup {
             descending,
             buf: vec![SqlValue::Null; reader.info().columns.len()],
             key: Vec::new(),
+            skip: 0,
         }))
+    }
+
+    fn step(&mut self) -> SqliteResult<bool> {
+        match self.backward {
+            true => self.entries.prev(),
+            false => self.entries.next(),
+        }
     }
 
     /// Go to the first entry. The second result tells if there is an end to look for, with
@@ -373,6 +381,11 @@ impl PreparedLookup for IndexLookup {
                     break;
                 }
             }
+            if self.skip > 0 {
+                self.skip -= 1;
+                more = self.step().map_err(map_sqlite_err)?;
+                continue;
+            }
             let known = if first { &self.unread } else { &self.same };
             let rowid = self.rows.rowid(&mut self.entries)?;
             if self
@@ -390,11 +403,7 @@ impl PreparedLookup for IndexLookup {
                     break;
                 }
             }
-            more = match self.backward {
-                true => self.entries.prev(),
-                false => self.entries.next(),
-            }
-            .map_err(map_sqlite_err)?;
+            more = self.step().map_err(map_sqlite_err)?;
         }
         Ok(())
     }
@@ -491,6 +500,38 @@ impl PreparedLookup for RowidLookup {
 }
 
 impl SqliteSqlCatalog<'_> {
+    /// Visit the rows of a `WITHOUT ROWID` table selected by `hint` in the given order, but not the
+    /// first `skip` of them. A full scan is one of the primary key. Returns `false`, having visited
+    /// nothing, if no single walk of an index produces that order.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn walk_keyed_in_order(
+        &self,
+        reader: &TableReader,
+        hint: &TableScanHint,
+        order: &RowOrder<'_>,
+        skip: usize,
+        cids: &[usize],
+        meter: Option<&dyn Meter>,
+        visit: &mut VisitRow<'_>,
+    ) -> SqlResult<bool> {
+        let mut indexes = reader.info().indexes.iter();
+        let of_key = match (hint, indexes.find(|ix| ix.without_rowid_primary_key)) {
+            (TableScanHint::FullScan, Some(pk)) => Some(TableScanHint::IndexOrder {
+                index_name: pk.name.clone(),
+                desc: order.desc,
+                limit: usize::MAX,
+            }),
+            _ => None,
+        };
+        let hint = of_key.as_ref().unwrap_or(hint);
+        let Some(mut lookup) = IndexLookup::new(self, reader, hint, Some(order), cids)? else {
+            return Ok(false);
+        };
+        lookup.skip = skip;
+        lookup.visit(hint, meter, visit)?;
+        Ok(true)
+    }
+
     pub(crate) fn lookup_for(
         &self,
         reader: &TableReader,

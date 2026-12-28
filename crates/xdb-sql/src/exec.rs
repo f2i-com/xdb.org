@@ -3408,9 +3408,9 @@ impl<'a> QueryExec<'a> {
         let (false, FromSource::Table(ft)) = (self.validate_only, source) else {
             return Ok(None);
         };
-        // The scan itself has the order of a single term, if there is no `WHERE`.
         let mut one_term = ordered_cap.is_none_or(|(_, terms, _)| terms.len() < 2);
-        if where_expr.is_none() && one_term && offset == 0 {
+        let is_plain = where_expr.is_none() && one_term && offset == 0;
+        if is_plain && ordered_cap.is_none() {
             return Ok(None);
         }
         let schema = ft.schema.as_ref().map(|n| n.name.as_str());
@@ -3422,15 +3422,30 @@ impl<'a> QueryExec<'a> {
         let Some(tmeta) = self.catalog.get_table_arc(schema, &ft.name.name)? else {
             return Ok(None);
         };
+        // The scan itself has the order of a single term then.
+        if is_plain && tmeta.has_rowid {
+            return Ok(None);
+        }
+        let pk = self.key_of_table(schema, &tmeta)?;
         let alias = ft.alias.as_ref().unwrap_or(&ft.name).name.as_str();
         Self::validate_table_indexed_by(&tmeta, ft.indexed_by.as_ref(), where_expr, alias)?;
         // An index may have the order of several terms.
         let whole_order = ordered_cap
             .filter(|_| !ft.not_indexed && ft.indexed_by.is_none())
-            .and_then(|(core, terms, _)| self.index_with_order(core, terms, &tmeta, alias));
+            .and_then(|(core, terms, _)| {
+                self.index_with_order(core, terms, &tmeta, pk.as_ref(), alias)
+            });
         one_term |= whole_order.is_some();
         if where_expr.is_none() && one_term {
-            let rel = self.scan_from_offset(ft, &tmeta, needed_col_names, row_cap, ordered_cap, offset)?;
+            let rel = self.scan_from_offset(
+                ft,
+                &tmeta,
+                pk.as_ref(),
+                needed_col_names,
+                row_cap,
+                ordered_cap,
+                offset,
+            )?;
             return Ok(rel.map(|rel| (rel, offset)));
         }
         let needed = Self::needed_column_indices(&tmeta, needed_col_names);
@@ -3460,7 +3475,9 @@ impl<'a> QueryExec<'a> {
                     .clone()
                     .filter(|_| matches!(hint, TableScanHint::FullScan));
                 if let Some(hint) =
-                    by_index.or_else(|| ordered::hint_in_order(&tmeta, &hint, &first.order))
+                    by_index.or_else(|| {
+                        ordered::hint_in_order(&tmeta, pk.as_ref(), &hint, &first.order)
+                    })
                 {
                     budget = ordered::walk_budget(&hint, rows());
                     let by_index = matches!(hint, TableScanHint::IndexOrder { .. });
@@ -3469,7 +3486,7 @@ impl<'a> QueryExec<'a> {
                 // If the lookup finds many rows, the first ones can be found sooner in order.
                 let own_order = self.order_of_lookup(&tmeta, &hint, &first.order)?;
                 let all = TableScanHint::FullScan;
-                let walk = ordered::hint_in_order(&tmeta, &all, &first.order)?;
+                let walk = ordered::hint_in_order(&tmeta, None, &all, &first.order)?;
                 let counted = self.catalog.count_hinted_rows(schema, name, &hint, meter);
                 let found = counted.ok()??;
                 budget = ordered::walk_budget_instead(&walk, found, rows()?, first.cap);
@@ -3482,7 +3499,8 @@ impl<'a> QueryExec<'a> {
             });
         let mut settled = false;
         if let (Some((first, walk)), Some((core, terms, _))) = (&mut first, ordered_cap) {
-            settled = terms.len() > 1 && self.walk_has_order(core, terms, &tmeta, alias, walk);
+            settled = terms.len() > 1
+                && self.walk_has_order(core, terms, &tmeta, pk.as_ref(), alias, walk);
             first.exact |= settled;
         }
         // For the walk of a whole index, which may be given up: how it orders equal keys.
@@ -3609,18 +3627,32 @@ impl<'a> QueryExec<'a> {
         Ok(Some((rel, left_out)))
     }
 
+    /// The primary key of a table without rowids.
+    fn key_of_table(
+        &self,
+        schema: Option<&str>,
+        tmeta: &crate::catalog::TableMeta,
+    ) -> SqlResult<Option<crate::IndexMeta>> {
+        if tmeta.has_rowid {
+            return Ok(None);
+        }
+        self.catalog.get_without_rowid_pk(schema, &tmeta.name)
+    }
+
     /// The rows of a table after the first `offset`, up to number `cap`, in table order or in the
     /// order of one `ORDER BY` term. `None` if they would have to be sorted.
+    #[allow(clippy::too_many_arguments)]
     fn scan_from_offset(
         &self,
         ft: &xdb_parser::FromTable,
         tmeta: &crate::catalog::TableMeta,
+        pk: Option<&crate::IndexMeta>,
         needed_col_names: Option<&[&str]>,
         row_cap: Option<usize>,
         ordered_cap: Option<(&SelectCore, &[OrderingTerm], usize)>,
         offset: usize,
     ) -> SqlResult<Option<Relation>> {
-        if !tmeta.has_rowid || ft.indexed_by.is_some() {
+        if ft.indexed_by.is_some() || !tmeta.has_rowid && pk.is_none() {
             return Ok(None);
         }
         let alias = ft.alias.as_ref().unwrap_or(&ft.name).name.as_str();
@@ -3630,15 +3662,41 @@ impl<'a> QueryExec<'a> {
             desc,
         };
         let (cap, hint, order) = match (row_cap, ordered_cap) {
-            (Some(cap), None) => (cap, TableScanHint::FullScan, by_rowid(false)),
+            (Some(cap), None) => {
+                let order = match pk {
+                    Some(pk) => RowOrder {
+                        column: pk.key_columns[0],
+                        collation: &pk.key_collations[0],
+                        desc: pk.key_desc[0],
+                    },
+                    None => by_rowid(false),
+                };
+                (cap, TableScanHint::FullScan, order)
+            }
             (None, Some((core, terms, cap))) if terms.len() > 1 => {
-                let Some(hint) = self.index_with_order(core, terms, tmeta, alias) else {
+                let Some(hint) = self.index_with_order(core, terms, tmeta, pk, alias) else {
                     return Ok(None);
                 };
                 let Some((order, _)) = self.order_by_column(core, &terms[..1], tmeta, alias) else {
                     return Ok(None);
                 };
                 (cap, hint, order)
+            }
+            (None, Some((core, terms, cap))) if pk.is_some() => {
+                let found = self
+                    .first_rows_of_table(core, terms, cap, tmeta, alias)
+                    .and_then(|first| {
+                        let all = TableScanHint::FullScan;
+                        let hint = ordered::hint_in_order(tmeta, pk, &all, &first.order)?;
+                        Some((cap, hint, first.order))
+                    });
+                match found {
+                    Some((_, TableScanHint::IndexOrder { .. }, _)) if ft.not_indexed => {
+                        return Ok(None);
+                    }
+                    Some(found) => found,
+                    None => return Ok(None),
+                }
             }
             (None, Some((core, terms, cap))) => {
                 // The same index as without an `OFFSET`: rows with equal keys have to come in the

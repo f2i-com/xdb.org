@@ -79,7 +79,8 @@ pub(crate) fn sorted_descending(
 ) -> Option<bool> {
     // After the last key column comes the rowid, always ascending.
     let Some(col) = index.columns[..index.key_count].get(n) else {
-        let by_rowid = order.column.is_none() || order.column == table.ipk_column;
+        let by_rowid = !table.without_rowid
+            && (order.column.is_none() || order.column == table.ipk_column);
         return (by_rowid && n > 0).then_some(false);
     };
     let sorted_by = usize::try_from(col.cid).ok();
@@ -304,11 +305,8 @@ impl SqliteSqlCatalog<'_> {
         let n = prefix.len();
         let has_range = !matches!(hint, TableScanHint::IndexEq { .. });
         // The rowid comes after the last key column.
-        let after_key = usize::from(has_range && n > 0);
-        if info.without_rowid_primary_key
-            || info.partial
-            || n + usize::from(has_range) > info.key_count + after_key
-        {
+        let after_key = usize::from(has_range && n > 0 && !index.table().without_rowid);
+        if info.partial || n + usize::from(has_range) > info.key_count + after_key {
             return Ok(None);
         }
         let Ok(key_info) = index.key_info(Some(&self.options.collations)) else {

@@ -12179,3 +12179,191 @@ fn a_key_with_a_repeated_column_matches_sqlite() {
     ];
     check(&setup, &cases, Some(r#"SELECT * FROM d ORDER BY a"#));
 }
+
+/// The first rows by the primary key, or by another index, of a table without rowids.
+#[test]
+fn first_rows_of_without_rowid_tables_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE m(room INT, ts INT, who TEXT, body, PRIMARY KEY(room, ts)) WITHOUT ROWID"#,
+        r#"CREATE INDEX m_who ON m(who, ts)"#,
+        r#"CREATE INDEX m_body ON m(body)"#,
+        r#"INSERT INTO m VALUES(1, 1, 'ann', 5), (1, 4, 'bob', NULL), (1, 9, 'ann', 3), (2, 2, 'cy', 5), (2, 7, 'ann', NULL), (3, 3, NULL, 8), (4, 5, 'bob', 1), (4, 6, 'cy', 3)"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT * FROM m WHERE room = 1 ORDER BY ts DESC LIMIT 2"#,
+            r#"1,9,'ann',3; 1,4,'bob',NULL"#,
+        ),
+        (
+            r#"SELECT * FROM m WHERE room = 1 AND ts < 9 ORDER BY ts DESC LIMIT 1"#,
+            r#"1,4,'bob',NULL"#,
+        ),
+        (
+            r#"SELECT ts FROM m WHERE room = 1 ORDER BY ts LIMIT 2 OFFSET 1"#,
+            r#"4; 9"#,
+        ),
+        (
+            r#"SELECT room, ts FROM m ORDER BY room DESC, ts DESC LIMIT 3"#,
+            r#"4,6; 4,5; 3,3"#,
+        ),
+        (
+            r#"SELECT room, ts FROM m ORDER BY room, ts LIMIT 3 OFFSET 2"#,
+            r#"1,9; 2,2; 2,7"#,
+        ),
+        (
+            r#"SELECT room, ts FROM m ORDER BY room, ts DESC LIMIT 4"#,
+            r#"1,9; 1,4; 1,1; 2,7"#,
+        ),
+        (
+            r#"SELECT room, ts FROM m WHERE who <> 'ann' ORDER BY room DESC, ts LIMIT 3"#,
+            r#"4,5; 4,6; 2,2"#,
+        ),
+        (
+            r#"SELECT ts FROM m WHERE who = 'ann' ORDER BY ts DESC LIMIT 2"#,
+            r#"9; 7"#,
+        ),
+        (
+            r#"SELECT body, room FROM m ORDER BY body, room, ts LIMIT 4"#,
+            r#"NULL,1; NULL,2; 1,4; 3,1"#,
+        ),
+        (
+            r#"SELECT body, room FROM m ORDER BY body DESC, room, ts LIMIT 4 OFFSET 1"#,
+            r#"5,1; 5,2; 3,1; 3,4"#,
+        ),
+        (
+            r#"SELECT a.room, a.ts, b.ts FROM m a JOIN m b ON b.room = a.room AND b.ts > a.ts ORDER BY a.room DESC, a.ts, b.ts LIMIT 3"#,
+            r#"4,5,6; 2,2,7; 1,1,4"#,
+        ),
+        (
+            r#"SELECT x.room, (SELECT ts FROM m WHERE m.room = x.room ORDER BY ts DESC LIMIT 1) FROM (SELECT 1 AS room UNION SELECT 4 UNION SELECT 9) x ORDER BY 1"#,
+            r#"1,9; 4,6; 9,NULL"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
+/// An index has the lowest and highest values, also of the rows that `WHERE` selects.
+#[test]
+fn lowest_and_highest_values_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE m(room INT, ts INT, who TEXT, body, PRIMARY KEY(room, ts))"#,
+        r#"CREATE INDEX m_who ON m(who, ts)"#,
+        r#"CREATE INDEX m_body ON m(body)"#,
+        r#"INSERT INTO m VALUES(1, 1, 'ann', 5), (1, 4, 'bob', NULL), (1, 9, 'ann', 3), (2, 2, 'cy', 5), (2, 7, 'ann', NULL), (3, 3, NULL, 8), (4, 5, 'bob', 1), (4, 6, 'cy', 3)"#,
+    ];
+    let cases = [
+        (r#"SELECT max(ts) FROM m WHERE room = 1"#, r#"9"#),
+        (
+            r#"SELECT min(ts), who FROM m WHERE room = 1 AND ts > 1"#,
+            r#"4,'bob'"#,
+        ),
+        (
+            r#"SELECT max(ts), who, body FROM m WHERE room = 2"#,
+            r#"7,'ann',NULL"#,
+        ),
+        (r#"SELECT max(ts) FROM m WHERE room = 9"#, r#"NULL"#),
+        (
+            r#"SELECT max(ts), who FROM m WHERE room = 9"#,
+            r#"NULL,NULL"#,
+        ),
+        (
+            r#"SELECT max(ts) FROM m WHERE who = 'ann' AND body IS NOT NULL"#,
+            r#"9"#,
+        ),
+        (r#"SELECT min(body) FROM m"#, r#"1"#),
+        (
+            r#"SELECT max(body), room FROM m WHERE room < 3 AND ts > 2 AND body < 5"#,
+            r#"3,1"#,
+        ),
+        (
+            r#"SELECT min(body), count(*) FROM m WHERE room = 1"#,
+            r#"3,3"#,
+        ),
+        (r#"SELECT max(who) FROM m WHERE body > 100"#, r#"NULL"#),
+        (
+            r#"SELECT max(ts) + 1 FROM m WHERE room = 1 HAVING max(ts) > 20"#,
+            r#""#,
+        ),
+        (r#"SELECT max(room), max(ts) FROM m"#, r#"4,9"#),
+        (r#"SELECT max(room) FROM m WHERE ts < 5"#, r#"3"#),
+        (r#"SELECT count(*) FROM m WHERE room = 1"#, r#"3"#),
+        (
+            r#"SELECT count(*) FROM m WHERE room = 1 AND ts >= 4"#,
+            r#"2"#,
+        ),
+        (r#"SELECT count(*) FROM m WHERE room > 1"#, r#"5"#),
+        (r#"SELECT DISTINCT room FROM m"#, r#"1; 2; 3; 4"#),
+        (
+            r#"SELECT count(DISTINCT room), count(DISTINCT who) FROM m"#,
+            r#"4,3"#,
+        ),
+        (
+            r#"SELECT room, count(*) FROM m GROUP BY room"#,
+            r#"1,3; 2,2; 3,1; 4,2"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
+/// As above, for a table without rowids.
+#[test]
+fn lowest_and_highest_keys_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE m(room INT, ts INT, who TEXT, body, PRIMARY KEY(room, ts)) WITHOUT ROWID"#,
+        r#"CREATE INDEX m_who ON m(who, ts)"#,
+        r#"CREATE INDEX m_body ON m(body)"#,
+        r#"INSERT INTO m VALUES(1, 1, 'ann', 5), (1, 4, 'bob', NULL), (1, 9, 'ann', 3), (2, 2, 'cy', 5), (2, 7, 'ann', NULL), (3, 3, NULL, 8), (4, 5, 'bob', 1), (4, 6, 'cy', 3)"#,
+    ];
+    let cases = [
+        (r#"SELECT max(ts) FROM m WHERE room = 1"#, r#"9"#),
+        (
+            r#"SELECT min(ts), who FROM m WHERE room = 1 AND ts > 1"#,
+            r#"4,'bob'"#,
+        ),
+        (
+            r#"SELECT max(ts), who, body FROM m WHERE room = 2"#,
+            r#"7,'ann',NULL"#,
+        ),
+        (r#"SELECT max(ts) FROM m WHERE room = 9"#, r#"NULL"#),
+        (
+            r#"SELECT max(ts), who FROM m WHERE room = 9"#,
+            r#"NULL,NULL"#,
+        ),
+        (
+            r#"SELECT max(ts) FROM m WHERE who = 'ann' AND body IS NOT NULL"#,
+            r#"9"#,
+        ),
+        (r#"SELECT min(body) FROM m"#, r#"1"#),
+        (
+            r#"SELECT max(body), room FROM m WHERE room < 3 AND ts > 2 AND body < 5"#,
+            r#"3,1"#,
+        ),
+        (
+            r#"SELECT min(body), count(*) FROM m WHERE room = 1"#,
+            r#"3,3"#,
+        ),
+        (r#"SELECT max(who) FROM m WHERE body > 100"#, r#"NULL"#),
+        (
+            r#"SELECT max(ts) + 1 FROM m WHERE room = 1 HAVING max(ts) > 20"#,
+            r#""#,
+        ),
+        (r#"SELECT max(room), max(ts) FROM m"#, r#"4,9"#),
+        (r#"SELECT max(room) FROM m WHERE ts < 5"#, r#"3"#),
+        (r#"SELECT count(*) FROM m WHERE room = 1"#, r#"3"#),
+        (
+            r#"SELECT count(*) FROM m WHERE room = 1 AND ts >= 4"#,
+            r#"2"#,
+        ),
+        (r#"SELECT count(*) FROM m WHERE room > 1"#, r#"5"#),
+        (r#"SELECT DISTINCT room FROM m"#, r#"1; 2; 3; 4"#),
+        (
+            r#"SELECT count(DISTINCT room), count(DISTINCT who) FROM m"#,
+            r#"4,3"#,
+        ),
+        (
+            r#"SELECT room, count(*) FROM m GROUP BY room"#,
+            r#"1,3; 2,2; 3,1; 4,2"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}

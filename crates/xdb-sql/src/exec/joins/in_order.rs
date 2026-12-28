@@ -227,7 +227,7 @@ impl JoinRun<'_, '_, '_, '_> {
             return Ok(None);
         }
         let own = self.constant_hint(driver);
-        let own_in_order = hint_in_order(&t.tmeta, &own, order);
+        let own_in_order = hint_in_order(&t.tmeta, t.pk.as_ref(), &own, order);
         let selective = hint_rank(&own) == 0;
         if selective && own_in_order.is_none() {
             return Ok(None);
@@ -245,7 +245,7 @@ impl JoinRun<'_, '_, '_, '_> {
             }
         }
         if let Some((narrowed, _)) = self.narrowing_hint(driver) {
-            return Ok(hint_in_order(&t.tmeta, &narrowed, order)
+            return Ok(hint_in_order(&t.tmeta, t.pk.as_ref(), &narrowed, order)
                 .or(own_in_order.filter(|_| selective)));
         }
         let narrows_another = |l: usize| self.scanned & bit(l) == 0 && self.narrowing_hint(l).is_some();

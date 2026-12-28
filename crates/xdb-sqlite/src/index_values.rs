@@ -26,14 +26,15 @@ impl SqliteSqlCatalog<'_> {
         };
         let info = index.info();
         let rowid_place = info.key_count;
-        if info.without_rowid_primary_key || info.partial || rowid_place == 0 {
+        if info.partial || rowid_place == 0 {
             return Ok(None);
         }
         let Ok(key_info) = index.key_info(Some(&self.options.collations)) else {
             return Ok(None);
         };
         let mut entries = index.cursor().map_err(map_sqlite_err)?;
-        if entries.width() != rowid_place + 1 {
+        let has_rowid = !index.table().without_rowid;
+        if has_rowid && entries.width() != rowid_place + 1 {
             return Ok(None);
         }
 
@@ -45,11 +46,13 @@ impl SqliteSqlCatalog<'_> {
                 return Ok(None);
             }
             let value = entries.value(0).map_err(map_sqlite_err)?;
-            let rowid = entries.value(rowid_place).map_err(map_sqlite_err)?;
-            let Some(first_rowid) = rowid.as_i64() else {
-                return Err(map_sqlite_err(SqliteError::corrupt(
-                    "index entry without a rowid",
-                )));
+            let first_rowid = if has_rowid {
+                let rowid = entries.value(rowid_place).map_err(map_sqlite_err)?;
+                rowid.as_i64().ok_or_else(|| {
+                    map_sqlite_err(SqliteError::corrupt("index entry without a rowid"))
+                })?
+            } else {
+                found.len() as i64
             };
             // Entries that start with the key count as less than it.
             let start = std::slice::from_ref(&value);
