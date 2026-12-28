@@ -12367,3 +12367,79 @@ fn lowest_and_highest_keys_match_sqlite() {
     ];
     check(&setup, &cases, None);
 }
+
+/// A join with a `LIMIT` reads only as much as it needs, and still has the rows that come first
+/// without one: pages do not overlap.
+#[test]
+fn joins_with_a_limit_stop_early() {
+    let meter = Arc::new(BudgetMeter::new(ResourceLimits::default()));
+    let mut conn = SqliteConnection::open_in_memory(ConnectionOptions {
+        meter: Some(meter.clone()),
+        ..ConnectionOptions::default()
+    })
+    .unwrap();
+    for sql in [
+        "CREATE TABLE p(id INTEGER PRIMARY KEY, uid INT, at INT, js TEXT)",
+        "CREATE TABLE u(id INTEGER PRIMARY KEY, name TEXT, role TEXT)",
+        "CREATE TABLE l(pid INT, uid INT, PRIMARY KEY(pid, uid)) WITHOUT ROWID",
+        "CREATE INDEX p_uid ON p(uid)",
+        "CREATE INDEX p_at ON p(at)",
+        "INSERT INTO u WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500) \
+         SELECT i, 'user ' || i, CASE i % 4 WHEN 0 THEN 'admin' ELSE 'user' END FROM n",
+        "INSERT INTO p WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000) \
+         SELECT i, i * 7 % 500 + 1, i * 37 % 4999, CASE i WHEN 4000 THEN 'x' ELSE '{\"k\":1}' END FROM n",
+        "INSERT INTO l SELECT id * 3 % 5000, id % 500 + 1 FROM p WHERE true ON CONFLICT DO NOTHING",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    for (sql, all) in [
+        ("SELECT p.id, u.name FROM p JOIN u ON u.id = p.uid", 5000),
+        ("SELECT * FROM p JOIN u ON u.id = p.uid WHERE u.role = 'admin'", 1250),
+        ("SELECT p.id, upper(u.name) FROM p, u WHERE u.id = p.uid AND p.at > 100", 4898),
+        ("SELECT p.id, l.uid, u.name FROM p LEFT JOIN l ON l.pid = p.id JOIN u ON u.id = p.uid", 5000),
+        ("SELECT l.pid, p.at FROM l JOIN p ON p.id = l.pid", 4999),
+        ("SELECT p.id, u.id FROM p JOIN u ON u.id = p.uid WHERE EXISTS (SELECT 1 FROM l WHERE l.pid = p.id)", 4999),
+        ("SELECT * FROM (SELECT p.id, u.name FROM p JOIN u ON u.id = p.uid)", 5000),
+        ("SELECT p.id FROM p JOIN u ON u.id = p.uid WHERE json_extract(p.js, '$.k') = 1 AND p.id < 4000", 3999),
+    ] {
+        let rows = conn.execute(sql).unwrap().rows;
+        assert_eq!(rows.len(), all, "{sql}");
+        for (limit, offset) in [(0, 0), (1, 0), (10, 0), (10, 10), (10, 95), (200, 3), (3, 4999)] {
+            let before = meter.usage().steps;
+            let page = conn.execute(&format!("{sql} LIMIT {limit} OFFSET {offset}"));
+            let steps = meter.usage().steps - before;
+            let expected: Vec<_> = rows.iter().skip(offset).take(limit).collect();
+            let (page, expected) = (format!("{:?}", page.unwrap().rows), format!("{expected:?}"));
+            assert_eq!(page, expected, "{sql} {limit} {offset}");
+            if limit + offset <= 20 {
+                assert!(steps < 3000, "{steps} steps for {sql} {limit} {offset}");
+            }
+        }
+    }
+    // Few rows match, if any: it is found out in time that a walk does not get far.
+    for (sql, all) in [
+        (
+            "SELECT p.id FROM p JOIN u ON u.id = p.uid WHERE u.name = 'user 77' LIMIT 3",
+            3,
+        ),
+        (
+            "SELECT p.id FROM p JOIN u ON u.id = p.uid WHERE u.name = 'nobody' LIMIT 1",
+            0,
+        ),
+        (
+            "SELECT p.id FROM p JOIN u ON u.id = p.uid WHERE p.at > 4990 AND u.id > 9 LIMIT 100",
+            8,
+        ),
+    ] {
+        let before = meter.usage().steps;
+        assert_eq!(conn.execute(sql).unwrap().rows.len(), all, "{sql}");
+        let steps = meter.usage().steps - before;
+        assert!(steps < 12_000, "{steps} steps for {sql}");
+    }
+    // A condition fails for a row that the whole join leaves out.
+    conn.execute("CREATE TABLE none(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    let sql =
+        "SELECT 1 FROM p JOIN none ON none.id = p.id WHERE json_extract(p.js, '$.k') = 2 LIMIT 1";
+    assert!(conn.execute(sql).unwrap().rows.is_empty());
+}

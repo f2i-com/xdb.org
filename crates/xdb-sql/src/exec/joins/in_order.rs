@@ -1,6 +1,7 @@
-//! Joins that stop early: `ORDER BY` a column of one table, with a `LIMIT`.
+//! Joins that stop early: `ORDER BY` a column of one table, with a `LIMIT`, or just a `LIMIT`.
 //!
-//! That table, the driver, is read in order, a batch at a time. Each batch is joined to the other
+//! That table, the driver, is read in order, a batch at a time. Without `ORDER BY` it is the first
+//! one, in the order that it has in every other join. Each batch is joined to the other
 //! tables, which are looked up by the values in the batch where an index allows it, until there
 //! are enough rows. The result has the rows that come first; the caller still sorts them.
 //!
@@ -8,13 +9,24 @@
 //! that `ORDER BY` leaves equal in the order the walk would have given them ([`TieOrder`]): for
 //! another `OFFSET` the same query may not give up, and pages must not overlap.
 
-use super::super::ordered::{hint_in_order, is_rowid, ties_reversed, walk_budget, FirstRows};
+use super::super::ordered::{
+    hint_in_order, is_rowid, ties_reversed, walk_budget, walk_budget_instead, FirstRows,
+};
 use super::*;
 
 /// Rows a lookup by constants may find in a table for that table to be read before the driver.
 pub(super) const FEW_ROWS: usize = 64;
+/// Without `ORDER BY`, a walk may take one row of the driver for this many rows of all tables, or
+/// this many rows, before everything is joined.
+const ROWS_PER_WALKED_ROW: u64 = 16;
+const MIN_WALK: u64 = 64;
 /// How much larger each batch is than the one before.
 const BATCH_GROWTH: usize = 4;
+
+/// How many rows of the driver a walk without `ORDER BY` may take, of tables with this many rows.
+pub(in crate::exec) fn rows_to_walk(rows_of: impl Iterator<Item = u64>) -> u64 {
+    (rows_of.fold(0, u64::saturating_add) / ROWS_PER_WALKED_ROW).max(MIN_WALK)
+}
 
 /// Rows that `ORDER BY` leaves equal come in the order of the rowids of one table, and then as
 /// nested loops in `FROM` order would find them.
@@ -39,11 +51,13 @@ struct BatchPlan {
 impl JoinRun<'_, '_, '_, '_> {
     /// The joined rows that come first in the order of column `key` of the join, with all of
     /// `WHERE` applied. `None`, leaving every other way open, if no table can be read in that
-    /// order or if joining everything looks cheaper.
+    /// order or if joining everything looks cheaper. With `any_order`, that order is the one of
+    /// the first table, and the rows are those that come first in `FROM` order.
     pub(super) fn join_in_order(
         &mut self,
         key: usize,
         first: &FirstRows<'_>,
+        any_order: bool,
     ) -> SqlResult<Option<Vec<Vec<SqlValue>>>> {
         let n = self.leaf_count();
         let driver = self.scope.leaf_of[key];
@@ -54,14 +68,13 @@ impl JoinRun<'_, '_, '_, '_> {
         if first.cap == 0 {
             return Ok(Some(Vec::new()));
         }
-        let Some(hint) = self.driver_hint(driver, &first.order)? else {
+        let Some((hint, mut budget)) = self.driver_hint(driver, first, any_order)? else {
             return Ok(None);
         };
         let tables = self.tables;
         let Some(t) = &tables[driver] else {
             return Ok(None);
         };
-        let mut budget = walk_budget(&hint, t.estimated_rows);
         // The rows of an index with more columns come in their order. Those with equal keys are
         // all read then, and put in rowid order.
         let mut by_group = false;
@@ -106,6 +119,8 @@ impl JoinRun<'_, '_, '_, '_> {
         let exec = self.exec;
         let mut out: Vec<Vec<SqlValue>> = Vec::new();
         let mut batch = first.cap;
+        // How many rows of the driver were joined.
+        let mut joined = 0usize;
         let mut tuple = vec![NULL_ROW; n];
         let mut rowids: Vec<Option<i64>> = Vec::new();
         let mut gave_up = false;
@@ -127,7 +142,11 @@ impl JoinRun<'_, '_, '_, '_> {
                     }
                 }
                 if budget == 0 {
-                    gave_up = true;
+                    // The rows read so far may do.
+                    if first.exact && !self.rows[driver].is_empty() {
+                        self.join_batch(&mut plan, first, &mut out)?;
+                    }
+                    gave_up = !first.exact || out.len() < first.cap;
                     return Ok(false);
                 }
                 let full = by_group
@@ -158,14 +177,22 @@ impl JoinRun<'_, '_, '_, '_> {
                 }
                 if !by_group && self.rows[driver].len() >= batch {
                     rowids.clear();
+                    joined += self.rows[driver].len();
                     self.join_batch(&mut plan, first, &mut out)?;
                     batch = batch.saturating_mul(BATCH_GROWTH);
+                    if first.exact && !out.is_empty() {
+                        // About as many as it takes if the next ones match as often.
+                        let missing = first.cap.saturating_sub(out.len());
+                        let expected = missing.saturating_mul(joined) / out.len();
+                        batch = batch.min((expected + expected / 4).max(FEW_ROWS));
+                    }
                 }
                 Ok(true)
             },
         )?;
         if walked && !gave_up {
-            if !self.rows[driver].is_empty() {
+            let is_done = first.exact && out.len() >= first.cap;
+            if !self.rows[driver].is_empty() && !is_done {
                 if by_group {
                     self.sort_group_rows(driver, &mut rowids);
                 }
@@ -212,13 +239,16 @@ impl JoinRun<'_, '_, '_, '_> {
         *tuples = sorted.concat();
     }
 
-    /// How to read `driver` in the given order, or `None` if that is not possible or if the
-    /// other tables narrow it down to a few lookups. Reads the tables that decide this.
+    /// How to read `driver` in the given order, and how many of its rows at most, or `None` if
+    /// that is not possible or if the other tables narrow it down to a few lookups. Reads the
+    /// tables that decide this.
     fn driver_hint(
         &mut self,
         driver: usize,
-        order: &RowOrder<'_>,
-    ) -> SqlResult<Option<TableScanHint>> {
+        first: &FirstRows<'_>,
+        any_order: bool,
+    ) -> SqlResult<Option<(TableScanHint, u64)>> {
+        let order = &first.order;
         let tables = self.tables;
         let Some(t) = &tables[driver] else {
             return Ok(None);
@@ -227,7 +257,14 @@ impl JoinRun<'_, '_, '_, '_> {
             return Ok(None);
         }
         let own = self.constant_hint(driver);
-        let own_in_order = hint_in_order(&t.tmeta, t.pk.as_ref(), &own, order);
+        let in_order = |hint: &TableScanHint| {
+            let found = hint_in_order(&t.tmeta, t.pk.as_ref(), hint, order)?;
+            // The order of other indexes of a table without rowids can differ between equal keys.
+            let has_table_order =
+                t.tmeta.has_rowid || matches!(found, TableScanHint::FullScan);
+            (!any_order || has_table_order).then_some(found)
+        };
+        let own_in_order = in_order(&own);
         let selective = hint_rank(&own) == 0;
         if selective && own_in_order.is_none() {
             return Ok(None);
@@ -245,14 +282,73 @@ impl JoinRun<'_, '_, '_, '_> {
             }
         }
         if let Some((narrowed, _)) = self.narrowing_hint(driver) {
-            return Ok(hint_in_order(&t.tmeta, t.pk.as_ref(), &narrowed, order)
-                .or(own_in_order.filter(|_| selective)));
+            let hint = in_order(&narrowed).or(own_in_order.filter(|_| selective));
+            return Ok(hint.map(|hint| {
+                let budget = walk_budget(&hint, t.estimated_rows);
+                (hint, budget)
+            }));
         }
         let narrows_another = |l: usize| self.scanned & bit(l) == 0 && self.narrowing_hint(l).is_some();
         if !selective && (0..self.leaf_count()).any(narrows_another) {
             return Ok(None);
         }
-        Ok(own_in_order)
+        let Some(hint) = own_in_order else {
+            return self.walk_instead(driver, &own, first, any_order);
+        };
+        let budget = if any_order && !selective {
+            let all = self.tables.iter().flatten().filter_map(|t| t.estimated_rows);
+            let budget = rows_to_walk(all);
+            // The rows that conditions leave of another table may all be joined to later ones, or
+            // there may be none.
+            let is_picky =
+                |&l: &usize| l != driver && !self.parts[l].left_join && self.has_prefilter(l);
+            let picky: Vec<usize> = (0..self.leaf_count()).filter(is_picky).collect();
+            if !picky.is_empty() && self.conjs.iter().any(|c| c.waits && !c.done) {
+                return Ok(None);
+            }
+            // They may also lead to those of the driver.
+            let has_lookup = |&l: &usize| {
+                let joined = self.joined_columns(driver, l);
+                joined.iter().any(|j| is_rowid(&t.tmeta, Some(j.column)))
+                    || !self.key_lookups(driver, &joined).is_empty()
+            };
+            if picky.iter().any(has_lookup) {
+                (budget / 4).max(MIN_WALK)
+            } else {
+                budget
+            }
+        } else {
+            walk_budget(&hint, t.estimated_rows)
+        };
+        Ok(Some((hint, budget)))
+    }
+
+    /// A walk of the whole table `driver` instead of `lookup`, which finds rows in another order
+    /// than that of the table, if it finds so many that some of the first ones will do.
+    fn walk_instead(
+        &self,
+        driver: usize,
+        lookup: &TableScanHint,
+        first: &FirstRows<'_>,
+        any_order: bool,
+    ) -> SqlResult<Option<(TableScanHint, u64)>> {
+        let Some(t) = self.tables[driver].as_ref().filter(|t| t.tmeta.has_rowid) else {
+            return Ok(None);
+        };
+        let (true, Some(all)) = (any_order, t.estimated_rows) else {
+            return Ok(None);
+        };
+        let found = self.exec.catalog.count_hinted_rows(
+            t.ft.schema.as_ref().map(|s| s.name.as_str()),
+            &t.ft.name.name,
+            lookup,
+            self.exec.options.meter.as_deref(),
+        )?;
+        let walk = TableScanHint::FullScan;
+        Ok(found
+            .map(|found| walk_budget_instead(&walk, found, all, first.cap))
+            .filter(|&budget| budget > 0)
+            .map(|budget| (walk, budget)))
     }
 
     /// Does a lookup by constants find only a few rows?

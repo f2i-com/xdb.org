@@ -50,6 +50,7 @@ use xdb_parser::{expr_children, ColumnRef, FromTable, JoinOperator, Name};
 mod in_order;
 mod nested;
 
+pub(super) use in_order::rows_to_walk;
 pub(super) use nested::{NestedJoin, NestedLookups};
 
 /// Tuple slot of a table that a `LEFT JOIN` null-extended.
@@ -280,6 +281,10 @@ struct Early {
     failing: Vec<usize>,
     /// The next one.
     failed: Cell<Option<usize>>,
+    /// The join stops at a `LIMIT`, and so may look at rows that the whole join leaves out.
+    stops: Cell<bool>,
+    /// That failed.
+    joins_all: bool,
 }
 
 struct ExprFacts {
@@ -1805,8 +1810,13 @@ impl QueryExec<'_> {
         let mut early = Early::default();
         loop {
             let result = plan(Some(&early));
-            match early.failed.take() {
-                Some(failed) if result.is_err() => early.failing.push(failed),
+            let stops = early.stops.take();
+            match (&result, early.failed.take()) {
+                (Err(_), Some(failed)) => early.failing.push(failed),
+                (Err(e), None) if stops && !matches!(e, SqlError::ResourceLimit(_)) => {
+                    early.joins_all = true;
+                    early.failing.clear();
+                }
                 _ => return result,
             }
         }
@@ -2026,7 +2036,13 @@ impl QueryExec<'_> {
         simplify_left_joins(&scope, &mut parts, &conjs);
 
         let first_rows = ordered_cap
-            .and_then(|(core, terms, cap)| self.first_rows_of_join(core, terms, cap, &scope, &tables));
+            .and_then(|(core, terms, cap)| self.first_rows_of_join(core, terms, cap, &scope, &tables))
+            .or_else(|| {
+                let early = early.filter(|early| !early.joins_all)?;
+                let first = self.first_rows_in_from_order(row_cap?, &tables)?;
+                early.stops.set(true);
+                Some(first)
+            });
         let mut joined = None;
         let (out_rows, where_enforced) = {
             let mut run = JoinRun {
@@ -2046,7 +2062,7 @@ impl QueryExec<'_> {
                 ties: None,
             };
             let rows_in_order = match &first_rows {
-                Some((key, first)) => run.join_in_order(*key, first)?,
+                Some((key, first)) => run.join_in_order(*key, first, ordered_cap.is_none())?,
                 None => None,
             };
             if let Some(rows) = rows_in_order {
@@ -2152,6 +2168,35 @@ impl QueryExec<'_> {
             exact: rest.is_empty(),
         };
         Some((key, first))
+    }
+
+    /// The first `cap` rows of the join in the order it has without `ORDER BY`: that of the first
+    /// table. Returns the first column too.
+    fn first_rows_in_from_order<'t>(
+        &'t self,
+        cap: usize,
+        tables: &'t [Option<TableLeaf<'_>>],
+    ) -> Option<(usize, FirstRows<'t>)> {
+        let table = tables[0].as_ref()?;
+        let order = match &table.pk {
+            Some(pk) => RowOrder {
+                column: pk.key_columns[0],
+                collation: &pk.key_collations[0],
+                desc: pk.key_desc[0],
+            },
+            None => RowOrder {
+                column: None,
+                collation: "BINARY",
+                desc: false,
+            },
+        };
+        let first = FirstRows {
+            collation: self.options.collations.find("BINARY")?,
+            order,
+            cap,
+            exact: true,
+        };
+        Some((0, first))
     }
 
     /// Metadata of a base table; `None` if the name is a CTE, view or table-valued function.

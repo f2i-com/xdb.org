@@ -1029,6 +1029,8 @@ impl<'a> QueryExec<'a> {
                 core,
                 table_needed_names.as_deref(),
                 &env,
+                outer_limit,
+                reader_cap,
             )? {
                 return Ok(res);
             }
@@ -2651,6 +2653,8 @@ impl<'a> QueryExec<'a> {
         core: &SelectCore,
         table_needed_names: Option<&[&str]>,
         env: &EvalEnv<'_>,
+        limit: Option<&LimitClause>,
+        reader_cap: Option<usize>,
     ) -> SqlResult<Option<SelectCoreResult>> {
         if core.group_by.is_some()
             || core.group_by_all
@@ -2697,6 +2701,14 @@ impl<'a> QueryExec<'a> {
         if Self::synth_rowid_referenced(&lmeta, table_needed_names)
             || Self::synth_rowid_referenced(&rmeta, table_needed_names)
         {
+            return Ok(None);
+        }
+        // The join planner stops early if only a few rows are wanted.
+        let cap = self.source_row_cap(core, limit, reader_cap, &[], env);
+        let rows_of = [(lschema, lt), (rschema, rt)]
+            .into_iter()
+            .filter_map(|(schema, t)| self.catalog.estimate_table_rows(schema, &t.name.name));
+        if cap.is_some_and(|(cap, _)| cap as u64 <= joins::rows_to_walk(rows_of)) {
             return Ok(None);
         }
         let lalias = lt.alias.as_ref().unwrap_or(&lt.name).name.as_str();
