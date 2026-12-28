@@ -7541,8 +7541,9 @@ impl SubqueryRunner for QueryExec<'_> {
         &self,
         stmt: &SelectStmt,
         outer_scopes: &[EvalScope<'_>],
+        wanted: crate::eval::Wanted,
     ) -> Option<Rc<dyn crate::eval::Probe + '_>> {
-        self.probe_for(stmt, outer_scopes)
+        self.probe_for(stmt, outer_scopes, wanted)
     }
 
     fn run_select_first_row(

@@ -225,7 +225,7 @@ fn is_movable(e: &Expr) -> bool {
 }
 
 /// May evaluating `e` raise an error? Then it must not run before a condition that guards it.
-fn may_fail(e: &Expr) -> bool {
+pub(super) fn may_fail(e: &Expr) -> bool {
     match e {
         Expr::Unary { operand, .. }
         | Expr::IsNull { operand, .. }
@@ -239,6 +239,7 @@ fn may_fail(e: &Expr) -> bool {
             operand, low, high, ..
         } => may_fail(operand) || may_fail(low) || may_fail(high),
         Expr::InList { operand, items, .. } => may_fail(operand) || items.iter().any(may_fail),
+        Expr::Vector { items, .. } => items.iter().any(may_fail),
         _ => false,
     }
 }

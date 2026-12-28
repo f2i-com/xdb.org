@@ -5977,6 +5977,136 @@ fn json_each_values_match_sqlite() {
     check(&setup, &cases, None);
 }
 
+/// `x IN (SELECT ...)` that depends on the row of the enclosing query.
+#[test]
+fn correlated_in_matches_sqlite() {
+    let setup = [
+        r#"CREATE TABLE o(id INTEGER PRIMARY KEY, a TEXT, b INT, c TEXT COLLATE NOCASE)"#,
+        r#"INSERT INTO o VALUES (1,'1',1,'A'),(2,'b',2,'b'),(3,NULL,3,'B '),(4,'2.0',NULL,'x'),(5,'b ',2,''),(6,'3',3,NULL),(7,'a',7,'1'),(8,'2',1,'a')"#,
+        r#"CREATE TABLE i(id INTEGER PRIMARY KEY, k INT, v TEXT, w NUMERIC, r TEXT COLLATE RTRIM)"#,
+        r#"INSERT INTO i VALUES (1,1,'1',1,'b'),(2,1,'b','b','b '),(3,2,'b',2,'b '),(4,2,NULL,NULL,'x'),(5,3,'3',3,'3'),(6,3,'3.0',3.5,'a'),(7,1,'a',1,'1'),(8,NULL,'2',2,NULL),(9,2,'a','a','a ')"#,
+        r#"CREATE INDEX ik ON i(k)"#,
+        r#"CREATE TABLE j(id INTEGER PRIMARY KEY, i INT, n INT)"#,
+        r#"INSERT INTO j VALUES (1,1,1),(2,2,2),(3,3,2),(4,5,3),(5,7,NULL),(6,9,1)"#,
+        r#"CREATE INDEX ji ON j(i)"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT id, a IN (SELECT v FROM i WHERE k=o.b), a NOT IN (SELECT v FROM i WHERE k=o.b) FROM o ORDER BY id"#,
+            r#"1,1,0; 2,1,0; 3,NULL,NULL; 4,0,1; 5,NULL,NULL; 6,1,0; 7,0,1; 8,0,1"#,
+        ),
+        (
+            r#"SELECT id, b IN (SELECT v FROM i WHERE k=o.b), b NOT IN (SELECT v FROM i WHERE k=o.b) FROM o ORDER BY id"#,
+            r#"1,1,0; 2,NULL,NULL; 3,1,0; 4,0,1; 5,NULL,NULL; 6,1,0; 7,0,1; 8,1,0"#,
+        ),
+        (
+            r#"SELECT id, a IN (SELECT w FROM i WHERE k=o.b), a NOT IN (SELECT w FROM i WHERE k=o.b) FROM o ORDER BY id"#,
+            r#"1,1,0; 2,NULL,NULL; 3,NULL,NULL; 4,0,1; 5,NULL,NULL; 6,1,0; 7,0,1; 8,0,1"#,
+        ),
+        (
+            r#"SELECT id, b IN (SELECT w FROM i WHERE k<=o.b), b NOT IN (SELECT w FROM i WHERE k<=o.b) FROM o ORDER BY id"#,
+            r#"1,1,0; 2,1,0; 3,1,0; 4,0,1; 5,1,0; 6,1,0; 7,NULL,NULL; 8,1,0"#,
+        ),
+        (
+            r#"SELECT id, c IN (SELECT v FROM i WHERE k=o.b), c NOT IN (SELECT v FROM i WHERE k=o.b) FROM o ORDER BY id"#,
+            r#"1,1,0; 2,1,0; 3,0,1; 4,0,1; 5,NULL,NULL; 6,NULL,NULL; 7,0,1; 8,1,0"#,
+        ),
+        (
+            r#"SELECT id, a IN (SELECT r FROM i WHERE k=o.b), a NOT IN (SELECT r FROM i WHERE k=o.b) FROM o ORDER BY id"#,
+            r#"1,1,0; 2,0,1; 3,NULL,NULL; 4,0,1; 5,1,0; 6,1,0; 7,0,1; 8,0,1"#,
+        ),
+        (
+            r#"SELECT id, a IN (SELECT DISTINCT r FROM i WHERE k=o.b), a NOT IN (SELECT DISTINCT r FROM i WHERE k=o.b) FROM o ORDER BY id"#,
+            r#"1,1,0; 2,0,1; 3,NULL,NULL; 4,0,1; 5,1,0; 6,1,0; 7,0,1; 8,0,1"#,
+        ),
+        (
+            r#"SELECT id, a IN (SELECT DISTINCT v FROM i WHERE k=o.b), a NOT IN (SELECT DISTINCT v FROM i WHERE k=o.b) FROM o ORDER BY id"#,
+            r#"1,1,0; 2,1,0; 3,NULL,NULL; 4,0,1; 5,NULL,NULL; 6,1,0; 7,0,1; 8,0,1"#,
+        ),
+        (
+            r#"SELECT id, NULL IN (SELECT v FROM i WHERE k=o.b), NULL NOT IN (SELECT v FROM i WHERE k=o.b) FROM o ORDER BY id"#,
+            r#"1,NULL,NULL; 2,NULL,NULL; 3,NULL,NULL; 4,0,1; 5,NULL,NULL; 6,NULL,NULL; 7,0,1; 8,NULL,NULL"#,
+        ),
+        (
+            r#"SELECT id, a IN (SELECT v FROM i WHERE k=o.b AND w>1), a NOT IN (SELECT v FROM i WHERE k=o.b AND w>1) FROM o ORDER BY id"#,
+            r#"1,0,1; 2,1,0; 3,NULL,NULL; 4,0,1; 5,0,1; 6,1,0; 7,0,1; 8,0,1"#,
+        ),
+        (
+            r#"SELECT id, (a,b) IN (SELECT v,w FROM i WHERE k=o.b), (a,b) NOT IN (SELECT v,w FROM i WHERE k=o.b) FROM o ORDER BY id"#,
+            r#"1,1,0; 2,1,0; 3,NULL,NULL; 4,0,1; 5,NULL,NULL; 6,1,0; 7,0,1; 8,0,1"#,
+        ),
+        (
+            r#"SELECT id, (b,a) IN (SELECT k,v FROM i WHERE k=o.b OR w=o.b), (b,a) NOT IN (SELECT k,v FROM i WHERE k=o.b OR w=o.b) FROM o ORDER BY id"#,
+            r#"1,1,0; 2,1,0; 3,NULL,NULL; 4,0,1; 5,NULL,NULL; 6,1,0; 7,0,1; 8,0,1"#,
+        ),
+        (
+            r#"SELECT id, b IN (SELECT count(*) FROM i WHERE k=o.b), b NOT IN (SELECT count(*) FROM i WHERE k=o.b) FROM o ORDER BY id"#,
+            r#"1,0,1; 2,0,1; 3,0,1; 4,NULL,NULL; 5,0,1; 6,0,1; 7,0,1; 8,0,1"#,
+        ),
+        (
+            r#"SELECT id, a IN (SELECT max(v) FROM i WHERE k=o.b), a NOT IN (SELECT max(v) FROM i WHERE k=o.b) FROM o ORDER BY id"#,
+            r#"1,0,1; 2,1,0; 3,NULL,NULL; 4,NULL,NULL; 5,0,1; 6,0,1; 7,NULL,NULL; 8,0,1"#,
+        ),
+        (
+            r#"SELECT id, b IN (SELECT o.id FROM i WHERE k=o.b), b NOT IN (SELECT o.id FROM i WHERE k=o.b) FROM o ORDER BY id"#,
+            r#"1,1,0; 2,1,0; 3,1,0; 4,0,1; 5,0,1; 6,0,1; 7,0,1; 8,0,1"#,
+        ),
+        (
+            r#"SELECT id, b IN (SELECT j.n FROM i JOIN j ON j.i=i.id WHERE i.k=o.b), b NOT IN (SELECT j.n FROM i JOIN j ON j.i=i.id WHERE i.k=o.b) FROM o ORDER BY id"#,
+            r#"1,1,0; 2,1,0; 3,1,0; 4,0,1; 5,1,0; 6,1,0; 7,0,1; 8,1,0"#,
+        ),
+        (
+            r#"SELECT id, b IN (SELECT j.n FROM i LEFT JOIN j ON j.i=i.id WHERE i.k=o.b), b NOT IN (SELECT j.n FROM i LEFT JOIN j ON j.i=i.id WHERE i.k=o.b) FROM o ORDER BY id"#,
+            r#"1,1,0; 2,1,0; 3,1,0; 4,0,1; 5,1,0; 6,1,0; 7,0,1; 8,1,0"#,
+        ),
+        (
+            r#"SELECT id, a IN (SELECT v FROM i WHERE o.b=2), a NOT IN (SELECT v FROM i WHERE o.b=2) FROM o ORDER BY id"#,
+            r#"1,0,1; 2,1,0; 3,0,1; 4,0,1; 5,NULL,NULL; 6,0,1; 7,0,1; 8,0,1"#,
+        ),
+        (
+            r#"SELECT id, a IN (SELECT v FROM i WHERE o.b>1 AND k=o.b), a NOT IN (SELECT v FROM i WHERE o.b>1 AND k=o.b) FROM o ORDER BY id"#,
+            r#"1,0,1; 2,1,0; 3,NULL,NULL; 4,0,1; 5,NULL,NULL; 6,1,0; 7,0,1; 8,0,1"#,
+        ),
+        (
+            r#"SELECT id, b IN (SELECT k FROM i WHERE (o.b,o.id) IS (2,5)), b NOT IN (SELECT k FROM i WHERE (o.b,o.id) IS (2,5)) FROM o ORDER BY id"#,
+            r#"1,0,1; 2,0,1; 3,0,1; 4,0,1; 5,1,0; 6,0,1; 7,0,1; 8,0,1"#,
+        ),
+        (
+            r#"SELECT id, b IN (SELECT k FROM i WHERE (k,o.rowid) IS (2,5)), b NOT IN (SELECT k FROM i WHERE (k,o.rowid) IS (2,5)) FROM o ORDER BY id"#,
+            r#"1,0,1; 2,0,1; 3,0,1; 4,0,1; 5,1,0; 6,0,1; 7,0,1; 8,0,1"#,
+        ),
+        (
+            r#"SELECT id, a IN (SELECT v FROM i WHERE k=o.b ORDER BY id DESC LIMIT 1), a NOT IN (SELECT v FROM i WHERE k=o.b ORDER BY id DESC LIMIT 1) FROM o ORDER BY id"#,
+            r#"1,0,1; 2,0,1; 3,NULL,NULL; 4,0,1; 5,0,1; 6,0,1; 7,0,1; 8,0,1"#,
+        ),
+        (
+            r#"SELECT id, a COLLATE NOCASE IN (SELECT upper(v) FROM i WHERE k=o.b), a COLLATE NOCASE NOT IN (SELECT upper(v) FROM i WHERE k=o.b) FROM o ORDER BY id"#,
+            r#"1,1,0; 2,1,0; 3,NULL,NULL; 4,0,1; 5,NULL,NULL; 6,1,0; 7,0,1; 8,0,1"#,
+        ),
+        (
+            r#"SELECT id, a IN (SELECT v||'' FROM i WHERE k=o.b), a NOT IN (SELECT v||'' FROM i WHERE k=o.b) FROM o ORDER BY id"#,
+            r#"1,1,0; 2,1,0; 3,NULL,NULL; 4,0,1; 5,NULL,NULL; 6,1,0; 7,0,1; 8,0,1"#,
+        ),
+        (
+            r#"SELECT id FROM o WHERE a IN (SELECT v FROM i WHERE k=o.b) ORDER BY id"#,
+            r#"1; 2; 6"#,
+        ),
+        (
+            r#"SELECT id FROM o WHERE a NOT IN (SELECT v FROM i WHERE k=o.b) ORDER BY id"#,
+            r#"4; 7; 8"#,
+        ),
+        (
+            r#"SELECT id FROM o WHERE EXISTS (SELECT 1 FROM i WHERE o.b=2 AND v='a') ORDER BY id"#,
+            r#"2; 5"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(*) FROM i WHERE o.b=2) FROM o ORDER BY id"#,
+            r#"1,0; 2,9; 3,0; 4,0; 5,9; 6,0; 7,0; 8,0"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
 /// Steps charged by `sql` on a database of 2,000 users and 6,000 posts.
 fn steps_for(sql: &str) -> u64 {
     let meter = Arc::new(BudgetMeter::new(ResourceLimits::default()));

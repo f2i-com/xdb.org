@@ -336,7 +336,12 @@ pub(crate) fn is_row_local(expr: &Expr, options: &QueryOptions) -> bool {
         | Expr::IsNull { operand, .. }
         | Expr::Cast { operand, .. }
         | Expr::Collate { operand, .. } => local(operand),
-        Expr::Binary { left, right, .. } => local(left) && local(right),
+        Expr::Binary { left, right, .. } => match (left.as_ref(), right.as_ref()) {
+            (Expr::Vector { items: l, .. }, Expr::Vector { items: r, .. }) => {
+                l.len() == r.len() && l.iter().chain(r).all(local)
+            }
+            (left, right) => local(left) && local(right),
+        },
         Expr::Like {
             left,
             right,

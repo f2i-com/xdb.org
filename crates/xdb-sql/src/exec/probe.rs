@@ -17,13 +17,14 @@ use super::ordered::hint_in_order;
 use super::planner::{
     coerce_seek_value, expr_is_seek_const, narrow_bounds, rowid_equal_to, FixedSeek,
 };
+use super::pushdown::may_fail;
 use super::*;
 use xdb_core::value::boolean_value_enc;
 use xdb_parser::{ColumnRef, FromTable};
 
 use crate::catalog::{PreparedLookup, TableMeta, VisitRow};
 use crate::eval::{
-    eval_expr, eval_expr_tagged, find_column, is_row_local, OuterRef, Probe, Probed,
+    eval_expr, eval_expr_tagged, find_column, is_row_local, OuterRef, Probe, Probed, Wanted,
 };
 use crate::functions::FunctionContext;
 
@@ -33,6 +34,8 @@ enum Answer<'x> {
     Any,
     /// The value of an expression in the first row.
     First(Term),
+    /// The values of all rows, for `IN`.
+    Rows(Vec<Term>),
     CountRows,
     Aggregates(Aggregates<'x>),
 }
@@ -299,8 +302,12 @@ struct TableRows<'x> {
     tmeta: Arc<TableMeta>,
     condition: Expr,
     needed: Vec<usize>,
+    /// What does not depend on the row. This cannot raise an error.
+    guard: Condition<'x>,
     /// What the rows still have to pass.
     filter: Condition<'x>,
+    /// `IN` may stop at a row that is equal: no later one can raise an error.
+    stops: bool,
     access: Access<'x>,
 }
 
@@ -330,7 +337,8 @@ struct Prepared<'x, 'a> {
     depth: usize,
     answer: Answer<'x>,
     order: Option<Order<'x>>,
-    affinity: Option<Affinity>,
+    /// Affinities and collations of the result columns.
+    result: (Vec<Option<Affinity>>, Vec<ExprCollation>),
     rows: RefCell<Rows<'x>>,
 }
 
@@ -343,6 +351,14 @@ fn keeps_first_row(limit: &LimitClause) -> bool {
     limit.offset.is_none()
         && matches!(limit.count.as_ref(), Expr::Number(n)
             if !n.is_float && n.text.parse::<u32>().is_ok_and(|n| n > 0))
+}
+
+/// `ORDER BY`, if it matters.
+fn order_terms(stmt: &SelectStmt, wanted: Wanted) -> &[OrderingTerm] {
+    match wanted {
+        Wanted::FirstRow => stmt.order_by.as_deref().unwrap_or(&[]),
+        Wanted::Rows => &[],
+    }
 }
 
 impl<'a> QueryExec<'a> {
@@ -484,6 +500,7 @@ impl<'a> QueryExec<'a> {
         &'x self,
         stmt: &SelectStmt,
         outer_scopes: &[EvalScope<'_>],
+        wanted: Wanted,
     ) -> SqlResult<Option<Prepared<'x, 'a>>> {
         let SelectBody::Core(core) = &stmt.body else {
             return Ok(None);
@@ -491,8 +508,9 @@ impl<'a> QueryExec<'a> {
         if self.validate_only
             || stmt.with.is_some()
             || stmt.order_by_all.is_some()
-            || !stmt.limit.as_ref().is_none_or(keeps_first_row)
-            || core.distinct.is_some()
+            || !(stmt.limit.as_ref())
+                .is_none_or(|limit| wanted == Wanted::FirstRow && keeps_first_row(limit))
+            || (core.distinct.is_some() && wanted == Wanted::FirstRow)
             || core.group_by.is_some()
             || core.group_by_all
             || core.having.is_some()
@@ -503,11 +521,18 @@ impl<'a> QueryExec<'a> {
         {
             return Ok(None);
         }
-        match &core.from {
-            Some(FromSource::Table(ft)) => self.prepare_table(stmt, core, ft, outer_scopes),
-            Some(FromSource::Join { .. }) => self.prepare_join(stmt, core, outer_scopes),
+        let prepared = match &core.from {
+            Some(FromSource::Table(ft)) => {
+                self.prepare_table(stmt, core, ft, outer_scopes, wanted)
+            }
+            Some(FromSource::Join { .. }) => {
+                self.prepare_join(stmt, core, outer_scopes, wanted)
+            }
             _ => Ok(None),
-        }
+        }?;
+        // It does not matter to `IN` how often a row comes.
+        let is_ok = |p: &Prepared<'_, '_>| core.distinct.is_none() || p.has_exact_values();
+        Ok(prepared.filter(is_ok))
     }
 
     fn prepare_join<'x>(
@@ -515,9 +540,10 @@ impl<'a> QueryExec<'a> {
         stmt: &SelectStmt,
         core: &SelectCore,
         outer_scopes: &[EvalScope<'_>],
+        wanted: Wanted,
     ) -> SqlResult<Option<Prepared<'x, 'a>>> {
         let env = self.make_env();
-        let terms = stmt.order_by.as_deref().unwrap_or(&[]);
+        let terms = order_terms(stmt, wanted);
         let Some(join) = self.nested_join(core, terms, outer_scopes, &env)? else {
             return Ok(None);
         };
@@ -528,7 +554,7 @@ impl<'a> QueryExec<'a> {
             outer,
             lookups,
         } = join;
-        let Some(answer) = self.answer(&items, &columns, outer_scopes, &env)? else {
+        let Some(answer) = self.answer(&items, &columns, outer_scopes, &env, wanted)? else {
             return Ok(None);
         };
         let mut order = None;
@@ -562,7 +588,7 @@ impl<'a> QueryExec<'a> {
             columns,
             outer: outer.map(|at| OuterColumn::new(at, outer_scopes)).collect(),
             depth: outer_scopes.len(),
-            affinity: self.affinity_of(stmt, &answer, outer_scopes)?,
+            result: self.result_columns(stmt, &answer, outer_scopes)?,
             answer,
             order,
             rows: RefCell::new(Rows::Join(Box::new(lookups))),
@@ -576,7 +602,19 @@ impl<'a> QueryExec<'a> {
         columns: &[ScopeColumn],
         outer_scopes: &[EvalScope<'_>],
         env: &EvalEnv<'x>,
+        wanted: Wanted,
     ) -> SqlResult<Option<Answer<'x>>> {
+        if wanted == Wanted::Rows {
+            let term = |item: &ResultColumn| match item {
+                ResultColumn::Expr(re) if is_row_local(&re.expr, self.options) => {
+                    Some(Term::new(&re.expr, columns))
+                }
+                _ => None,
+            };
+            if let Some(terms) = items.iter().map(term).collect() {
+                return Ok(Some(Answer::Rows(terms)));
+            }
+        }
         Ok(Some(match items {
             [ResultColumn::Expr(re)] if is_row_local(&re.expr, self.options) => {
                 Answer::First(Term::new(&re.expr, columns))
@@ -614,18 +652,20 @@ impl<'a> QueryExec<'a> {
         }))
     }
 
-    fn affinity_of(
+    /// Affinities and collations of the result columns, if the answer has values.
+    fn result_columns(
         &self,
         stmt: &SelectStmt,
         answer: &Answer<'_>,
         outer_scopes: &[EvalScope<'_>],
-    ) -> SqlResult<Option<Affinity>> {
+    ) -> SqlResult<(Vec<Option<Affinity>>, Vec<ExprCollation>)> {
         if matches!(answer, Answer::Any) {
-            return Ok(None);
+            return Ok((Vec::new(), Vec::new()));
         }
         let checker = self.child_with_ctes(self.ctes.clone()).with_validate_only();
         let meta = checker.execute_select_stmt_meta(stmt, outer_scopes)?;
-        Ok(split_column_meta(meta).1.first().copied().flatten())
+        let (_, affinities, collations, _) = split_column_meta(meta);
+        Ok((affinities, collations))
     }
 
     fn prepare_table<'x>(
@@ -634,6 +674,7 @@ impl<'a> QueryExec<'a> {
         core: &SelectCore,
         ft: &FromTable,
         outer_scopes: &[EvalScope<'_>],
+        wanted: Wanted,
     ) -> SqlResult<Option<Prepared<'x, 'a>>> {
         let Some(condition) = &core.where_clause else {
             return Ok(None);
@@ -654,7 +695,7 @@ impl<'a> QueryExec<'a> {
         let columns = Self::build_table_rel_meta(&tmeta, &alias).columns;
 
         let env = self.make_env();
-        let Some(mut answer) = self.answer(&core.columns, &columns, outer_scopes, &env)? else {
+        let Some(mut answer) = self.answer(&core.columns, &columns, outer_scopes, &env, wanted)? else {
             return Ok(None);
         };
 
@@ -663,12 +704,25 @@ impl<'a> QueryExec<'a> {
         let mut parts = Vec::new();
         collect_and_conjuncts(condition, &mut parts);
         let covered = fixed.as_ref().map_or(&[][..], |f| &f.covered);
-        let parts = parts.into_iter().enumerate();
-        let rest = all_of(parts.filter(|(i, _)| !covered.contains(i)).map(|(_, e)| e));
+        let is_guard = |e: &Expr| {
+            let mut of_row = false;
+            let looked = rewrite_columns(&mut e.clone(), &mut |c| {
+                of_row |= find_column(c, &columns, &[], &[]).is_some();
+                Ok(None)
+            });
+            looked.is_ok() && !of_row && !may_fail(e)
+        };
+        let of_no_row: Vec<bool> = parts.iter().map(|e| is_guard(e)).collect();
+        let pick = |wanted: &dyn Fn(usize) -> bool| {
+            all_of((parts.iter().enumerate()).filter_map(|(i, e)| wanted(i).then_some(*e)))
+        };
+        let guard = pick(&|i| of_no_row[i]);
+        let rest = pick(&|i| !of_no_row[i] && !covered.contains(&i));
+        let of_row = pick(&|i| !of_no_row[i]);
 
         // Every name has to be a column, of the table or of an enclosing query.
         let mut needed = Vec::new();
-        let terms = stmt.order_by.as_deref().unwrap_or(&[]);
+        let terms = order_terms(stmt, wanted);
         let mut order = None;
         if !terms.is_empty() {
             let (Answer::First(_), Some(keys)) =
@@ -699,7 +753,8 @@ impl<'a> QueryExec<'a> {
                 }
                 let is_rowid = ["rowid", "_rowid_", "oid"]
                     .iter()
-                    .any(|r| c.column.name.eq_ignore_ascii_case(r));
+                    .any(|r| c.column.name.eq_ignore_ascii_case(r))
+                    && (c.table.as_ref()).is_none_or(|t| t.name.eq_ignore_ascii_case(&alias));
                 match OuterRef::resolve(c, outer_scopes) {
                     Some(at) if !is_rowid && c.schema.is_none() => {
                         if !outer.iter().any(|o| o.at == at) {
@@ -716,10 +771,12 @@ impl<'a> QueryExec<'a> {
         if let Some(rest) = &rest {
             note(rest, &mut needed)?;
         }
-        if let (Answer::First(_) | Answer::Aggregates(_), [ResultColumn::Expr(re)]) =
-            (&answer, core.columns.as_slice())
-        {
-            note(&re.expr, &mut needed)?;
+        if matches!(answer, Answer::First(_) | Answer::Rows(_) | Answer::Aggregates(_)) {
+            for item in &core.columns {
+                if let ResultColumn::Expr(re) = item {
+                    note(&re.expr, &mut needed)?;
+                }
+            }
         }
         if !all_known {
             return Ok(None);
@@ -801,18 +858,20 @@ impl<'a> QueryExec<'a> {
             needed.extend(needed_to_scan);
             needed.sort_unstable();
             needed.dedup();
-            Some(condition)
+            of_row.as_ref()
         };
-        let filter = match filter {
-            Some(e) => {
-                let compiled =
-                    CompiledRowPred::try_compile_correlated(e, &columns, outer_scopes, &env)?;
-                if compiled.is_none() {
-                    return Ok(None);
-                }
-                compiled
-            }
-            None => None,
+        let stops = matches!(&answer, Answer::Rows(terms)
+            if !filter.is_some_and(may_fail)
+                && terms.iter().all(|t| matches!(t, Term::Column(_))));
+        let compile = |e: Option<&Expr>, columns: &[ScopeColumn]| {
+            let Some(e) = e else { return Ok(Some(None)) };
+            let compiled = CompiledRowPred::try_compile_correlated(e, columns, outer_scopes, &env)?;
+            Ok::<_, SqlError>(compiled.map(Some))
+        };
+        let (Some(guard), Some(filter)) =
+            (compile(guard.as_ref(), &[])?, compile(filter, &columns)?)
+        else {
+            return Ok(None);
         };
         Ok(Some(Prepared {
             exec: self,
@@ -820,7 +879,7 @@ impl<'a> QueryExec<'a> {
             columns,
             outer,
             depth: outer_scopes.len(),
-            affinity: self.affinity_of(stmt, &answer, outer_scopes)?,
+            result: self.result_columns(stmt, &answer, outer_scopes)?,
             answer,
             order,
             rows: RefCell::new(Rows::Table(Box::new(TableRows {
@@ -830,7 +889,9 @@ impl<'a> QueryExec<'a> {
                 tmeta,
                 condition: condition.clone(),
                 needed,
+                guard,
                 filter,
+                stops,
                 access,
             }))),
         }))
@@ -989,6 +1050,9 @@ impl<'x> Prepared<'x, '_> {
     ) -> SqlResult<Option<u64>> {
         match rows {
             Rows::Table(t) => {
+                if !self.passes_guard(&mut t.guard, outer_scopes)? {
+                    return Ok(Some(0));
+                }
                 if let (Access::Lookup(lookup, seek), None) = (&mut t.access, &t.filter) {
                     match seek.renew(outer_scopes, (&[], &[]), &self.env) {
                         Ready::Yes => {}
@@ -1013,6 +1077,31 @@ impl<'x> Prepared<'x, '_> {
         Ok(usable.then_some(n))
     }
 
+    fn passes_guard(
+        &self,
+        guard: &mut Condition<'x>,
+        outer_scopes: &[EvalScope<'_>],
+    ) -> SqlResult<bool> {
+        let Some(guard) = guard else {
+            return Ok(true);
+        };
+        guard.bind(outer_scopes);
+        guard.eval_correlated(&[], outer_scopes, &self.env)
+    }
+
+    /// Are values that `DISTINCT` takes for equal the same in every comparison?
+    fn has_exact_values(&self) -> bool {
+        let is_exact = |t: &Term| match t {
+            Term::Column(i) => {
+                let c = &self.columns[*i];
+                matches!(c.affinity, Affinity::Text | Affinity::Integer | Affinity::Numeric)
+                    && c.collation.eq_ignore_ascii_case("BINARY")
+            }
+            Term::Expr(_) => false,
+        };
+        matches!(&self.answer, Answer::Rows(terms) if terms.iter().all(is_exact))
+    }
+
     /// Call `f` for the rows that pass the condition until it returns false. The result is false if
     /// this cannot be used for this outer row. `ordered`: it matters which rows come first.
     fn for_each_row(
@@ -1029,7 +1118,9 @@ impl<'x> Prepared<'x, '_> {
             tmeta,
             condition,
             needed,
+            guard,
             filter,
+            stops: _,
             access,
         } = match rows {
             Rows::Table(t) => t.as_mut(),
@@ -1037,6 +1128,9 @@ impl<'x> Prepared<'x, '_> {
                 return j.visit(self.exec, &self.env, outer_scopes, &self.columns, ordered, f);
             }
         };
+        if !self.passes_guard(guard, outer_scopes)? {
+            return Ok(true);
+        }
         if let Access::Seek(seek) | Access::Lookup(_, seek) = access {
             match seek.renew(outer_scopes, (&[], &[]), &self.env) {
                 Ready::Yes => {}
@@ -1085,8 +1179,39 @@ impl<'x> Prepared<'x, '_> {
 }
 
 impl Probe for Prepared<'_, '_> {
-    fn affinity(&self) -> Option<Affinity> {
-        self.affinity
+    fn columns(&self) -> (&[Option<Affinity>], &[ExprCollation]) {
+        (&self.result.0, &self.result.1)
+    }
+
+    fn each_row(
+        &self,
+        outer_scopes: &[EvalScope<'_>],
+        f: &mut dyn FnMut(&[Cow<'_, SqlValue>]) -> SqlResult<bool>,
+    ) -> SqlResult<bool> {
+        let Answer::Rows(terms) = &self.answer else {
+            // Aggregates have one row.
+            return match self.first_row(outer_scopes, false)? {
+                Probed::NoRow => Ok(true),
+                Probed::Row(v) => f(&[Cow::Owned(v)]).map(|_| true),
+                Probed::Unsuited => Ok(false),
+            };
+        };
+        if !self.suits(outer_scopes) {
+            return Ok(false);
+        }
+        let Ok(mut rows) = self.rows.try_borrow_mut() else {
+            return Ok(false);
+        };
+        self.exec.charge_steps(1)?;
+        let may_stop = matches!(&*rows, Rows::Table(t) if t.stops);
+        self.for_each_row(outer_scopes, &mut rows, false, &mut |_, row| {
+            let value = |t| Ok(self.tagged_value(t, row, outer_scopes)?.0);
+            let goes_on = match terms.as_slice() {
+                [term] => f(&[value(term)?])?,
+                terms => f(&terms.iter().map(value).collect::<SqlResult<Vec<_>>>()?)?,
+            };
+            Ok(goes_on || !may_stop)
+        })
     }
 
     fn first_row(&self, outer_scopes: &[EvalScope<'_>], exists: bool) -> SqlResult<Probed> {
@@ -1094,6 +1219,7 @@ impl Probe for Prepared<'_, '_> {
         if !self.suits(outer_scopes)
             || (exists && is_aggregate)
             || (!exists && matches!(self.answer, Answer::Any))
+            || matches!(self.answer, Answer::Rows(_))
         {
             return Ok(Probed::Unsuited);
         }
@@ -1114,7 +1240,7 @@ impl Probe for Prepared<'_, '_> {
                 }
                 Ok(best.value.map_or(Probed::NoRow, Probed::Row))
             }
-            Answer::Any | Answer::First(_) => {
+            Answer::Any | Answer::First(_) | Answer::Rows(_) => {
                 let mut found = Probed::NoRow;
                 let usable = self.for_each_row(outer_scopes, &mut rows, !exists, &mut |_, row| {
                     found = Probed::Row(match &self.answer {
@@ -1160,8 +1286,9 @@ impl QueryExec<'_> {
         &self,
         stmt: &SelectStmt,
         outer_scopes: &[EvalScope<'_>],
+        wanted: Wanted,
     ) -> Option<Rc<dyn Probe + '_>> {
-        let probe = self.prepare(stmt, outer_scopes).ok()??;
+        let probe = self.prepare(stmt, outer_scopes, wanted).ok()??;
         Some(Rc::new(probe))
     }
 }

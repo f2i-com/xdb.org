@@ -1,6 +1,7 @@
 //! SQLite 3.54.1 expression evaluator with exact affinity, collation propagation,
 //! row-value vector comparisons, correlated subqueries, and `VIRTUAL` generated column support.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -27,6 +28,8 @@ use crate::functions::{
 };
 use crate::utf8::{text_bytes_of, MemoryGuard};
 
+mod membership;
+use membership::Membership;
 mod pred;
 pub(crate) use pred::{find_column, is_row_local, CompiledRowPred, OuterRef};
 mod row_expr;
@@ -123,8 +126,24 @@ pub trait Probe {
     /// The first row of the subquery. For `EXISTS` the value is of no use.
     fn first_row(&self, outer_scopes: &[EvalScope<'_>], exists: bool) -> SqlResult<Probed>;
 
-    /// Affinity of the result column.
-    fn affinity(&self) -> Option<Affinity>;
+    /// Call `f` for the rows of a subquery of `IN`, until it returns false. The result is false if
+    /// the subquery has to run the ordinary way.
+    fn each_row(
+        &self,
+        outer_scopes: &[EvalScope<'_>],
+        f: &mut dyn FnMut(&[Cow<'_, SqlValue>]) -> SqlResult<bool>,
+    ) -> SqlResult<bool>;
+
+    /// Affinities and collations of the result columns. Empty for `EXISTS`.
+    fn columns(&self) -> (&[Option<Affinity>], &[ExprCollation]);
+}
+
+/// What the enclosing query wants from a subquery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wanted {
+    FirstRow,
+    /// All rows in any order, for `IN`.
+    Rows,
 }
 
 /// Result of a [`Probe`].
@@ -218,6 +237,7 @@ pub trait SubqueryRunner {
         &self,
         _stmt: &SelectStmt,
         _outer_scopes: &[EvalScope<'_>],
+        _wanted: Wanted,
     ) -> Option<Rc<dyn Probe + '_>> {
         None
     }
@@ -486,17 +506,15 @@ impl<'a> EvalEnv<'a> {
         self
     }
 
-    /// `first_row`: the caller never looks past the first row.
-    /// The first row of a correlated subquery and the affinity of its column, if there is a
-    /// [`Probe`] for it.
-    fn probe(
+    /// The [`Probe`] for a correlated subquery, if there is one.
+    fn ready_probe(
         &self,
         select: &SelectStmt,
         scopes: &[EvalScope<'_>],
-        exists: bool,
-    ) -> SqlResult<Option<(Option<SqlValue>, Option<Affinity>)>> {
+        wanted: Wanted,
+    ) -> Option<Rc<dyn Probe + 'a>> {
         if !self.cache_subqueries || scopes.is_empty() {
-            return Ok(None);
+            return None;
         }
         let key = select as *const SelectStmt as usize;
         let mut ready = None;
@@ -516,7 +534,7 @@ impl<'a> EvalEnv<'a> {
             }
         }
         if prepare {
-            ready = self.subqueries.prepare_probe(select, scopes);
+            ready = self.subqueries.prepare_probe(select, scopes, wanted);
             if let Some(slot) = self
                 .probes
                 .borrow_mut()
@@ -526,16 +544,29 @@ impl<'a> EvalEnv<'a> {
                 slot.probe.clone_from(&ready);
             }
         }
-        let Some(probe) = ready else {
+        ready
+    }
+
+    /// The first row of a correlated subquery and the affinity of its column, if there is a
+    /// [`Probe`] for it.
+    fn probe(
+        &self,
+        select: &SelectStmt,
+        scopes: &[EvalScope<'_>],
+        exists: bool,
+    ) -> SqlResult<Option<(Option<SqlValue>, Option<Affinity>)>> {
+        let Some(probe) = self.ready_probe(select, scopes, Wanted::FirstRow) else {
             return Ok(None);
         };
+        let affinity = || probe.columns().0.first().copied().flatten();
         Ok(match probe.first_row(scopes, exists)? {
-            Probed::NoRow => Some((None, probe.affinity())),
-            Probed::Row(v) => Some((Some(v), probe.affinity())),
+            Probed::NoRow => Some((None, affinity())),
+            Probed::Row(v) => Some((Some(v), affinity())),
             Probed::Unsuited => None,
         })
     }
 
+    /// `first_row`: the caller never looks past the first row.
     fn get_cached_select(
         &self,
         select: &SelectStmt,
@@ -3046,6 +3077,13 @@ fn eval_in_select(
     if let Some(cached) = env.get_cached_select(select, scopes, false)? {
         return eval_in_cached(not, operand, &cached, true, scopes, env);
     }
+    if let Some(probe) = env.ready_probe(select, scopes, Wanted::Rows) {
+        let (affinities, collations) = probe.columns();
+        let mut membership = Membership::new(operand, affinities, collations, scopes, env)?;
+        if probe.each_row(scopes, &mut |row| membership.offer(row))? {
+            return Ok((membership.result(not), false));
+        }
+    }
     let (cols, rhs_affs, rhs_colls, rows) = env.subqueries.run_select_with_meta(select, scopes)?;
     let width = if let Expr::Vector { items, .. } = operand {
         items.len()
@@ -3073,65 +3111,14 @@ fn eval_in_rows(
     scopes: &[EvalScope<'_>],
     env: &EvalEnv<'_>,
 ) -> SqlResult<(SqlValue, bool)> {
-    let (lvals, laffs, lcolls) = eval_row_vector(operand, scopes, env)?;
-    let width = lvals.len();
-    if !rhs_affs.is_empty() && rhs_affs.len() != width {
-        return Err(SqlError::runtime(format!(
-            "sub-select returns {} columns - expected {width}",
-            rhs_affs.len()
-        )));
-    }
-    if rows.is_empty() {
-        return Ok((SqlValue::Int(i64::from(not)), false));
-    }
-    let eff_affs: Vec<Affinity> = (0..width)
-        .map(|i| in_affinity(laffs[i], Some(rhs_affs.get(i).copied().flatten())))
-        .collect();
-    let eff_colls: Vec<Option<&Collation>> = (0..width)
-        .map(|i| {
-            let rcoll = rhs_colls.get(i).and_then(ExprCollation::as_operand);
-            let cname = comparison_collation_name(lcolls[i].as_operand(), rcoll);
-            env.lookup_opt_collation(cname)
-        })
-        .collect::<SqlResult<Vec<_>>>()?;
-    let lvals_coerced: Vec<SqlValue> = lvals
-        .into_iter()
-        .enumerate()
-        .map(|(i, v)| apply_affinity(v, eff_affs[i]))
-        .collect();
-
-    let mut saw_null = false;
+    let mut membership = Membership::new(operand, rhs_affs, rhs_colls, scopes, env)?;
     for row in rows {
         env.fn_ctx.charge_steps(1)?;
-        if row.len() != width {
-            return Err(SqlError::runtime("row value width mismatch in IN"));
-        }
-        let mut row_null = false;
-        let mut row_match = true;
-        for i in 0..width {
-            let lv = &lvals_coerced[i];
-            let rv = apply_affinity(row[i].clone(), eff_affs[i]);
-            if lv.is_null() || rv.is_null() {
-                row_null = true;
-                continue;
-            }
-            if mem_compare(lv, &rv, eff_colls[i]) != Ordering::Equal {
-                row_match = false;
-                break;
-            }
-        }
-        if row_match && !row_null {
-            return Ok((SqlValue::Int(i64::from(!not)), false));
-        }
-        if row_match && row_null {
-            saw_null = true;
+        if !membership.offer(row)? {
+            break;
         }
     }
-    if saw_null {
-        Ok((SqlValue::Null, false))
-    } else {
-        Ok((SqlValue::Int(i64::from(not)), false))
-    }
+    Ok((membership.result(not), false))
 }
 
 /// Evaluate a standalone `VIRTUAL` generated column expression (`sqlite3ExprCodeGeneratedColumn`)
