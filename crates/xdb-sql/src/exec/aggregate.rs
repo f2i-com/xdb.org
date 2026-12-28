@@ -12,7 +12,7 @@ use xdb_parser::FromTable;
 
 use super::hashing::{charge_looks, finish, hash_value, mix, Equality, KeyIndex};
 use super::*;
-use crate::catalog::TableMeta;
+use crate::catalog::{IndexedValue, TableMeta};
 
 /// One row for each group, and the results of its aggregates.
 pub(super) type GroupedRows = (Vec<Vec<SqlValue>>, Vec<PrecomputedRow>);
@@ -233,10 +233,27 @@ impl QueryExec<'_> {
             validate()?;
         }
 
-        self.visit_where(core, &source, compiled, outer_scopes, env, &mut |row| {
-            online.add(row)?;
-            Ok(true)
-        })?;
+        let values = match online.single_column() {
+            Some((column, order_matters)) => {
+                let collations = online.collations();
+                let counts = online.counts_rows();
+                self.values_of_column(core, &source, column, &collations, order_matters, counts)?
+            }
+            None => None,
+        };
+        if let Some((column, values)) = values {
+            let mut row = vec![SqlValue::Null; source.rel.columns.len()];
+            for v in values {
+                self.charge_steps(1)?;
+                row[column] = v.value;
+                online.add(&row, i64::try_from(v.count).unwrap_or(i64::MAX))?;
+            }
+        } else {
+            self.visit_where(core, &source, compiled, outer_scopes, env, &mut |row| {
+                online.add(row, 1)?;
+                Ok(true)
+            })?;
+        }
         if online.groups.untouched && !validated {
             validate()?;
         }
@@ -286,6 +303,52 @@ impl QueryExec<'_> {
             slots,
             needed,
         }))
+    }
+
+    /// The different values of a column, if there is an index to find them with, in the order of
+    /// the first rows that have them unless `order_matters` is `false`. `None` if the query needs
+    /// more than that, or if the index takes values for the same that differ by `collations`, of
+    /// which `None` stands for any that is not built in.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn values_of_column(
+        &self,
+        core: &SelectCore,
+        source: &ScannedTable<'_>,
+        column: usize,
+        collations: &[Option<BuiltinCollation>],
+        order_matters: bool,
+        with_counts: bool,
+    ) -> SqlResult<Option<(usize, Vec<IndexedValue>)>> {
+        let ScannedTable { ft, tmeta, .. } = source;
+        if core.where_clause.is_some()
+            || ft.not_indexed
+            || ft.indexed_by.is_some()
+            || !tmeta.has_rowid
+            || source.slots > 0
+            || source.needed.as_deref() != Some(&[column])
+        {
+            return Ok(None);
+        }
+        let index = tmeta.indexes.iter().find(|ix| {
+            let tells_apart = |name: &str| {
+                let own = self.options.collations.find(name).and_then(Equality::new);
+                own.is_some_and(|own| {
+                    let same = |c: &Option<_>| *c == Some(own.kind);
+                    own.kind == BuiltinCollation::Binary || collations.iter().all(same)
+                })
+            };
+            !ix.partial
+                && ix.key_columns.first() == Some(&Some(column))
+                && (ix.key_columns.len() == 1 || !order_matters)
+                && tells_apart(&ix.key_collations[0])
+        });
+        let Some(index) = index else {
+            return Ok(None);
+        };
+        let schema = ft.schema.as_ref().map(|n| n.name.as_str());
+        let meter = self.options.meter.as_deref();
+        let values = (self.catalog).values_in_index(schema, &index.name, with_counts, meter)?;
+        Ok(values.map(|values| (column, values)))
     }
 
     /// Call `visit` for the rows of a table that `WHERE` accepts, until it returns `false`.
@@ -866,20 +929,68 @@ impl Seen {
 }
 
 impl OnlineAggregation<'_, '_> {
-    pub(super) fn add(&mut self, row: &[SqlValue]) -> SqlResult<()> {
+    /// The column whose different values and their numbers of rows are all this depends on, and
+    /// whether the order of the values makes a difference.
+    fn single_column(&self) -> Option<(usize, bool)> {
+        let plan = &self.plan;
+        let mut column = None;
+        let mut is_same = |input: &Input<'_, '_>| match input {
+            Input::Column(i) => *column.get_or_insert(*i) == *i,
+            Input::Expr(_) => false,
+        };
+        let fits = |call: &Call<'_, '_>, arg_is_same: bool| {
+            let once = call.distinct.is_some() || matches!(call.kind, Kind::Extreme { .. });
+            call.filter.is_none()
+                && match call.args.len() {
+                    0 => matches!(call.kind, Kind::Count),
+                    1 => arg_is_same && (once || matches!(call.kind, Kind::Count)),
+                    _ => false,
+                }
+        };
+        let all_fit = plan.keys.iter().all(|(input, _)| is_same(input))
+            && (plan.calls.iter()).all(|call| fits(call, call.args.iter().all(&mut is_same)));
+        let only_counts = plan.calls.iter().all(|c| matches!(c.kind, Kind::Count));
+        let order_matters = !plan.keys.is_empty() || plan.keeps_row || !only_counts;
+        column.filter(|_| all_fit).map(|c| (c, order_matters))
+    }
+
+    /// Does it matter how many rows have the same value?
+    fn counts_rows(&self) -> bool {
+        let counts = |c: &Call<'_, '_>| matches!(c.kind, Kind::Count) && c.distinct.is_none();
+        self.plan.calls.iter().any(counts)
+    }
+
+    /// The collations by which values of the [`Self::single_column`] are told apart.
+    fn collations(&self) -> Vec<Option<BuiltinCollation>> {
+        let keys = self.plan.keys.iter().map(|(_, equality)| Some(equality.kind));
+        let comparing = |c: &&Call<'_, '_>| {
+            c.distinct.is_some() || matches!(c.kind, Kind::Extreme { .. })
+        };
+        let kind_of = |c: &Call<'_, '_>| c.collation.and_then(Equality::new).map(|e| e.kind);
+        keys.chain(self.plan.calls.iter().filter(comparing).map(kind_of)).collect()
+    }
+
+    /// Add `times` rows that are all like `row`. More than one only as [`Self::single_column`]
+    /// allows.
+    pub(super) fn add(&mut self, row: &[SqlValue], times: i64) -> SqlResult<()> {
         let mut scope = self.plan.rel.scope(&[]);
         scope.values = row;
         match self.plan.outer_scopes {
-            [] => self.add_in(row, &[scope]),
+            [] => self.add_in(row, &[scope], times),
             outer => {
                 let mut scopes = outer.to_vec();
                 scopes.push(scope);
-                self.add_in(row, &scopes)
+                self.add_in(row, &scopes, times)
             }
         }
     }
 
-    fn add_in(&mut self, row: &[SqlValue], scopes: &[EvalScope<'_>]) -> SqlResult<()> {
+    fn add_in(
+        &mut self,
+        row: &[SqlValue],
+        scopes: &[EvalScope<'_>],
+        times: i64,
+    ) -> SqlResult<()> {
         let Self {
             plan,
             groups,
@@ -902,7 +1013,7 @@ impl OnlineAggregation<'_, '_> {
             }
             let Some(first) = call.args.first() else {
                 match state {
-                    State::Count(n) => *n += 1,
+                    State::Count(n) => *n += times,
                     State::Other(acc) => acc.step(&[], &env.fn_ctx)?,
                     State::Sum(_) | State::Extreme(..) => {}
                 }
@@ -918,7 +1029,8 @@ impl OnlineAggregation<'_, '_> {
             }
             let decides_row = match state {
                 State::Count(n) => {
-                    *n += i64::from(!v.is_null());
+                    let times = if call.distinct.is_some() { 1 } else { times };
+                    *n += if v.is_null() { 0 } else { times };
                     false
                 }
                 State::Sum(acc) => {

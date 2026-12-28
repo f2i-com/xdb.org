@@ -190,6 +190,16 @@ pub struct RowOrder<'a> {
     pub desc: bool,
 }
 
+/// A value of an indexed column, from [`SqlCatalog::values_in_index`].
+#[derive(Debug, Clone)]
+pub struct IndexedValue {
+    pub value: SqlValue,
+    /// The first row that has the value, if the index has only this column.
+    pub first_rowid: i64,
+    /// How many rows have it. Only right if that was asked for.
+    pub count: u64,
+}
+
 /// One scanned row returned by [`SqlCatalog::scan_table`].
 #[derive(Debug, Clone)]
 pub struct ScannedRow {
@@ -299,6 +309,19 @@ pub trait SqlCatalog {
         _hint: &TableScanHint,
         _meter: Option<&dyn Meter>,
     ) -> SqlResult<Option<u64>> {
+        Ok(None)
+    }
+
+    /// The different values of the first column of an index, in the order of the first rows that
+    /// have them, or in any order if the index has more columns. `None` if storage cannot tell, or
+    /// if there are so many that this is no faster than reading the table.
+    fn values_in_index(
+        &self,
+        _schema: Option<&str>,
+        _index_name: &str,
+        _with_counts: bool,
+        _meter: Option<&dyn Meter>,
+    ) -> SqlResult<Option<Vec<IndexedValue>>> {
         Ok(None)
     }
 

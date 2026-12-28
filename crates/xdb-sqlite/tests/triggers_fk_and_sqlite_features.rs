@@ -5954,12 +5954,13 @@ fn audit5_batch4_dml_triggers_savepoints_and_seed_json() {
 fn prefix_searches_and_first_rows_of_wide_lookups_take_few_steps() {
     let mut conn = SqliteConnection::open_in_memory(ConnectionOptions::default()).unwrap();
     conn.execute(
-        "CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE, code TEXT, ts INT);
+        "CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE, code TEXT, ts INT, kind INT);
          WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 5000)
-         INSERT INTO p SELECT i, char(97 + i % 26) || i, 'C-' || i, i * 37 % 5003 FROM s;
+         INSERT INTO p SELECT i, char(97 + i % 26) || i, 'C-' || i, i * 37 % 5003, i % 7 FROM s;
          CREATE INDEX p_name ON p(name);
          CREATE INDEX p_code ON p(code);
-         CREATE INDEX p_ts ON p(ts);",
+         CREATE INDEX p_ts ON p(ts);
+         CREATE INDEX p_kind ON p(kind);",
     )
     .unwrap();
     let bytes = conn.to_bytes();
@@ -5970,6 +5971,9 @@ fn prefix_searches_and_first_rows_of_wide_lookups_take_few_steps() {
         "SELECT * FROM p WHERE name >= 'c' ORDER BY ts LIMIT 5",
         "SELECT * FROM p WHERE name >= 'c' ORDER BY id DESC LIMIT 5",
         "SELECT *, id AS n FROM p WHERE name LIKE 'a%' ORDER BY n LIMIT 5",
+        "SELECT DISTINCT kind FROM p",
+        "SELECT kind, count(*) FROM p GROUP BY kind ORDER BY count(*) DESC",
+        "SELECT count(DISTINCT kind) FROM p",
     ] {
         let tight = SqliteConnection::open_from_bytes(
             &bytes,

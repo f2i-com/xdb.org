@@ -10,6 +10,7 @@ pub mod database;
 pub mod errors;
 pub mod format;
 mod index_rows;
+mod index_values;
 mod keyed_scan;
 mod lookup;
 mod ordered_scan;

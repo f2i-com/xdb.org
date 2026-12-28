@@ -5133,8 +5133,8 @@ impl<'a> QueryExec<'a> {
             &env,
         )? {
             match joined.take() {
-                Some(joined) => joined.visit(self, &mut |row| online.add(row))?,
-                None => rel.rows.iter().try_for_each(|row| online.add(row))?,
+                Some(joined) => joined.visit(self, &mut |row| online.add(row, 1))?,
+                None => rel.rows.iter().try_for_each(|row| online.add(row, 1))?,
             }
             return online.finish();
         }

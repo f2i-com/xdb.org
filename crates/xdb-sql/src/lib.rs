@@ -15,7 +15,7 @@ pub mod functions;
 pub mod utf8;
 
 pub use catalog::{
-    Bound, ColumnMeta, IndexMeta, MemoryCatalog, PreparedLookup, QueryOptions, QueryParams,
+    Bound, ColumnMeta, IndexMeta, IndexedValue, MemoryCatalog, PreparedLookup, QueryOptions, QueryParams,
     QueryResult, RowOrder, ScannedRow, SqlCatalog, TableMeta, TableScanHint, ViewMeta, VisitRow,
     DEFAULT_MAX_CTE_ITERATIONS,
 };

@@ -1649,6 +1649,11 @@ impl IndexEntryCursor {
         Ok(self.valid)
     }
 
+    /// Is the cursor at an entry?
+    pub(crate) fn is_valid(&self) -> bool {
+        self.valid
+    }
+
     /// Compare the current entry with `key`: negative if the entry is less.
     pub(crate) fn compare(&mut self, key: &mut crate::access::SearchKey) -> SqliteResult<i32> {
         self.check_open()?;
@@ -1664,28 +1669,43 @@ impl IndexEntryCursor {
         self.check_open()?;
         let mut count = 0;
         while self.valid && within(self)? {
-            if let Some((here, on_page)) = self.cur.place_on_leaf().filter(|(i, n)| i + 1 < *n) {
-                let last = on_page - 1;
-                self.cur.move_on_leaf(last);
-                if !within(self)? {
-                    let (mut inside, mut outside) = (here, last);
-                    while outside - inside > 1 {
-                        let middle = inside.midpoint(outside);
-                        self.cur.move_on_leaf(middle);
-                        if within(self)? {
-                            inside = middle;
-                        } else {
-                            outside = middle;
-                        }
-                    }
-                    return Ok(count + (outside - here) as u64);
-                }
-                count += (last - here) as u64;
+            let (passed, at_end) = self.pass_on_page(&mut within)?;
+            count += passed;
+            if at_end {
+                break;
             }
-            count += 1;
             self.valid = self.cur.next()?;
         }
         Ok(count)
+    }
+
+    /// Like [`Self::count_while`], but no further than to the last entry on the page. `within`
+    /// accepts the current entry. The second result is `true` if the cursor is now at an entry it
+    /// rejects, and `false` if it is at the last one it accepts on the page.
+    pub(crate) fn pass_on_page(
+        &mut self,
+        within: &mut impl FnMut(&mut Self) -> SqliteResult<bool>,
+    ) -> SqliteResult<(u64, bool)> {
+        let Some((here, on_page)) = self.cur.place_on_leaf().filter(|(i, n)| i + 1 < *n) else {
+            return Ok((1, false));
+        };
+        let last = on_page - 1;
+        self.cur.move_on_leaf(last);
+        if within(self)? {
+            return Ok(((on_page - here) as u64, false));
+        }
+        let (mut inside, mut outside) = (here, last);
+        while outside - inside > 1 {
+            let middle = inside.midpoint(outside);
+            self.cur.move_on_leaf(middle);
+            if within(self)? {
+                inside = middle;
+            } else {
+                outside = middle;
+            }
+        }
+        self.cur.move_on_leaf(outside);
+        Ok(((outside - here) as u64, true))
     }
 
     /// Decode the `i`-th column of the current index entry (record order).

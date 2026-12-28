@@ -163,7 +163,17 @@ impl QueryExec<'_> {
         if cap == Some(0) {
             return Ok(Some((source.rel, expanded, rows, results)));
         }
-        self.visit_where(core, &source, compiled, outer_scopes, env, &mut |row| {
+        let from_index = match (columns.as_slice(), cap) {
+            ([column, others @ ..], None)
+                if computed.is_empty() && others.iter().all(|c| c == column) =>
+            {
+                let kind = |c: &&Collation| Equality::new(c).map(|e| e.kind);
+                let kinds: Vec<_> = collations.iter().map(kind).collect();
+                self.values_of_column(core, &source, *column, &kinds, true, false)?
+            }
+            _ => None,
+        };
+        let mut add = |row: &[SqlValue]| {
             self.charge_steps(1)?;
             if !computed.is_empty() {
                 let mut scope = rel.scope(&[]);
@@ -200,7 +210,16 @@ impl QueryExec<'_> {
                 results.push(slots);
             }
             Ok(cap.is_none_or(|cap| rows.len() < cap))
-        })?;
+        };
+        if let Some((column, different)) = from_index {
+            let mut row = vec![SqlValue::Null; rel.columns.len()];
+            for v in different {
+                row[column] = v.value;
+                add(&row)?;
+            }
+        } else {
+            self.visit_where(core, &source, compiled, outer_scopes, env, &mut add)?;
+        }
         Ok(Some((source.rel, expanded, rows, results)))
     }
 }

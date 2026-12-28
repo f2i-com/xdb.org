@@ -22,7 +22,7 @@ use xdb_core::{Affinity, Meter, SqlValue};
 use xdb_parser::{expr_children, Expr, IndexOrigin, SelectStmt};
 use xdb_sql::{
     eval_generated_expr, execute_query, execute_select_stmt, Bound, ColumnMeta, IndexMeta,
-    PreparedLookup, QueryOptions, QueryParams, QueryResult, RowOrder, ScannedRow, ScopeColumn,
+    IndexedValue, PreparedLookup, QueryOptions, QueryParams, QueryResult, RowOrder, ScannedRow, ScopeColumn,
     SqlCatalog, SqlError, SqlResult, TableMeta, TableScanHint, TableValuedResult, ViewMeta,
 };
 
@@ -2567,6 +2567,19 @@ impl SqlCatalog for SqliteSqlCatalog<'_> {
             return Ok(None);
         }
         self.count_in_index(hint, meter)
+    }
+
+    fn values_in_index(
+        &self,
+        schema: Option<&str>,
+        index_name: &str,
+        with_counts: bool,
+        meter: Option<&dyn Meter>,
+    ) -> SqlResult<Option<Vec<IndexedValue>>> {
+        if !Self::check_schema(schema) {
+            return Ok(None);
+        }
+        self.different_values(index_name, with_counts, meter)
     }
 
     fn count_table_rows(

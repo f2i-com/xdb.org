@@ -8732,6 +8732,185 @@ fn first_rows_of_a_wide_lookup_match_sqlite() {
     check(&setup, &cases, None);
 }
 
+/// `DISTINCT`, `count(DISTINCT ...)` and `GROUP BY` over columns with an index.
+#[test]
+fn different_values_of_indexed_columns_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE t(id INTEGER PRIMARY KEY, a, b TEXT COLLATE NOCASE, c INT, d INT)"#,
+        r#"WITH RECURSIVE s(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM s WHERE i < 419) INSERT INTO t(a, b, c, d) SELECT CASE i % 12 WHEN 0 THEN 'a' WHEN 1 THEN 'A' WHEN 2 THEN 'b' WHEN 3 THEN 'a ' WHEN 4 THEN 1 WHEN 5 THEN 1.0 WHEN 6 THEN '1' WHEN 7 THEN NULL WHEN 8 THEN x'61' WHEN 9 THEN 2.5 WHEN 10 THEN 'B' WHEN 11 THEN -3 END, CASE i % 5 WHEN 0 THEN 'x' WHEN 1 THEN 'X' WHEN 2 THEN 'y' WHEN 3 THEN NULL ELSE 'x ' END, i % 4, i / 2 FROM s"#,
+        r#"CREATE INDEX t_a ON t(a)"#,
+        r#"CREATE INDEX t_b ON t(b DESC)"#,
+        r#"CREATE INDEX t_c ON t(c, a)"#,
+        r#"CREATE INDEX t_c2 ON t(c)"#,
+        r#"CREATE INDEX t_d ON t(d)"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT DISTINCT a FROM t ORDER BY a, typeof(a)"#,
+            r#"NULL; -3; 1; 2.5; '1'; 'A'; 'B'; 'a'; 'a '; 'b'; x[61]"#,
+        ),
+        (
+            r#"SELECT count(*) FROM (SELECT DISTINCT a FROM t)"#,
+            r#"11"#,
+        ),
+        (
+            r#"SELECT count(DISTINCT a), count(*), count(a) FROM t"#,
+            r#"10,420,385"#,
+        ),
+        (r#"SELECT count(DISTINCT a COLLATE NOCASE) FROM t"#, r#"8"#),
+        (
+            r#"SELECT a, count(*) FROM t GROUP BY a ORDER BY a, 2"#,
+            r#"NULL,35; -3,35; 1,70; 2.5,35; '1',35; 'A',35; 'B',35; 'a',35; 'a ',35; 'b',35; x[61],35"#,
+        ),
+        (
+            r#"SELECT a, count(a), count(DISTINCT a) FROM t GROUP BY 1 ORDER BY 1, 2"#,
+            r#"NULL,0,0; -3,35,1; 1,70,1; 2.5,35,1; '1',35,1; 'A',35,1; 'B',35,1; 'a',35,1; 'a ',35,1; 'b',35,1; x[61],35,1"#,
+        ),
+        (
+            r#"SELECT a, count(*) FROM t GROUP BY a HAVING count(*) > 34 ORDER BY count(*) DESC, a"#,
+            r#"1,70; NULL,35; -3,35; 2.5,35; '1',35; 'A',35; 'B',35; 'a',35; 'a ',35; 'b',35; x[61],35"#,
+        ),
+        (
+            r#"SELECT count(*) FROM t GROUP BY a COLLATE NOCASE ORDER BY 1"#,
+            r#"35; 35; 35; 35; 35; 35; 70; 70; 70"#,
+        ),
+        (
+            r#"SELECT min(a), max(a), count(*) FROM t"#,
+            r#"-3,x[61],420"#,
+        ),
+        (
+            r#"SELECT sum(DISTINCT a), total(DISTINCT a) FROM t"#,
+            r#"1.5,1.5"#,
+        ),
+        (
+            r#"SELECT count(*) FROM (SELECT DISTINCT a FROM t NOT INDEXED)"#,
+            r#"11"#,
+        ),
+        (
+            r#"SELECT count(*) FILTER (WHERE a > 1), count(DISTINCT a) FROM t"#,
+            r#"280,10"#,
+        ),
+        (
+            r#"SELECT DISTINCT a FROM t WHERE d > 100 ORDER BY a, typeof(a)"#,
+            r#"NULL; -3; 1; 2.5; '1'; 'A'; 'B'; 'a'; 'a '; 'b'; x[61]"#,
+        ),
+        (r#"SELECT count(*) FROM (SELECT DISTINCT b FROM t)"#, r#"4"#),
+        (
+            r#"SELECT count(DISTINCT b), count(*), count(b) FROM t"#,
+            r#"3,420,336"#,
+        ),
+        (r#"SELECT count(DISTINCT b COLLATE NOCASE) FROM t"#, r#"3"#),
+        (
+            r#"SELECT b, count(*) FROM t GROUP BY b ORDER BY b, 2"#,
+            r#"NULL,84; 'x',168; 'x ',84; 'y',84"#,
+        ),
+        (
+            r#"SELECT b, count(b), count(DISTINCT b) FROM t GROUP BY 1 ORDER BY 1, 2"#,
+            r#"NULL,0,0; 'x',168,1; 'x ',84,1; 'y',84,1"#,
+        ),
+        (
+            r#"SELECT b, count(*) FROM t GROUP BY b HAVING count(*) > 34 ORDER BY count(*) DESC, b"#,
+            r#"'x',168; NULL,84; 'x ',84; 'y',84"#,
+        ),
+        (
+            r#"SELECT count(*) FROM t GROUP BY b COLLATE NOCASE ORDER BY 1"#,
+            r#"84; 84; 84; 168"#,
+        ),
+        (
+            r#"SELECT min(b), max(b), count(*) FROM t"#,
+            r#"'x','y',420"#,
+        ),
+        (
+            r#"SELECT sum(DISTINCT b), total(DISTINCT b) FROM t"#,
+            r#"0.0,0.0"#,
+        ),
+        (
+            r#"SELECT count(*) FROM (SELECT DISTINCT b FROM t NOT INDEXED)"#,
+            r#"4"#,
+        ),
+        (
+            r#"SELECT count(*) FILTER (WHERE b > 1), count(DISTINCT b) FROM t"#,
+            r#"336,3"#,
+        ),
+        (
+            r#"SELECT DISTINCT b FROM t WHERE d > 100 ORDER BY b, typeof(b)"#,
+            r#"NULL; 'x'; 'x '; 'y'"#,
+        ),
+        (
+            r#"SELECT DISTINCT c FROM t ORDER BY c, typeof(c)"#,
+            r#"0; 1; 2; 3"#,
+        ),
+        (r#"SELECT count(*) FROM (SELECT DISTINCT c FROM t)"#, r#"4"#),
+        (
+            r#"SELECT count(DISTINCT c), count(*), count(c) FROM t"#,
+            r#"4,420,420"#,
+        ),
+        (r#"SELECT count(DISTINCT c COLLATE NOCASE) FROM t"#, r#"4"#),
+        (
+            r#"SELECT c, count(*) FROM t GROUP BY c ORDER BY c, 2"#,
+            r#"0,105; 1,105; 2,105; 3,105"#,
+        ),
+        (
+            r#"SELECT c, count(c), count(DISTINCT c) FROM t GROUP BY 1 ORDER BY 1, 2"#,
+            r#"0,105,1; 1,105,1; 2,105,1; 3,105,1"#,
+        ),
+        (
+            r#"SELECT c, count(*) FROM t GROUP BY c HAVING count(*) > 34 ORDER BY count(*) DESC, c"#,
+            r#"0,105; 1,105; 2,105; 3,105"#,
+        ),
+        (
+            r#"SELECT count(*) FROM t GROUP BY c COLLATE NOCASE ORDER BY 1"#,
+            r#"105; 105; 105; 105"#,
+        ),
+        (r#"SELECT min(c), max(c), count(*) FROM t"#, r#"0,3,420"#),
+        (
+            r#"SELECT sum(DISTINCT c), total(DISTINCT c) FROM t"#,
+            r#"6,6.0"#,
+        ),
+        (
+            r#"SELECT count(*) FROM (SELECT DISTINCT c FROM t NOT INDEXED)"#,
+            r#"4"#,
+        ),
+        (
+            r#"SELECT count(*) FILTER (WHERE c > 1), count(DISTINCT c) FROM t"#,
+            r#"210,4"#,
+        ),
+        (
+            r#"SELECT DISTINCT c FROM t WHERE d > 100 ORDER BY c, typeof(c)"#,
+            r#"0; 1; 2; 3"#,
+        ),
+        (
+            r#"SELECT count(DISTINCT d), count(DISTINCT id) FROM t"#,
+            r#"210,420"#,
+        ),
+        (
+            r#"SELECT d, count(*) FROM t GROUP BY d ORDER BY 2 DESC, 1 LIMIT 5"#,
+            r#"0,2; 1,2; 2,2; 3,2; 4,2"#,
+        ),
+        (
+            r#"SELECT count(*) FROM (SELECT DISTINCT d FROM t)"#,
+            r#"210"#,
+        ),
+        (r#"DELETE FROM t WHERE c = 1"#, r#""#),
+        (
+            r#"SELECT c, count(*) FROM t GROUP BY c ORDER BY c"#,
+            r#"0,105; 1,105; 2,105; 3,105"#,
+        ),
+        (r#"SELECT count(DISTINCT c) FROM t"#, r#"4"#),
+        (r#"DELETE FROM t"#, r#""#),
+        (r#"SELECT DISTINCT c FROM t"#, r#"0; 1; 2; 3"#),
+        (
+            r#"SELECT count(DISTINCT c), count(*), max(c) FROM t"#,
+            r#"4,420,3"#,
+        ),
+        (
+            r#"SELECT c, count(*) FROM t GROUP BY c"#,
+            r#"0,105; 1,105; 2,105; 3,105"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
 /// Steps charged by `sql` on a database of 2,000 users and 6,000 posts.
 fn steps_for(sql: &str) -> u64 {
     let meter = Arc::new(BudgetMeter::new(ResourceLimits::default()));
