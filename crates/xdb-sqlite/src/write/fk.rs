@@ -3,19 +3,20 @@
 //! foreign key DDL rewriters.
 
 use xdb_core::value::{apply_affinity, mem_compare, CollationRegistry};
-use xdb_core::{Meter, SqlValue};
+use xdb_core::{Affinity, Meter, SqlValue};
 use xdb_parser::{
     parse_statement, ColumnConstraint, ForeignKeyDefinition, ParseOptions, Statement,
     TableConstraint,
 };
-use xdb_sql::QueryOptions;
+use xdb_sql::{Bound, QueryOptions, SqlCatalog, TableScanHint};
 
 use crate::database::{ColumnSpec, ScanOptions, SqliteDatabase};
 use crate::errors::{SqliteError, SqliteResult};
-use crate::schema::{ColumnHiddenKind, SchemaCatalog, TableInfo};
-use crate::sql::VirtualColumnPlan;
+use crate::keyed_scan::index_has_key;
+use crate::schema::{ColumnHiddenKind, IndexInfo, SchemaCatalog, TableInfo};
+use crate::sql::{estimate_vals_bytes, live_catalog_for, VirtualColumnPlan};
 use crate::write::rename::{replace_names, NewName};
-use crate::write::btree::table_get_record_fields;
+use crate::write::btree::table_contains_rowid;
 use crate::write::pager::WritePager;
 
 struct FkMemGuard<'a> {
@@ -154,6 +155,26 @@ pub(crate) fn resolve_parent_key_cids(
     Ok(parent_cids)
 }
 
+/// The columns of `parent` that `fk` refers to by name or as the primary key, whether or not they
+/// can be a parent key. `None` if there are no such columns.
+pub(crate) fn named_parent_cids(
+    parent: &TableInfo,
+    fk: &ForeignKeyDefinition,
+) -> Option<Vec<usize>> {
+    let column = |name: &String| {
+        let mut columns = parent.columns.iter();
+        columns.position(|c| c.name.eq_ignore_ascii_case(name))
+    };
+    match fk.to.as_deref() {
+        None | Some([]) => {
+            let key = parent.primary_key.iter();
+            let cids: Option<Vec<usize>> = key.map(|&cid| usize::try_from(cid).ok()).collect();
+            cids.filter(|cids| !cids.is_empty())
+        }
+        Some(names) => names.iter().map(column).collect(),
+    }
+}
+
 /// Compare two key tuples using the parent table's column affinities and collations.
 pub(crate) fn fk_keys_match(
     parent: &TableInfo,
@@ -207,15 +228,16 @@ fn build_virtual_plan_if_needed<'a>(
 }
 
 /// Returns true if `parent` currently contains at least one row matching `child_vals` on `parent_cids`.
-pub(crate) fn parent_has_key(
+/// `view` is only called if the database has to be opened for it.
+pub(crate) fn parent_has_key<'v>(
     pager: &WritePager,
-    view: &SqliteDatabase,
+    view: &dyn Fn() -> SqliteResult<&'v SqliteDatabase>,
     parent: &TableInfo,
     parent_cids: &[usize],
     child_vals: &[SqlValue],
     qopts: &QueryOptions,
 ) -> SqliteResult<bool> {
-    // O(log N) fast path when referencing a single-column INTEGER PRIMARY KEY!
+    // The rowid can be looked up without `view`.
     if !parent.without_rowid && parent_cids.len() == 1 && parent.ipk_column == Some(parent_cids[0])
     {
         let pcol = &parent.columns[parent_cids[0]];
@@ -223,11 +245,32 @@ pub(crate) fn parent_has_key(
         let SqlValue::Int(rid) = coerced else {
             return Ok(false);
         };
-        return Ok(
-            table_get_record_fields(pager, parent.root_page, rid, pager.encoding())?.is_some(),
-        );
+        return table_contains_rowid(pager, parent.root_page, rid);
     }
-    parent_has_key_scan(view, parent, parent_cids, child_vals, qopts)
+    parent_has_key_scan(view()?, parent, parent_cids, child_vals, qopts)
+}
+
+/// The unique index over the parent key and the key to look up in it for `child_vals`.
+fn parent_key_index<'a>(
+    parent: &'a TableInfo,
+    parent_cids: &[usize],
+    child_vals: &[SqlValue],
+) -> Option<(&'a IndexInfo, Vec<SqlValue>)> {
+    parent.indexes.iter().find_map(|index| {
+        if !index.unique || index.partial || index.key_count != parent_cids.len() {
+            return None;
+        }
+        let key = index.columns[..index.key_count].iter().map(|key| {
+            let i = parent_cids
+                .iter()
+                .position(|&cid| usize::try_from(key.cid) == Ok(cid))?;
+            let column = &parent.columns[parent_cids[i]];
+            key.collation
+                .eq_ignore_ascii_case(&column.collation)
+                .then(|| apply_affinity(child_vals[i].clone(), column.affinity))
+        });
+        Some((index.as_ref(), key.collect::<Option<_>>()?))
+    })
 }
 
 fn parent_has_key_scan(
@@ -246,7 +289,17 @@ fn parent_has_key_scan(
         let SqlValue::Int(rid) = coerced else {
             return Ok(false);
         };
-        return Ok(reader.get(rid, None)?.is_some());
+        // Only whether there is a row matters, and `VIRTUAL` columns could not be read.
+        let nothing = ScanOptions {
+            columns: Some(Vec::new()),
+            rowid: true,
+        };
+        return Ok(reader.get(rid, Some(&nothing))?.is_some());
+    }
+    if let Some((index, key)) = parent_key_index(parent, parent_cids, child_vals) {
+        if let Some(found) = index_has_key(db, &reader, index, &key, qopts)? {
+            return Ok(found);
+        }
     }
     if let Some(vplan) = build_virtual_plan_if_needed(parent, parent_cids)? {
         let mut virt_qopts = qopts.clone();
@@ -303,8 +356,145 @@ fn parent_has_key_scan(
     Ok(false)
 }
 
-/// Count rows in `child` whose `fk.from` columns match `parent_vals` (using `parent`'s affinity
-/// and collation), optionally skipping a specific self-referencing row currently being mutated.
+/// How to look up the rows of `child` that refer to the parent key `parent_vals`. `None` if only
+/// reading the whole table finds them all: values of the child are converted to the type of the
+/// parent before they are compared, which must not change them.
+fn child_rows_hint(
+    child: &TableInfo,
+    fk: &ForeignKeyDefinition,
+    parent: &TableInfo,
+    parent_cids: &[usize],
+    parent_vals: &[SqlValue],
+) -> Option<TableScanHint> {
+    let whole = |a: Affinity| matches!(a, Affinity::Integer | Affinity::Numeric);
+    let stays_same = |i: usize| {
+        let of_child = child.columns[fk.from[i]].affinity;
+        let of_parent = parent.columns[parent_cids[i]].affinity;
+        of_child == of_parent
+            || of_parent == Affinity::Blob
+            || (whole(of_child) && whole(of_parent))
+    };
+    if !child.without_rowid {
+        let mut keys = fk.from.iter().zip(parent_vals).enumerate();
+        let rowid = keys.find_map(|(i, (&cid, value))| match value {
+            SqlValue::Int(id) if child.ipk_column == Some(cid) && stays_same(i) => Some(*id),
+            _ => None,
+        });
+        if let Some(id) = rowid {
+            let id = Bound::Included(SqlValue::Int(id));
+            return Some(TableScanHint::RowidRange {
+                low: id.clone(),
+                high: id,
+            });
+        }
+    }
+    let known_keys = |index: &IndexInfo| -> Vec<SqlValue> {
+        let keys = index.columns[..index.key_count].iter();
+        keys.map_while(|key| {
+            let is_key = |&cid: &usize| usize::try_from(key.cid) == Ok(cid);
+            let i = fk.from.iter().position(is_key)?;
+            let collation = &parent.columns[parent_cids[i]].collation;
+            (stays_same(i) && key.collation.eq_ignore_ascii_case(collation))
+                .then(|| parent_vals[i].clone())
+        })
+        .collect()
+    };
+    let (index_name, values) = child
+        .indexes
+        .iter()
+        .filter(|index| !index.partial)
+        .map(|index| (&index.name, known_keys(index)))
+        .max_by_key(|(_, values)| values.len())
+        .filter(|(_, values)| !values.is_empty())?;
+    // As a union, so that rows come in the order of the table.
+    Some(TableScanHint::Union {
+        hints: vec![TableScanHint::IndexEq {
+            index_name: index_name.clone(),
+            values,
+        }],
+    })
+}
+
+/// A row and its rowid, if the table has one.
+pub(crate) type RowAndId = (Option<i64>, Vec<SqlValue>);
+
+/// The rows of `child` whose `fk.from` columns match `parent_vals` (using `parent`'s affinity and
+/// collation), in the order of the table.
+pub(crate) fn matching_child_rows(
+    db: &SqliteDatabase,
+    child: &TableInfo,
+    fk: &ForeignKeyDefinition,
+    parent: &TableInfo,
+    parent_cids: &[usize],
+    parent_vals: &[SqlValue],
+    qopts: &QueryOptions,
+) -> SqliteResult<Vec<RowAndId>> {
+    if parent_vals.iter().any(SqlValue::is_null) {
+        return Ok(Vec::new());
+    }
+    let mut qopts = qopts.clone();
+    qopts.in_trigger = false;
+    let meter = qopts.meter.as_deref();
+    let mut mem = FkMemGuard::new(meter);
+    let mut matched = Vec::new();
+    let mut child_vals = Vec::with_capacity(fk.from.len());
+    let mut offer = |rowid: Option<i64>, row: Vec<SqlValue>| -> SqliteResult<()> {
+        child_vals.clear();
+        for &cid in &fk.from {
+            match row.get(cid) {
+                None | Some(SqlValue::Null) => return Ok(()),
+                Some(value) => child_vals.push(value.clone()),
+            }
+        }
+        if fk_keys_match(parent, parent_cids, &child_vals, parent_vals, &qopts.collations)? {
+            mem.reserve(estimate_vals_bytes(&row).saturating_add(24))?;
+            matched.push((rowid, row));
+        }
+        Ok(())
+    };
+
+    if let Some(hint) = child_rows_hint(child, fk, parent, parent_cids, parent_vals) {
+        let catalog = live_catalog_for(db, &qopts);
+        for row in catalog.scan_table(None, &child.name, &hint, None, meter)? {
+            offer(row.rowid, row.values)?;
+        }
+        return Ok(matched);
+    }
+
+    let child_vplan = build_virtual_plan_if_needed(child, &fk.from)?;
+    let reader = db.table(&child.name)?;
+    let stored_cids: Vec<usize> = child
+        .columns
+        .iter()
+        .filter(|c| c.hidden != ColumnHiddenKind::Virtual)
+        .map(|c| c.cid)
+        .collect();
+    let scan_opts = ScanOptions {
+        columns: Some(stored_cids.iter().map(|&c| ColumnSpec::Cid(c)).collect()),
+        rowid: false,
+    };
+    let mut cur = reader.cursor(Some(&scan_opts))?;
+    while cur.next()? {
+        if let Some(m) = meter {
+            m.charge_steps(1)?;
+        }
+        let rowid = match child.without_rowid {
+            true => None,
+            false => Some(cur.rowid()?),
+        };
+        let raw = cur.row()?;
+        let mut full = vec![SqlValue::Null; child.columns.len()];
+        for (&cid, val) in stored_cids.iter().zip(raw) {
+            full[cid] = val;
+        }
+        eval_virtual_cols_in_place(child, &mut full, child_vplan.as_ref(), &qopts)?;
+        offer(rowid, full)?;
+    }
+    Ok(matched)
+}
+
+/// Count the rows [`matching_child_rows`] finds, optionally without a self-referencing row that is
+/// being changed.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn count_child_refs_matching_parent_key(
     db: &SqliteDatabase,
@@ -317,98 +507,32 @@ pub(crate) fn count_child_refs_matching_parent_key(
     skip_self_wr_pk: Option<&[SqlValue]>,
     qopts: &QueryOptions,
 ) -> SqliteResult<i64> {
-    if parent_vals.iter().any(SqlValue::is_null) {
-        return Ok(0);
-    }
-    let meter = qopts.meter.as_deref();
-    let child_vplan = build_virtual_plan_if_needed(child, &fk.from)?;
-    let mut virt_qopts = qopts.clone();
-    virt_qopts.in_trigger = false;
-    let reader = db.table(&child.name)?;
-    let stored_cids: Vec<usize> = child
-        .columns
-        .iter()
-        .filter(|c| c.hidden != ColumnHiddenKind::Virtual)
-        .map(|c| c.cid)
-        .collect();
-    let scan_opts = ScanOptions {
-        columns: Some(stored_cids.iter().map(|&c| ColumnSpec::Cid(c)).collect()),
-        rowid: false,
+    let key_of_child = child.indexes.iter().find(|ix| ix.without_rowid_primary_key);
+    let is_skipped = |rowid: Option<i64>, row: &[SqlValue]| -> SqliteResult<bool> {
+        let (true, Some(skip), Some(key)) = (child.without_rowid, skip_self_wr_pk, key_of_child)
+        else {
+            return Ok(rowid.is_some() && rowid == skip_self_rowid);
+        };
+        if key.key_count != skip.len() {
+            return Ok(false);
+        }
+        for (column, skip) in key.columns[..key.key_count].iter().zip(skip) {
+            let collation = qopts
+                .collations
+                .find(&column.collation)
+                .ok_or_else(|| SqliteError::UnknownCollation(column.collation.clone()))?;
+            let value = usize::try_from(column.cid).ok().and_then(|cid| row.get(cid));
+            let is_same = |v| mem_compare(v, skip, Some(collation)) == std::cmp::Ordering::Equal;
+            if !value.is_some_and(is_same) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     };
-    let wr_pk_cids: Vec<(usize, String)> = if child.without_rowid && skip_self_wr_pk.is_some() {
-        child
-            .indexes
-            .iter()
-            .find(|ix| ix.without_rowid_primary_key)
-            .map(|ix| {
-                ix.columns[..ix.key_count]
-                    .iter()
-                    .filter(|ic| ic.cid >= 0)
-                    .map(|ic| (ic.cid as usize, ic.collation.clone()))
-                    .collect()
-            })
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let mut cur = reader.cursor(Some(&scan_opts))?;
     let mut count = 0i64;
-    let mut cvals = Vec::with_capacity(fk.from.len());
-    while cur.next()? {
-        if let Some(m) = meter {
-            m.charge_steps(1)?;
-        }
-        if !child.without_rowid {
-            if let Some(skip_rid) = skip_self_rowid {
-                if cur.rowid()? == skip_rid {
-                    continue;
-                }
-            }
-        }
-        let raw = cur.row()?;
-        let mut full = vec![SqlValue::Null; child.columns.len()];
-        for (&cid, val) in stored_cids.iter().zip(raw) {
-            full[cid] = val;
-        }
-        if child.without_rowid {
-            if let Some(skip_pk) = skip_self_wr_pk {
-                if wr_pk_cids.len() == skip_pk.len() {
-                    let mut all_eq = true;
-                    for (i, (cid, cname)) in wr_pk_cids.iter().enumerate() {
-                        let coll = qopts
-                            .collations
-                            .find(cname)
-                            .ok_or_else(|| SqliteError::UnknownCollation(cname.clone()))?;
-                        if mem_compare(&full[*cid], &skip_pk[i], Some(coll))
-                            != std::cmp::Ordering::Equal
-                        {
-                            all_eq = false;
-                            break;
-                        }
-                    }
-                    if all_eq {
-                        continue;
-                    }
-                }
-            }
-        }
-        eval_virtual_cols_in_place(child, &mut full, child_vplan.as_ref(), &virt_qopts)?;
-        cvals.clear();
-        let mut any_null = false;
-        for &fcid in &fk.from {
-            let v = full.get(fcid).cloned().unwrap_or(SqlValue::Null);
-            if v.is_null() {
-                any_null = true;
-                break;
-            }
-            cvals.push(v);
-        }
-        if any_null {
-            continue;
-        }
-        if fk_keys_match(parent, parent_cids, &cvals, parent_vals, &qopts.collations)? {
-            count = count.saturating_add(1);
-        }
+    for (rowid, row) in matching_child_rows(db, child, fk, parent, parent_cids, parent_vals, qopts)?
+    {
+        count += i64::from(!is_skipped(rowid, &row)?);
     }
     Ok(count)
 }

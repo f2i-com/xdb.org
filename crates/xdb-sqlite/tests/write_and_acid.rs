@@ -1652,15 +1652,18 @@ fn pass4_audit_storage_btree_and_sql_verified_by_c_sqlite() {
     })
     .unwrap();
 
-    // 2a. UPSERT DO UPDATE sees flushed sqlite_sequence from earlier rows in same INSERT!
+    // 2a. SQLite writes sqlite_sequence at the end of an INSERT: its UPSERT does not see new rowids.
     c.execute(
         "CREATE TABLE seq_up (id INTEGER PRIMARY KEY AUTOINCREMENT, k INT UNIQUE, seen_seq INT);
          INSERT INTO seq_up(k, seen_seq) VALUES (1, 0), (2, 0), (1, 0)
            ON CONFLICT(k) DO UPDATE SET seen_seq = (SELECT seq FROM sqlite_sequence WHERE name = 'seq_up');",
     )
     .unwrap();
-    let seen = c.query("SELECT seen_seq FROM seq_up WHERE k = 1").unwrap();
-    assert!(seen.rows[0][0].exact_eq(&SqlValue::Int(2)));
+    let seen = c
+        .query("SELECT seen_seq, (SELECT seq FROM sqlite_sequence) FROM seq_up WHERE k = 1")
+        .unwrap();
+    assert!(seen.rows[0][0].is_null());
+    assert!(seen.rows[0][1].exact_eq(&SqlValue::Int(3)));
 
     // 2b. Partial index WHERE COLLATE must match structurally (`COLLATE NOCASE` != `BINARY`).
     c.execute(

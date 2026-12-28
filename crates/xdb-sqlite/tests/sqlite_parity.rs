@@ -7057,6 +7057,419 @@ fn assignments_to_several_columns_match_sqlite() {
     check(&setup, &cases, None);
 }
 
+/// What foreign keys check and change, with and without an index on the columns that refer.
+#[test]
+fn foreign_keys_match_sqlite() {
+    let setup = [
+        r#"PRAGMA foreign_keys = ON"#,
+        r#"CREATE TABLE p(id INTEGER PRIMARY KEY, code TEXT UNIQUE COLLATE NOCASE, x INT, y INT, UNIQUE(x, y))"#,
+        r#"CREATE TABLE ci(id INTEGER PRIMARY KEY, p INT REFERENCES p(id) ON DELETE CASCADE ON UPDATE CASCADE, w)"#,
+        r#"CREATE INDEX ci_p ON ci(p)"#,
+        r#"CREATE TABLE cn(id INTEGER PRIMARY KEY, code TEXT REFERENCES p(code) ON DELETE SET NULL ON UPDATE CASCADE, w)"#,
+        r#"CREATE TABLE c2(id INTEGER PRIMARY KEY, x INT, y INT, FOREIGN KEY(x, y) REFERENCES p(x, y) ON DELETE RESTRICT)"#,
+        r#"CREATE TABLE g(id INTEGER PRIMARY KEY, c INT REFERENCES ci(id) ON DELETE CASCADE, note TEXT)"#,
+        r#"CREATE TABLE cv(id INTEGER PRIMARY KEY, a INT, h AS (a) VIRTUAL, FOREIGN KEY(a) REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED)"#,
+        r#"INSERT INTO p VALUES (1, 'a', 1, 1), (2, 'b', 1, 2), (3, 'c', 2, 1), (4, 'd', 2, NULL), (5, NULL, 3, 3)"#,
+        r#"INSERT INTO ci SELECT id + 10, id, 'w' || id FROM p"#,
+        r#"INSERT INTO ci SELECT id + 20, id, 'v' || id FROM p WHERE id < 4"#,
+        r#"INSERT INTO cn VALUES (1, 'A', 1), (2, 'b', 2), (3, 'C', 3), (4, NULL, 4)"#,
+        r#"INSERT INTO c2 VALUES (1, 1, 1), (2, 2, NULL), (3, NULL, 9)"#,
+        r#"INSERT INTO g SELECT id, id, 'g' FROM ci"#,
+    ];
+    let cases = [
+        (
+            r#"INSERT INTO ci VALUES (90, 99, 0)"#,
+            r#"error: FOREIGN KEY constraint failed"#,
+        ),
+        (
+            r#"INSERT INTO cn VALUES (90, 'zz', 0)"#,
+            r#"error: FOREIGN KEY constraint failed"#,
+        ),
+        (
+            r#"INSERT INTO c2 VALUES (90, 1, 9)"#,
+            r#"error: FOREIGN KEY constraint failed"#,
+        ),
+        (r#"INSERT INTO c2 VALUES (90, 9, NULL)"#, r#""#),
+        (r#"UPDATE ci SET w = w || '!' WHERE p = 1"#, r#""#),
+        (
+            r#"UPDATE ci SET p = 99 WHERE id = 11"#,
+            r#"error: FOREIGN KEY constraint failed"#,
+        ),
+        (r#"UPDATE ci SET p = 2 WHERE id = 11"#, r#""#),
+        (
+            r#"DELETE FROM p WHERE id = 1"#,
+            r#"error: FOREIGN KEY constraint failed"#,
+        ),
+        (r#"DELETE FROM p WHERE id = 2"#, r#""#),
+        (
+            r#"SELECT * FROM ci"#,
+            r#"11,1,'w1'; 12,2,'w2'; 13,3,'w3'; 14,4,'w4'; 15,5,'w5'; 21,1,'v1'; 22,2,'v2'; 23,3,'v3'"#,
+        ),
+        (
+            r#"SELECT * FROM cn"#,
+            r#"1,'A',1; 2,'b',2; 3,'C',3; 4,NULL,4"#,
+        ),
+        (
+            r#"SELECT * FROM g"#,
+            r#"11,11,'g'; 12,12,'g'; 13,13,'g'; 14,14,'g'; 15,15,'g'; 21,21,'g'; 22,22,'g'; 23,23,'g'"#,
+        ),
+        (r#"UPDATE p SET id = id + 100 WHERE id = 3"#, r#""#),
+        (
+            r#"SELECT * FROM ci"#,
+            r#"11,1,'w1'; 12,2,'w2'; 13,3,'w3'; 14,4,'w4'; 15,5,'w5'; 21,1,'v1'; 22,2,'v2'; 23,3,'v3'"#,
+        ),
+        (r#"UPDATE p SET code = 'CC' WHERE id = 103"#, r#""#),
+        (
+            r#"SELECT * FROM cn"#,
+            r#"1,'A',1; 2,'b',2; 3,'C',3; 4,NULL,4"#,
+        ),
+        (
+            r#"UPDATE p SET x = 7 WHERE id = 1"#,
+            r#"error: FOREIGN KEY constraint failed"#,
+        ),
+        (r#"UPDATE p SET x = 7 WHERE id = 103"#, r#""#),
+        (r#"UPDATE p SET x = x, y = y"#, r#""#),
+        (r#"BEGIN"#, r#""#),
+        (
+            r#"INSERT INTO cv(id, a) VALUES (1, 50), (2, 51)"#,
+            r#"error: FOREIGN KEY constraint failed"#,
+        ),
+        (r#"PRAGMA foreign_key_check"#, r#""#),
+        (
+            r#"COMMIT"#,
+            r#"error: cannot commit - no transaction is active"#,
+        ),
+        (r#"INSERT INTO p(id) VALUES (50)"#, r#""#),
+        (r#"DELETE FROM cv WHERE id = 2"#, r#""#),
+        (
+            r#"COMMIT"#,
+            r#"error: cannot commit - no transaction is active"#,
+        ),
+        (r#"PRAGMA foreign_key_check(cv)"#, r#""#),
+        (r#"INSERT OR REPLACE INTO p VALUES (103, 'n', 8, 8)"#, r#""#),
+        (
+            r#"SELECT * FROM ci"#,
+            r#"11,1,'w1'; 12,2,'w2'; 13,3,'w3'; 14,4,'w4'; 15,5,'w5'; 21,1,'v1'; 22,2,'v2'; 23,3,'v3'"#,
+        ),
+        (
+            r#"SELECT * FROM cn"#,
+            r#"1,'A',1; 2,'b',2; 3,'C',3; 4,NULL,4"#,
+        ),
+        (
+            r#"SELECT * FROM g"#,
+            r#"11,11,'g'; 12,12,'g'; 13,13,'g'; 14,14,'g'; 15,15,'g'; 21,21,'g'; 22,22,'g'; 23,23,'g'"#,
+        ),
+        (
+            r#"SELECT * FROM p"#,
+            r#"1,'a',1,1; 2,'b',1,2; 3,'c',2,1; 4,'d',2,NULL; 5,NULL,3,3"#,
+        ),
+        (r#"PRAGMA foreign_keys = OFF"#, r#""#),
+        (
+            r#"DELETE FROM p WHERE id < 100"#,
+            r#"error: FOREIGN KEY constraint failed"#,
+        ),
+        (r#"PRAGMA foreign_keys = ON"#, r#""#),
+        (r#"PRAGMA foreign_key_check"#, r#""#),
+        (r#"PRAGMA integrity_check"#, r#"'ok'"#),
+    ];
+    check(&setup, &cases, None);
+}
+
+/// Foreign keys between rows of one table, which one statement may add, replace or delete.
+#[test]
+fn foreign_keys_to_the_same_table_match_sqlite() {
+    let setup = [
+        r#"PRAGMA foreign_keys = ON"#,
+        r#"CREATE TABLE t(id INT PRIMARY KEY, k INT UNIQUE, p INT REFERENCES t(id))"#,
+        r#"CREATE TABLE c(id INT PRIMARY KEY, k INT UNIQUE, p INT REFERENCES c(id) ON DELETE CASCADE)"#,
+        r#"CREATE TABLE d(id INTEGER PRIMARY KEY, p INT REFERENCES d(id) DEFERRABLE INITIALLY DEFERRED)"#,
+        r#"INSERT INTO t VALUES (1, 1, 2), (2, 2, 3), (3, 3, 1), (4, 4, 4), (6, 6, 2)"#,
+        r#"INSERT INTO c SELECT * FROM t"#,
+    ];
+    let cases = [
+        (r#"INSERT INTO d VALUES (1, 2), (2, 3), (3, 1)"#, r#""#),
+        (
+            r#"INSERT INTO d VALUES (4, 5), (5, 6)"#,
+            r#"error: FOREIGN KEY constraint failed"#,
+        ),
+        (r#"SELECT * FROM d"#, r#""#),
+        (
+            r#"UPDATE OR REPLACE t SET k = 0"#,
+            r#"error: FOREIGN KEY constraint failed"#,
+        ),
+        (
+            r#"UPDATE OR REPLACE t SET k = k + 1"#,
+            r#"error: FOREIGN KEY constraint failed"#,
+        ),
+        (
+            r#"UPDATE OR REPLACE t SET k = 2 WHERE id = 3"#,
+            r#"error: FOREIGN KEY constraint failed"#,
+        ),
+        (
+            r#"UPDATE OR REPLACE t SET k = 1 WHERE id = 4"#,
+            r#"error: FOREIGN KEY constraint failed"#,
+        ),
+        (
+            r#"UPDATE OR REPLACE t SET k = 1, p = 4 WHERE id = 3"#,
+            r#""#,
+        ),
+        (r#"SELECT * FROM t"#, r#"1,1,2; 2,2,3; 3,3,1; 4,4,4; 6,6,2"#),
+        (
+            r#"UPDATE OR REPLACE t SET k = 6, p = 4 WHERE id = 4"#,
+            r#""#,
+        ),
+        (r#"SELECT * FROM t"#, r#"1,1,2; 2,2,3; 3,3,1; 4,4,4; 6,6,2"#),
+        (
+            r#"UPDATE t SET id = 9 WHERE id = 4"#,
+            r#"error: FOREIGN KEY constraint failed"#,
+        ),
+        (
+            r#"DELETE FROM t WHERE id = 1"#,
+            r#"error: FOREIGN KEY constraint failed"#,
+        ),
+        (
+            r#"DELETE FROM t WHERE id IN (1, 2, 3)"#,
+            r#"error: FOREIGN KEY constraint failed"#,
+        ),
+        (r#"SELECT * FROM t"#, r#"1,1,2; 2,2,3; 3,3,1; 4,4,4; 6,6,2"#),
+        (r#"UPDATE OR REPLACE c SET k = 2 WHERE id = 3"#, r#""#),
+        (r#"SELECT * FROM c"#, r#"1,1,2; 2,2,3; 3,3,1; 4,4,4; 6,6,2"#),
+        (
+            r#"INSERT INTO c VALUES (5, 5, 4), (7, 7, 5), (8, 8, 8)"#,
+            r#""#,
+        ),
+        (r#"UPDATE OR REPLACE c SET k = k + 1 WHERE id > 4"#, r#""#),
+        (r#"SELECT * FROM c"#, r#"1,1,2; 2,2,3; 3,3,1; 4,4,4; 6,6,2"#),
+        (r#"DELETE FROM c WHERE id = 4"#, r#""#),
+        (r#"SELECT * FROM c"#, r#"1,1,2; 2,2,3; 3,3,1; 4,4,4; 6,6,2"#),
+        (r#"PRAGMA foreign_key_check"#, r#""#),
+        (r#"PRAGMA integrity_check"#, r#"'ok'"#),
+    ];
+    check(&setup, &cases, None);
+}
+
+/// Rows that triggers add to a table while rows of it move, which must not overwrite each other.
+#[test]
+fn triggers_that_insert_into_the_same_table_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE t(id INTEGER PRIMARY KEY, k INT, w TEXT)"#,
+        r#"CREATE INDEX t_k ON t(k)"#,
+        r#"CREATE TABLE a(id INTEGER PRIMARY KEY AUTOINCREMENT, k INT UNIQUE, w TEXT)"#,
+        r#"CREATE TABLE log(n INTEGER PRIMARY KEY, w TEXT)"#,
+        r#"CREATE TRIGGER t_u AFTER UPDATE ON t WHEN new.k < 100 BEGIN INSERT INTO t(k, w) VALUES (old.k + 100, 'copy of ' || old.id); END"#,
+        r#"CREATE TRIGGER a_i AFTER INSERT ON a BEGIN INSERT INTO log(w) VALUES ('+' || new.id); END"#,
+        r#"CREATE TRIGGER a_u BEFORE UPDATE ON a BEGIN INSERT INTO log(w) VALUES (old.id || '>' || new.w); INSERT INTO a(k, w) SELECT old.k + 1000, 'more' WHERE old.k < 1000; END"#,
+        r#"CREATE TABLE v(id INTEGER PRIMARY KEY, k UNIQUE, a)"#,
+        r#"CREATE TRIGGER v_u AFTER UPDATE ON v BEGIN INSERT INTO v(k, a) VALUES (NULL, 't' || old.id); END"#,
+        r#"CREATE TABLE q(id INTEGER PRIMARY KEY, k INT UNIQUE, a)"#,
+        r#"CREATE TABLE n(id INTEGER PRIMARY KEY AUTOINCREMENT, k INT UNIQUE, seen INT)"#,
+        r#"CREATE TRIGGER q_u BEFORE UPDATE ON q BEGIN INSERT INTO q(k, a) VALUES (NULL, 't' || old.id); END"#,
+        r#"INSERT INTO v VALUES (0, 0, 0), (1, 1, 1), (2, 2, 2), (3, 3, 3)"#,
+        r#"INSERT INTO q SELECT * FROM v"#,
+        r#"INSERT INTO t VALUES (1, 1, 'one'), (2, 2, 'two'), (3, 3, 'three')"#,
+        r#"INSERT INTO a(k, w) VALUES (1, 'x'), (2, 'y')"#,
+    ];
+    let cases = [
+        (
+            r#"UPDATE t SET id = id + 10"#,
+            r#"error: UNIQUE constraint failed: t.id"#,
+        ),
+        (r#"SELECT * FROM t"#, r#"1,1,'one'; 2,2,'two'; 3,3,'three'"#),
+        (r#"SELECT k FROM t ORDER BY k"#, r#"1; 2; 3"#),
+        (r#"PRAGMA integrity_check"#, r#"'ok'"#),
+        (
+            r#"INSERT INTO t VALUES (13, 5, 'upsert'), (40, 6, 'new') ON CONFLICT(id) DO UPDATE SET id = 50, w = excluded.w"#,
+            r#""#,
+        ),
+        (r#"SELECT * FROM t"#, r#"1,1,'one'; 2,2,'two'; 3,3,'three'"#),
+        (r#"INSERT INTO t(k) VALUES (200)"#, r#""#),
+        (r#"UPDATE t SET id = 1000 - id WHERE k < 100"#, r#""#),
+        (r#"SELECT * FROM t"#, r#"1,1,'one'; 2,2,'two'; 3,3,'three'"#),
+        (r#"UPDATE OR REPLACE t SET id = 990 WHERE k = 2"#, r#""#),
+        (r#"SELECT * FROM t"#, r#"1,1,'one'; 2,2,'two'; 3,3,'three'"#),
+        (r#"PRAGMA integrity_check"#, r#"'ok'"#),
+        (
+            r#"INSERT INTO a(k, w) VALUES (1, 'z'), (3, 'z') ON CONFLICT(k) DO UPDATE SET w = 'again'"#,
+            r#""#,
+        ),
+        (r#"SELECT * FROM a"#, r#"1,1,'x'; 2,2,'y'"#),
+        (r#"SELECT * FROM log"#, r#"1,'+1'; 2,'+2'"#),
+        (r#"REPLACE INTO a(k, w) VALUES (2, 'r'), (4, 'r')"#, r#""#),
+        (r#"SELECT * FROM a"#, r#"1,1,'x'; 2,2,'y'"#),
+        (r#"SELECT * FROM log"#, r#"1,'+1'; 2,'+2'"#),
+        (r#"SELECT * FROM sqlite_sequence"#, r#"'a',2"#),
+        (r#"UPDATE OR IGNORE v SET id = id + 4"#, r#""#),
+        (r#"SELECT * FROM v"#, r#"0,0,0; 1,1,1; 2,2,2; 3,3,3"#),
+        (
+            r#"INSERT INTO n(k, seen) VALUES (1, 0), (2, 0), (1, 0) ON CONFLICT(k) DO UPDATE SET seen = (SELECT seq FROM sqlite_sequence WHERE name = 'n')"#,
+            r#""#,
+        ),
+        (
+            r#"INSERT INTO n(k) VALUES (1), (3), (1), (2), (4) ON CONFLICT(k) DO UPDATE SET seen = (SELECT seq FROM sqlite_sequence WHERE name = 'n') WHERE k = 1"#,
+            r#""#,
+        ),
+        (r#"SELECT * FROM n"#, r#""#),
+        (r#"INSERT OR IGNORE INTO n(k) VALUES (1), (5), (2)"#, r#""#),
+        (r#"SELECT * FROM n"#, r#""#),
+        (r#"SELECT * FROM sqlite_sequence"#, r#"'a',2"#),
+        (
+            r#"UPDATE v SET id = id + 10 WHERE id > 5 AND k NOTNULL"#,
+            r#""#,
+        ),
+        (r#"SELECT * FROM v"#, r#"0,0,0; 1,1,1; 2,2,2; 3,3,3"#),
+        (
+            r#"UPDATE OR REPLACE v SET id = id + 3 WHERE k NOTNULL"#,
+            r#""#,
+        ),
+        (r#"SELECT * FROM v"#, r#"0,0,0; 1,1,1; 2,2,2; 3,3,3"#),
+        (r#"UPDATE OR IGNORE q SET id = id + 4"#, r#""#),
+        (r#"SELECT * FROM q"#, r#"0,0,0; 1,1,1; 2,2,2; 3,3,3"#),
+        (
+            r#"UPDATE OR REPLACE q SET id = id + 5 WHERE k NOTNULL"#,
+            r#""#,
+        ),
+        (r#"SELECT * FROM q"#, r#"0,0,0; 1,1,1; 2,2,2; 3,3,3"#),
+        (
+            r#"INSERT INTO q(id, k) VALUES (2, 90), (3, 90), (30, 0), (31, 1) ON CONFLICT DO UPDATE SET id = excluded.id + 60"#,
+            r#"error: UNIQUE constraint failed: q.id"#,
+        ),
+        (r#"SELECT * FROM q"#, r#"0,0,0; 1,1,1; 2,2,2; 3,3,3"#),
+        (r#"PRAGMA integrity_check"#, r#"'ok'"#),
+    ];
+    check(&setup, &cases, None);
+}
+
+/// Which `OR ...` applies to the statements of triggers, also of those that other triggers and foreign keys cause.
+#[test]
+fn conflict_handling_in_triggers_matches_sqlite() {
+    let setup = [
+        r#"PRAGMA recursive_triggers = ON"#,
+        r#"PRAGMA foreign_keys = ON"#,
+        r#"CREATE TABLE s(id INTEGER PRIMARY KEY, k INT UNIQUE)"#,
+        r#"CREATE TABLE m(id INTEGER PRIMARY KEY, k INT UNIQUE, w)"#,
+        r#"CREATE TABLE f(id INTEGER PRIMARY KEY, m INT REFERENCES m(id) ON DELETE CASCADE ON UPDATE CASCADE)"#,
+        r#"CREATE TRIGGER m_i AFTER INSERT ON m BEGIN INSERT INTO s(k) VALUES (new.w); END"#,
+        r#"CREATE TRIGGER m_d AFTER DELETE ON m BEGIN INSERT INTO s(k) VALUES (old.w); END"#,
+        r#"CREATE TRIGGER m_u AFTER UPDATE ON m BEGIN INSERT OR IGNORE INTO s(k) VALUES (new.w); DELETE FROM f WHERE m = 77; END"#,
+        r#"CREATE TRIGGER f_d AFTER DELETE ON f BEGIN INSERT INTO s(k) VALUES (old.id); END"#,
+        r#"CREATE TABLE x(id INTEGER PRIMARY KEY)"#,
+        r#"CREATE TABLE y(id INTEGER PRIMARY KEY)"#,
+        r#"CREATE TABLE z(k INT UNIQUE, w)"#,
+        r#"CREATE TRIGGER x_i AFTER INSERT ON x BEGIN DELETE FROM y WHERE id = new.id; END"#,
+        r#"CREATE TRIGGER x_u AFTER UPDATE ON x BEGIN DELETE FROM y WHERE id = new.id; END"#,
+        r#"CREATE TRIGGER y_d AFTER DELETE ON y BEGIN INSERT INTO z VALUES (1, 'plain'); END"#,
+        r#"CREATE TRIGGER y_d2 AFTER DELETE ON y WHEN old.id > 5 BEGIN INSERT OR REPLACE INTO z VALUES (1, 'replaced'); END"#,
+        r#"INSERT INTO y VALUES (1), (2), (3), (4)"#,
+        r#"INSERT INTO z VALUES (1, 'first')"#,
+        r#"INSERT INTO m VALUES (1, 1, 10), (2, 2, 20), (3, 3, 30)"#,
+        r#"INSERT INTO f VALUES (100, 1), (101, 2), (102, 3)"#,
+    ];
+    let cases = [
+        (
+            r#"INSERT INTO m VALUES (4, 4, 10)"#,
+            r#"error: UNIQUE constraint failed: s.k"#,
+        ),
+        (r#"INSERT OR IGNORE INTO m VALUES (4, 4, 10)"#, r#""#),
+        (r#"SELECT * FROM m"#, r#"1,1,10; 2,2,20; 3,3,30"#),
+        (r#"SELECT * FROM s"#, r#"1,10; 2,20; 3,30"#),
+        (r#"INSERT OR REPLACE INTO m VALUES (5, 5, 20)"#, r#""#),
+        (r#"SELECT * FROM s"#, r#"1,10; 2,20; 3,30"#),
+        (
+            r#"DELETE FROM m WHERE id = 1"#,
+            r#"error: UNIQUE constraint failed: s.k"#,
+        ),
+        (r#"INSERT OR REPLACE INTO m VALUES (6, 1, 60)"#, r#""#),
+        (r#"SELECT * FROM m"#, r#"1,1,10; 2,2,20; 3,3,30"#),
+        (r#"SELECT * FROM s"#, r#"1,10; 2,20; 3,30"#),
+        (r#"UPDATE OR IGNORE m SET k = 3 WHERE id = 2"#, r#""#),
+        (r#"UPDATE OR REPLACE m SET k = 3 WHERE id = 2"#, r#""#),
+        (r#"SELECT * FROM m"#, r#"1,1,10; 2,2,20; 3,3,30"#),
+        (r#"SELECT * FROM f"#, r#"100,1; 101,2; 102,3"#),
+        (r#"SELECT * FROM s"#, r#"1,10; 2,20; 3,30"#),
+        (
+            r#"UPDATE OR FAIL m SET w = 30"#,
+            r#"error: UNIQUE constraint failed: s.k"#,
+        ),
+        (r#"SELECT * FROM m"#, r#"1,1,10; 2,2,20; 3,3,30"#),
+        (r#"SELECT * FROM s"#, r#"1,10; 2,20; 3,30"#),
+        (
+            r#"INSERT INTO x VALUES (1)"#,
+            r#"error: UNIQUE constraint failed: z.k"#,
+        ),
+        (
+            r#"INSERT OR IGNORE INTO x VALUES (1)"#,
+            r#"error: UNIQUE constraint failed: z.k"#,
+        ),
+        (
+            r#"INSERT OR REPLACE INTO x VALUES (2)"#,
+            r#"error: UNIQUE constraint failed: z.k"#,
+        ),
+        (r#"INSERT INTO x VALUES (9)"#, r#""#),
+        (r#"UPDATE OR REPLACE x SET id = 3"#, r#""#),
+        (r#"UPDATE OR IGNORE x SET id = 4"#, r#""#),
+        (r#"SELECT * FROM x"#, r#""#),
+        (r#"SELECT * FROM y"#, r#"1; 2; 3; 4"#),
+        (r#"SELECT * FROM z"#, r#"1,'first'"#),
+        (r#"PRAGMA integrity_check"#, r#"'ok'"#),
+    ];
+    check(&setup, &cases, None);
+}
+
+/// Subqueries of `SET` and `RETURNING` that do not depend on the row, while the statement or a trigger changes what they read.
+#[test]
+fn subqueries_run_once_or_per_row_like_sqlite() {
+    let setup = [
+        r#"CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT)"#,
+        r#"CREATE TABLE u(id INTEGER PRIMARY KEY, n INT)"#,
+        r#"CREATE INDEX u_n ON u(n)"#,
+        r#"CREATE TRIGGER t_u AFTER UPDATE OF a ON t BEGIN INSERT INTO u(n) VALUES (new.a); END"#,
+        r#"INSERT INTO t VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3)"#,
+        r#"INSERT INTO u VALUES (1, 1), (2, 5)"#,
+    ];
+    let cases = [
+        (r#"UPDATE t SET a = (SELECT count(*) FROM u)"#, r#""#),
+        (r#"SELECT * FROM t"#, r#"1,1,1; 2,2,2; 3,3,3"#),
+        (
+            r#"UPDATE t SET a = (SELECT count(*) FROM u WHERE n > t.b)"#,
+            r#""#,
+        ),
+        (r#"SELECT * FROM t"#, r#"1,1,1; 2,2,2; 3,3,3"#),
+        (
+            r#"UPDATE t SET a = a + (SELECT max(n) FROM u) RETURNING id, a, (SELECT count(*) FROM u)"#,
+            r#"1,6,2; 2,7,2; 3,8,2"#,
+        ),
+        (
+            r#"UPDATE t SET a = id + 40, b = (id + 39 IN (SELECT n FROM u))"#,
+            r#""#,
+        ),
+        (r#"SELECT * FROM t"#, r#"1,1,1; 2,2,2; 3,3,3"#),
+        (r#"SELECT * FROM u"#, r#"1,1; 2,5"#),
+        (
+            r#"UPDATE t SET b = b + 1 RETURNING id, (SELECT sum(b) FROM t)"#,
+            r#"1,7; 2,8; 3,9"#,
+        ),
+        (
+            r#"UPDATE t SET b = b + 1 RETURNING id, (SELECT max(n) FROM u), (SELECT count(*) FROM u WHERE u.id = t.id)"#,
+            r#"1,5,1; 2,5,1; 3,5,0"#,
+        ),
+        (
+            r#"INSERT INTO t VALUES (4, 4, 4), (5, 5, 5) RETURNING id, (SELECT count(*) FROM t), EXISTS (SELECT 1 FROM u WHERE n = t.a)"#,
+            r#"4,4,0; 5,5,1"#,
+        ),
+        (
+            r#"INSERT INTO t VALUES (4, 0, 0), (6, 6, 6) ON CONFLICT DO UPDATE SET b = (SELECT count(*) FROM u) RETURNING *, (SELECT sum(b) FROM t)"#,
+            r#"4,0,0,6; 6,6,6,12"#,
+        ),
+        (
+            r#"DELETE FROM t WHERE id > 2 RETURNING id, (SELECT count(*) FROM t), (SELECT count(*) FROM u)"#,
+            r#"3,2,2"#,
+        ),
+        (r#"SELECT * FROM t"#, r#"1,1,1; 2,2,2; 3,3,3"#),
+        (r#"SELECT count(*) FROM u"#, r#"2"#),
+    ];
+    check(&setup, &cases, None);
+}
+
 /// Steps charged by `sql` on a database of 2,000 users and 6,000 posts.
 fn steps_for(sql: &str) -> u64 {
     let meter = Arc::new(BudgetMeter::new(ResourceLimits::default()));

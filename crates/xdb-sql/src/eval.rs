@@ -30,6 +30,8 @@ use crate::utf8::{text_bytes_of, MemoryGuard};
 
 mod membership;
 use membership::{Membership, SortedRows};
+mod search;
+pub use search::{any_in_expr, any_in_from, any_in_select, Part};
 mod pred;
 pub(crate) use pred::{find_column, is_row_local, CompiledRowPred, OuterRef};
 mod row_expr;
@@ -402,7 +404,9 @@ pub(crate) struct CachedSelect<'a> {
     pub(crate) cols: Vec<String>,
     pub(crate) affs: Vec<Option<Affinity>>,
     pub(crate) colls: Vec<ExprCollation>,
-    pub(crate) rows: Vec<Vec<SqlValue>>,
+    pub(crate) rows: Rc<Vec<Vec<SqlValue>>>,
+    /// The memory `rows` takes.
+    bytes: u64,
     sorted_1col: RefCell<SortedIn1ColCache<'a>>,
     /// To look up row values.
     sorted_rows: RefCell<Option<Rc<SortedRows<'a>>>>,
@@ -426,8 +430,49 @@ fn estimate_rows_bytes(rows: &[Vec<SqlValue>]) -> u64 {
     total
 }
 
-type SubqueryCacheVec<'a> = Vec<((usize, usize, usize), Option<Rc<CachedSelect<'a>>>)>;
+type SubqueryCacheVec<'a> = Vec<(SelectKey, Option<Rc<CachedSelect<'a>>>)>;
+/// Address and span of a query.
+type SelectKey = (usize, usize, usize);
 type InTableCacheMap<'a> = HashMap<(Option<String>, String), Rc<CachedSelect<'a>>>;
+
+fn select_key(select: &SelectStmt) -> SelectKey {
+    let address = select as *const SelectStmt as usize;
+    (address, select.span.start, select.span.end)
+}
+
+/// Results of subqueries that are the same for every row of a statement, to go on with in another
+/// [`EvalEnv`] of that statement.
+#[derive(Debug, Default)]
+pub struct KeptSubqueries {
+    results: Vec<(SelectKey, Option<KeptRows>)>,
+    excluded: Vec<SelectKey>,
+}
+
+impl KeptSubqueries {
+    /// `select` is to run for every row even though it does not depend on it.
+    pub fn exclude(&mut self, select: &SelectStmt) {
+        self.excluded.push(select_key(select));
+    }
+
+    /// Is the result of `select` here?
+    pub fn has(&self, select: &SelectStmt) -> bool {
+        let key = select_key(select);
+        self.results.iter().any(|(k, rows)| *k == key && rows.is_some())
+    }
+
+    fn accepts(&self, key: SelectKey) -> bool {
+        !self.excluded.contains(&key) && !self.results.iter().any(|(k, _)| *k == key)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct KeptRows {
+    cols: Vec<String>,
+    affs: Vec<Option<Affinity>>,
+    colls: Vec<ExprCollation>,
+    rows: Rc<Vec<Vec<SqlValue>>>,
+    bytes: u64,
+}
 
 /// Shared execution environment for expression evaluation.
 pub struct EvalEnv<'a> {
@@ -583,11 +628,7 @@ impl<'a> EvalEnv<'a> {
         if !self.cache_subqueries {
             return Ok(None);
         }
-        let key = (
-            select as *const SelectStmt as usize,
-            select.span.start,
-            select.span.end,
-        );
+        let key = select_key(select);
         {
             let cache = self.subquery_cache.borrow();
             if let Some((_, entry)) = cache.iter().find(|(k, _)| *k == key) {
@@ -599,6 +640,49 @@ impl<'a> EvalEnv<'a> {
             return Ok(None);
         }
         self.get_cached_select_verified(select, key, first_row)
+    }
+
+    /// Adds what subqueries gave here to `kept`.
+    pub fn save_subqueries(&self, kept: &mut KeptSubqueries) {
+        for (key, result) in self.subquery_cache.borrow().iter() {
+            if !kept.accepts(*key) {
+                continue;
+            }
+            let rows = result.as_ref().map(|cached| KeptRows {
+                cols: cached.cols.clone(),
+                affs: cached.affs.clone(),
+                colls: cached.colls.clone(),
+                rows: Rc::clone(&cached.rows),
+                bytes: cached.bytes,
+            });
+            kept.results.push((*key, rows));
+        }
+    }
+
+    /// Goes on with the results of subqueries saved by [`Self::save_subqueries`], and keeps new
+    /// ones. The queries must still be at the same address.
+    pub fn with_saved_subqueries(self, kept: &KeptSubqueries) -> SqlResult<Self> {
+        for (key, rows) in &kept.results {
+            let cached = match rows {
+                Some(rows) => {
+                    let mut mem = MemoryGuard::new(self.fn_ctx.meter);
+                    mem.reserve(rows.bytes)?;
+                    Some(Rc::new(CachedSelect {
+                        cols: rows.cols.clone(),
+                        affs: rows.affs.clone(),
+                        colls: rows.colls.clone(),
+                        rows: Rc::clone(&rows.rows),
+                        bytes: rows.bytes,
+                        sorted_1col: RefCell::new(Vec::new()),
+                        sorted_rows: RefCell::new(None),
+                        _mem: mem,
+                    }))
+                }
+                None => None,
+            };
+            self.subquery_cache.borrow_mut().push((*key, cached));
+        }
+        Ok(self.with_subquery_cache(true))
     }
 
     /// The number of columns of a subquery and its first row. An uncorrelated one is evaluated once
@@ -655,13 +739,15 @@ impl<'a> EvalEnv<'a> {
         } else {
             self.subqueries.run_select_with_meta(select, &[])?
         };
+        let bytes = estimate_rows_bytes(&rows);
         let mut mem = MemoryGuard::new(self.fn_ctx.meter);
-        mem.reserve(estimate_rows_bytes(&rows))?;
+        mem.reserve(bytes)?;
         let cached = Rc::new(CachedSelect {
             cols,
             affs,
             colls,
-            rows,
+            rows: Rc::new(rows),
+            bytes,
             sorted_1col: RefCell::new(Vec::new()),
             sorted_rows: RefCell::new(None),
             _mem: mem,
@@ -689,12 +775,14 @@ impl<'a> EvalEnv<'a> {
         }
         let (affs, colls, rows) = self.subqueries.run_in_table_with_meta(schema, table, None)?;
         let mut mem = MemoryGuard::new(self.fn_ctx.meter);
-        mem.reserve(estimate_rows_bytes(&rows))?;
+        let bytes = estimate_rows_bytes(&rows);
+        mem.reserve(bytes)?;
         let cached = Rc::new(CachedSelect {
             cols: Vec::new(),
             affs,
             colls,
-            rows,
+            rows: Rc::new(rows),
+            bytes,
             sorted_1col: RefCell::new(Vec::new()),
             sorted_rows: RefCell::new(None),
             _mem: mem,
@@ -2459,158 +2547,20 @@ fn expr_contains_column_ref(expr: &Expr, scopes: &[EvalScope<'_>]) -> bool {
 
 /// Returns `true` if `expr` contains a `RAISE(...)` node anywhere in its subtree.
 pub fn expr_contains_raise(expr: &Expr) -> bool {
-    match expr {
-        Expr::Raise { .. } => true,
-        Expr::Unary { operand, .. }
-        | Expr::IsNull { operand, .. }
-        | Expr::Cast { operand, .. }
-        | Expr::Collate { operand, .. } => expr_contains_raise(operand),
-        Expr::Binary { left, right, .. } => expr_contains_raise(left) || expr_contains_raise(right),
-        Expr::Like {
-            left,
-            right,
-            escape,
-            ..
-        } => {
-            expr_contains_raise(left)
-                || expr_contains_raise(right)
-                || escape.as_deref().is_some_and(expr_contains_raise)
-        }
-        Expr::Between {
-            operand, low, high, ..
-        } => expr_contains_raise(operand) || expr_contains_raise(low) || expr_contains_raise(high),
-        Expr::InList { operand, items, .. } => {
-            expr_contains_raise(operand) || items.iter().any(expr_contains_raise)
-        }
-        Expr::InSelect { operand, select, .. } => {
-            expr_contains_raise(operand) || select_contains_raise(select)
-        }
-        Expr::InTable { operand, args, .. } => {
-            expr_contains_raise(operand)
-                || args
-                    .as_deref()
-                    .is_some_and(|a| a.iter().any(expr_contains_raise))
-        }
-        Expr::Subquery { select, .. } | Expr::Exists { select, .. } => {
-            select_contains_raise(select)
-        }
-        Expr::Case {
-            operand,
-            whens,
-            else_expr,
-            ..
-        } => {
-            operand.as_deref().is_some_and(expr_contains_raise)
-                || whens
-                    .iter()
-                    .any(|w| expr_contains_raise(&w.when) || expr_contains_raise(&w.then))
-                || else_expr.as_deref().is_some_and(expr_contains_raise)
-        }
-        Expr::Function(f) => {
-            f.args.iter().any(expr_contains_raise)
-                || f.filter.as_deref().is_some_and(expr_contains_raise)
-                || f.order_by
-                    .as_deref()
-                    .is_some_and(|obs| obs.iter().any(|o| expr_contains_raise(&o.expr)))
-                || matches!(
-                    f.over,
-                    Some(xdb_parser::WindowRef::Spec(ref ws))
-                        if window_spec_contains_raise(ws)
-                )
-        }
-        Expr::Vector { items, .. } => items.iter().any(expr_contains_raise),
-        _ => false,
-    }
-}
-
-fn window_spec_contains_raise(ws: &xdb_parser::WindowSpec) -> bool {
-    ws.partition_by
-        .as_deref()
-        .is_some_and(|ps| ps.iter().any(expr_contains_raise))
-        || ws
-            .order_by
-            .as_deref()
-            .is_some_and(|obs| obs.iter().any(|o| expr_contains_raise(&o.expr)))
-        || ws.frame.as_ref().is_some_and(|fr| {
-            fr.from.expr.as_deref().is_some_and(expr_contains_raise)
-                || fr
-                    .to
-                    .as_ref()
-                    .and_then(|t| t.expr.as_deref())
-                    .is_some_and(expr_contains_raise)
-        })
+    any_in_expr(expr, &is_raise)
 }
 
 /// Returns `true` if `stmt` contains a `RAISE(...)` expression anywhere in its AST.
 pub fn select_contains_raise(stmt: &xdb_parser::SelectStmt) -> bool {
-    if let Some(ref with) = stmt.with {
-        if with.ctes.iter().any(|c| select_contains_raise(&c.select)) {
-            return true;
-        }
-    }
-    if select_body_contains_raise(&stmt.body) {
-        return true;
-    }
-    if stmt
-        .order_by
-        .as_deref()
-        .is_some_and(|obs| obs.iter().any(|o| expr_contains_raise(&o.expr)))
-    {
-        return true;
-    }
-    if let Some(ref lim) = stmt.limit {
-        if expr_contains_raise(&lim.count)
-            || lim.offset.as_deref().is_some_and(expr_contains_raise)
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn select_body_contains_raise(body: &xdb_parser::SelectBody) -> bool {
-    match body {
-        xdb_parser::SelectBody::Core(core) => {
-            core.columns.iter().any(|rc| match rc {
-                xdb_parser::ResultColumn::Expr(re) => expr_contains_raise(&re.expr),
-                xdb_parser::ResultColumn::Star(rs) => rs
-                    .replace
-                    .as_deref()
-                    .is_some_and(|r| r.iter().any(|x| expr_contains_raise(&x.expr))),
-            }) || core.from.as_ref().is_some_and(from_contains_raise)
-                || core.where_clause.as_ref().is_some_and(expr_contains_raise)
-                || core
-                    .group_by
-                    .as_deref()
-                    .is_some_and(|gs| gs.iter().any(expr_contains_raise))
-                || core.having.as_ref().is_some_and(expr_contains_raise)
-                || core
-                    .windows
-                    .as_deref()
-                    .is_some_and(|ws| ws.iter().any(|w| window_spec_contains_raise(&w.window)))
-        }
-        xdb_parser::SelectBody::Values(vals) => vals
-            .rows
-            .iter()
-            .any(|r| r.items.iter().any(expr_contains_raise)),
-        xdb_parser::SelectBody::Compound { left, right, .. } => {
-            select_body_contains_raise(left) || select_body_contains_raise(right)
-        }
-    }
+    any_in_select(stmt, &is_raise)
 }
 
 pub fn from_contains_raise(from: &xdb_parser::FromSource) -> bool {
-    match from {
-        xdb_parser::FromSource::Table(_) => false,
-        xdb_parser::FromSource::Function(ff) => ff.args.iter().any(expr_contains_raise),
-        xdb_parser::FromSource::Subquery(fs) => select_contains_raise(&fs.select),
-        xdb_parser::FromSource::Group(fg) => from_contains_raise(&fg.source),
-        xdb_parser::FromSource::Join { left, right, on, .. } => {
-            from_contains_raise(left)
-                || from_contains_raise(right)
-                || on.as_deref().is_some_and(expr_contains_raise)
-        }
-    }
+    any_in_from(from, &is_raise)
+}
+
+fn is_raise(part: Part<'_>) -> bool {
+    matches!(part, Part::Expr(Expr::Raise { .. }))
 }
 
 impl<'a> CachedSelect<'a> {
@@ -2647,7 +2597,7 @@ impl<'a> CachedSelect<'a> {
             let mut non_null_count = 0usize;
             let mut min_v = i64::MAX;
             let mut max_v = i64::MIN;
-            for row in &self.rows {
+            for row in self.rows.iter() {
                 if row.len() != 1 {
                     return Err(SqlError::runtime("row value width mismatch in IN"));
                 }
@@ -2680,7 +2630,7 @@ impl<'a> CachedSelect<'a> {
                         mem.reserve((words as u64).saturating_mul(8))?;
                     }
                     let mut bits = vec![0u64; words];
-                    for row in &self.rows {
+                    for row in self.rows.iter() {
                         if let SqlValue::Int(i) = row[0] {
                             let off = i.wrapping_sub(min_v) as u64 as usize;
                             bits[off >> 6] |= 1u64 << (off & 63);
@@ -2696,7 +2646,7 @@ impl<'a> CachedSelect<'a> {
                         mem.reserve((non_null_count as u64).saturating_mul(8))?;
                     }
                     let mut ints = Vec::with_capacity(non_null_count);
-                    for row in &self.rows {
+                    for row in self.rows.iter() {
                         if let SqlValue::Int(i) = row[0] {
                             ints.push(i);
                         }
@@ -2720,7 +2670,7 @@ impl<'a> CachedSelect<'a> {
         let mut nocase_has_nul = false;
         let mut coerced = Vec::with_capacity(self.rows.len());
         let mut bytes = (self.rows.len() as u64).saturating_mul(24);
-        for row in &self.rows {
+        for row in self.rows.iter() {
             if has_meter {
                 env.fn_ctx.charge_steps(1)?;
             }

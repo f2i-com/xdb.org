@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use xdb_core::value::{
     apply_affinity, apply_numeric_affinity, boolean_value, comparison_affinity,
@@ -27,8 +27,8 @@ use xdb_parser::{
 use xdb_sql::eval::expr_structural_eq_ci;
 use xdb_sql::{
     eval_expr, execute_select_stmt_detailed, execute_select_stmt_with_scopes,
-    CatalogSubqueryRunner, EvalEnv, EvalScope, FunctionLimits, FunctionRegistry, NoSubqueries,
-    QueryOptions, QueryParams, QueryResult, ScopeColumn, SqlError,
+    CatalogSubqueryRunner, EvalEnv, EvalScope, FunctionLimits, FunctionRegistry, KeptSubqueries,
+    NoSubqueries, QueryOptions, QueryParams, QueryResult, ScopeColumn, SqlError,
 };
 
 use crate::access::{key_info_for_index, make_key_info, KeyFieldSpec, KeyInfo};
@@ -58,10 +58,12 @@ use crate::write::fast_scans::{
     table_group_by_single_col_direct, table_hash_equijoin_direct, table_rowid_range_scan_direct,
     DirectAggInput, DirectCumulOut, DirectGroupOut, DirectJoinProj,
 };
+use crate::write::effects;
 use crate::write::fk::{
-    count_child_refs_matching_parent_key, fk_keys_match, incoming_fks_for, parent_has_key,
+    count_child_refs_matching_parent_key, incoming_fks_for, matching_child_rows,
+    named_parent_cids, parent_has_key,
     parent_key_unchanged, resolve_parent_key_cids, rewrite_fk_parent_column_in_ddl,
-    rewrite_fk_table_name_in_ddl,
+    rewrite_fk_table_name_in_ddl, RowAndId,
 };
 use crate::write::messages::{
     name_missing_table, raised_by_prepare, unique_violation, value_count_error, ConflictKey,
@@ -5034,6 +5036,16 @@ impl SqliteConnection {
         self.stmt_imm_fk > 0 || self.txn_def_fk > 0 || self.txn_def_imm_fk > 0
     }
 
+    /// Can a violation of a key with this `deferred` be among those counted? They are counted where
+    /// [`Self::adjust_fk_counter`] puts them.
+    fn has_pending_violation(&self, deferred: bool) -> bool {
+        if deferred && self.pager.in_transaction() {
+            self.txn_def_fk > 0
+        } else {
+            self.stmt_imm_fk > 0 || (!deferred && self.txn_def_imm_fk > 0)
+        }
+    }
+
     #[inline]
     fn has_pending_deferred_fk(&self) -> bool {
         self.txn_def_fk > 0 || self.txn_def_imm_fk > 0
@@ -9302,10 +9314,8 @@ impl SqliteConnection {
         } else {
             Vec::new()
         };
-        let returning_needs_subq = stmt
-            .returning
-            .as_deref()
-            .is_some_and(returning_has_subqueries);
+        let mut returning_subqueries =
+            ReturningSubqueries::new(stmt.returning.as_deref(), table, &*self.schema_arc()?);
 
         // Evaluate source rows (fast direct VALUES path avoids `live_view()` & `QueryExec`!).
         // Inside triggers, a bare `VALUES (...)` list must be evaluated row-by-row so `RAISE(IGNORE)`
@@ -9782,7 +9792,7 @@ impl SqliteConnection {
                     }
                     // Per SQLite: `RETURNING` runs immediately after the row write and BEFORE `AFTER` triggers.
                     if let Some(ref ret) = stmt.returning {
-                        if returning_needs_subq {
+                        if !returning_subqueries.are_known {
                             if let Some(max_rid) = pending_autoinc_max.take() {
                                 self.update_sqlite_sequence(&table.name, max_rid)?;
                             }
@@ -9795,7 +9805,7 @@ impl SqliteConnection {
                             stmt.with.as_ref(),
                             params,
                             dialect,
-                            returning_needs_subq,
+                            &mut returning_subqueries,
                         )?;
                         if returning_mem.meter.is_some() {
                             returning_mem.reserve(estimate_sql_row_bytes(&ret_row))?;
@@ -9874,6 +9884,11 @@ impl SqliteConnection {
                     // If an OR REPLACE (statement- or schema-level) or UPSERT DO UPDATE modified/deleted rows, reset max cache.
                     if !was_insert || deleted_conflict || stmt_conflict == Some(ConflictAction::Replace) {
                         known_max_rowid = None;
+                        if deleted_conflict && table.definition.autoincrement {
+                            // Triggers of the replaced rows may have inserted others.
+                            let saved = self.get_sqlite_sequence(&table.name)?.map(|(_, s)| s);
+                            autoinc_seq_cache = autoinc_seq_cache.max(saved);
+                        }
                     }
                 }
                 Ok(RowWriteOutcome::Ignored) => {
@@ -9890,9 +9905,12 @@ impl SqliteConnection {
                     }
                     // A `BEFORE UPDATE` trigger inside UPSERT `DO UPDATE` (or delete trigger) may
                     // have mutated the table before returning `RAISE(IGNORE)` or deleting the row.
-                    if dml.has_update_triggers || dml.has_delete_triggers || !stmt.upsert.is_empty() {
+                    let has_triggers = dml.has_update_triggers || dml.has_delete_triggers;
+                    if has_triggers || !stmt.upsert.is_empty() {
                         known_max_rowid = None;
-                        if table.definition.autoincrement {
+                        let runs_others =
+                            has_triggers || (self.foreign_keys && dml.has_incoming_fks);
+                        if table.definition.autoincrement && runs_others {
                             if let Some(max_rid) = pending_autoinc_max.take() {
                                 self.update_sqlite_sequence(&table.name, max_rid)?;
                             }
@@ -10759,15 +10777,16 @@ impl SqliteConnection {
             }
             None => Vec::new(),
         };
-        let returning_needs_subq = stmt
-            .returning
-            .as_deref()
-            .is_some_and(returning_has_subqueries);
+        let mut returning_subqueries =
+            ReturningSubqueries::new(stmt.returning.as_deref(), table, &*self.schema_arc()?);
 
         type PendingUpdate = (Option<i64>, Vec<SqlValue>, Option<i64>, Vec<SqlValue>);
         let mut updates_mem = ConnMemGuard::new(&self.pager);
         let mut updates: Vec<PendingUpdate> = Vec::new();
         let mut pending_loop_sql_err: Option<SqlError> = None;
+        // Subqueries that give the same for every row run once, even if triggers change the rows.
+        let mut kept_subqueries = KeptSubqueries::default();
+        let mut set_is_fixed = false;
 
         // Direct point-rowid fast path (`UPDATE t SET ... WHERE id = ?` with no FROM/WITH/subqueries):
         // bypasses `live_view()`, `SqliteDatabase`, `Pager`, and `CatalogSubqueryRunner` completely!
@@ -11290,6 +11309,14 @@ impl SqliteConnection {
                     }
                     validate_set_with_catalog(&stmt.set, scope, &catalog, stmt.with.as_ref(), &qopts)?;
                 }
+                for sc in &stmt.set {
+                    let kept = &mut kept_subqueries;
+                    effects::exclude_live_subqueries(&sc.expr, view.schema(), None, kept);
+                }
+                eval_env.save_subqueries(&mut kept_subqueries);
+                let mut values = stmt.set.iter().map(|sc| &sc.expr);
+                set_is_fixed =
+                    values.all(|e| effects::has_only_kept_subqueries(e, &kept_subqueries));
                 drop(eval_env);
                 drop(sub_runner);
                 drop(view);
@@ -11325,43 +11352,24 @@ impl SqliteConnection {
         } else {
             None
         };
-        let fk_outgoing = self.foreign_keys && dml.has_outgoing_fks;
-        let fk_incoming = self.foreign_keys && dml.has_incoming_fks;
-        let has_replace_conflict =
-            stmt_conflict == Some(ConflictAction::Replace) || table_has_replace_conflict(table);
-        let needs_row_savepoint = matches!(
-            stmt_conflict,
-            Some(ConflictAction::Ignore | ConflictAction::Fail | ConflictAction::Replace)
-        ) || table_has_ignore_or_fail_conflict(table)
-            || table_has_replace_conflict(table)
-            || dml.has_delete_triggers
-            || dml.has_update_triggers
+        let mut fk_outgoing = self.foreign_keys && dml.has_outgoing_fks;
+        let mut fk_incoming = self.foreign_keys && dml.has_incoming_fks;
+        let has_replace_conflict = match stmt_conflict {
+            Some(action) => action == ConflictAction::Replace,
+            None => table_has_replace_conflict(table),
+        };
+        let changes_others = dml.has_update_triggers
+            || (self.recursive_triggers && dml.has_delete_triggers)
             || fk_outgoing
             || fk_incoming;
-
-        let mut updated_count = 0i64;
-        let mut returning_mem = ConnMemGuard::new(&self.pager);
-        let mut returning_rows = Vec::new();
-        let mut replaced = ReplacedTracker::default();
-        let need_live_refresh = dml.has_update_triggers
-            || (self.recursive_triggers && dml.has_delete_triggers)
-            || fk_incoming
-            || fk_outgoing
-            || (has_replace_conflict
-                && updates
-                    .iter()
-                    .any(|(old_rid, _, new_rid, _)| table.without_rowid || old_rid != new_rid));
-        let set_has_subquery = need_live_refresh
-            && stmt.from.is_none()
-            && stmt
-                .set
+        let may_replace = has_replace_conflict || table_has_replace_conflict(table);
+        let moves_onto_others = may_replace
+            && updates
                 .iter()
-                .any(|sc| expr_has_subquery_or_intable(&sc.expr));
-        let enc = self.pager.encoding();
-        let fmt = self.pager.schema_format();
+                .any(|(old_rid, _, new_rid, _)| table.without_rowid || old_rid != new_rid);
 
         let mut set_col_mask = vec![false; table.columns.len()];
-        let updated_col_names: Vec<String> = if dml.has_update_triggers || need_live_refresh {
+        let updated_col_names: Vec<String> = if changes_others || moves_onto_others {
             let mut names = Vec::new();
             for sc in &stmt.set {
                 for c in &sc.columns {
@@ -11394,17 +11402,64 @@ impl SqliteConnection {
             Vec::new()
         };
 
+        // Can rows still to be updated change before it is their turn, or what `SET` reads for them?
+        let mut row_may_change = moves_onto_others;
+        let mut set_may_change = false;
+        if changes_others || moves_onto_others {
+            let schema = self.schema_arc()?;
+            let written = dml.written_by_update(&schema, self.foreign_keys, has_replace_conflict);
+            row_may_change |= written.contains(&table.name.to_ascii_lowercase())
+                || (self.recursive_triggers && dml.has_delete_triggers);
+            set_may_change = stmt.from.is_none()
+                && !set_is_fixed
+                && stmt
+                    .set
+                    .iter()
+                    .any(|sc| effects::reads_any(&sc.expr, &schema, &table.name, written));
+            // Foreign keys only matter if one of their columns is assigned.
+            let is_touched = |fk: &xdb_parser::ForeignKeyDefinition| {
+                effects::touches_child_key(table, fk, &set_col_mask)
+            };
+            fk_outgoing &= table.definition.foreign_keys.iter().any(is_touched);
+            fk_incoming &= effects::touches_parent_key(&schema, table, &set_col_mask);
+        }
+        let need_live_refresh = row_may_change || set_may_change;
+        let needs_row_savepoint = matches!(
+            stmt_conflict,
+            Some(ConflictAction::Ignore | ConflictAction::Fail | ConflictAction::Replace)
+        ) || table_has_ignore_or_fail_conflict(table)
+            || table_has_replace_conflict(table)
+            || dml.has_delete_triggers
+            || dml.has_update_triggers
+            || fk_outgoing
+            || fk_incoming;
+
+        let mut updated_count = 0i64;
+        let mut returning_mem = ConnMemGuard::new(&self.pager);
+        let mut returning_rows = Vec::new();
+        let mut replaced = ReplacedTracker::default();
+        let enc = self.pager.encoding();
+        let fmt = self.pager.schema_format();
+
         let live_reval_scope_cols = if need_live_refresh && stmt.from.is_none() {
             build_table_scope_columns(table, target_alias)
         } else {
             Vec::new()
         };
 
+        let replaces_visibly = (self.recursive_triggers && dml.has_delete_triggers)
+            || (self.foreign_keys && (dml.has_incoming_fks || dml.has_outgoing_fks));
+        let is_before = |t: &Arc<CompiledTrigger>| {
+            t.event == TriggerEventKind::Update && t.time == TriggerTime::Before
+        };
+        let has_before_triggers = dml.triggers.iter().any(is_before);
         let mut changed_indexes: Vec<usize> = Vec::new();
         for (old_rowid, mut old_row, mut new_rowid, mut new_row) in updates {
             // Skip pending updates whose original target row was already deleted by an earlier
             // `OR REPLACE` conflict resolution in this same UPDATE statement.
-            if !table.without_rowid {
+            if row_may_change {
+                // Whether it is still there, or another in its place, is looked up below.
+            } else if !table.without_rowid {
                 if old_rowid.is_some_and(|r| replaced.rowids.contains(&r)) {
                     continue;
                 }
@@ -11430,7 +11485,7 @@ impl SqliteConnection {
                                 .iter()
                                 .zip(&old_row)
                                 .any(|(a, b)| !a.exact_eq(b));
-                        if stmt.from.is_none() && (row_changed || set_has_subquery) {
+                        if stmt.from.is_none() && (row_changed || set_may_change) {
                             let view = self.live_view()?;
                             let catalog = crate::sql::live_catalog_for(&view, &qopts);
                             let sub_runner = CatalogSubqueryRunner::with_ctes(
@@ -11439,7 +11494,8 @@ impl SqliteConnection {
                                 params,
                                 stmt.with.as_ref(),
                             )?;
-                            let eval_env = EvalEnv::new(&qopts, params, &sub_runner);
+                            let eval_env = EvalEnv::new(&qopts, params, &sub_runner)
+                                .with_saved_subqueries(&kept_subqueries)?;
                             let mut full_vals = live_row.clone();
                             if !table.without_rowid {
                                 let rid_v = old_rowid.map_or(SqlValue::Null, SqlValue::Int);
@@ -11468,6 +11524,7 @@ impl SqliteConnection {
                                 scope,
                                 &eval_env,
                             );
+                            eval_env.save_subqueries(&mut kept_subqueries);
                             drop(eval_env);
                             drop(sub_runner);
                             drop(view);
@@ -11514,7 +11571,7 @@ impl SqliteConnection {
                 Vec::new()
             };
 
-            if dml.has_update_triggers {
+            if has_before_triggers {
                 let mut pre_new = new_row.clone();
                 if !table.without_rowid {
                     if let (Some(ipk), Some(rid)) = (table.ipk_column, new_rowid) {
@@ -11548,17 +11605,19 @@ impl SqliteConnection {
                 if outcome == TriggerOutcome::Ignore {
                     continue;
                 }
-                // Re-fetch live row after `BEFORE UPDATE` so deletions skip and modifications
-                // to untouched columns (or indexed columns) stay consistent with B-tree indexes!
-                match self.reload_live_row(table, &dml, old_rowid, &old_row, &qopts)? {
-                    None => continue,
-                    Some(live_row) => {
-                        for cid in 0..table.columns.len() {
-                            if !set_col_mask[cid] && table.columns[cid].generated.is_none() {
-                                new_row[cid] = live_row[cid].clone();
+                if row_may_change {
+                    // Re-fetch live row after `BEFORE UPDATE` so deletions skip and modifications
+                    // to untouched columns (or indexed columns) stay consistent with B-tree indexes!
+                    match self.reload_live_row(table, &dml, old_rowid, &old_row, &qopts)? {
+                        None => continue,
+                        Some(live_row) => {
+                            for cid in 0..table.columns.len() {
+                                if !set_col_mask[cid] && table.columns[cid].generated.is_none() {
+                                    new_row[cid] = live_row[cid].clone();
+                                }
                             }
+                            old_row = live_row;
                         }
-                        old_row = live_row;
                     }
                 }
             }
@@ -11617,6 +11676,8 @@ impl SqliteConnection {
                     }
                     encode_table_record_into(table, &new_row, enc, fmt, &mut self.record_scratch);
                     table_insert(&mut self.pager, table.root_page, rid, &self.record_scratch, true)?;
+                    // A row that grew can have split the last page of the table.
+                    self.clear_append_leaf_for(table.root_page);
                     if fk_outgoing {
                         self.fk_check_child_row(table, &new_row, Some(&set_col_mask), 1, &qopts)?;
                     }
@@ -11646,7 +11707,7 @@ impl SqliteConnection {
                             stmt.with.as_ref(),
                             params,
                             dialect,
-                            returning_needs_subq,
+                            &mut returning_subqueries,
                         )?;
                         if returning_mem.meter.is_some() {
                             returning_mem.reserve(estimate_sql_row_bytes(&ret_row))?;
@@ -11679,15 +11740,14 @@ impl SqliteConnection {
                 }
             }
 
-            // Per SQLite: when `UPDATE` with `REPLACE` conflict resolution has active recursive
-            // `DELETE` triggers, resolve and delete non-self conflicting rows BEFORE deleting the
-            // updated row's old entry and BEFORE pushing the mini row-savepoint. That way a
-            // `RAISE(FAIL)` inside `BEFORE DELETE` or `AFTER DELETE` preserves both the target
-            // row's original entry and any trigger writes / already-deleted conflict rows.
+            // Per SQLite: rows that are replaced go first, while the updated one is still there with
+            // its old values: foreign keys of either may refer to the other. It also goes before the
+            // savepoint of the row. That way a `RAISE(FAIL)` inside `BEFORE DELETE` or `AFTER
+            // DELETE` preserves both the target row's original entry and any trigger writes /
+            // already-deleted conflict rows.
             let mut row_replaced = ReplacedTracker::default();
             let mut pre_deleted_conflict = false;
-            let mut old_row_still_alive = true;
-            if has_replace_conflict && self.recursive_triggers && dml.has_delete_triggers {
+            if has_replace_conflict && replaces_visibly {
                 match self.pre_delete_update_replace_conflicts(
                     table,
                     &dml,
@@ -11704,7 +11764,11 @@ impl SqliteConnection {
                     Ok(true) => {
                         match self.reload_live_row(table, &dml, old_rowid, &old_row, &qopts)? {
                             Some(live_old) => old_row = live_old,
-                            None => old_row_still_alive = false,
+                            // Per SQLite: a row that went with those it replaces stays away.
+                            None => {
+                                replaced.extend(row_replaced);
+                                continue;
+                            }
                         }
                     }
                     Ok(false) => {}
@@ -11723,21 +11787,9 @@ impl SqliteConnection {
                 self.pager.push_savepoint(None);
             }
 
-            if old_row_still_alive {
-                if fk_outgoing {
-                    if let Err(e) =
-                        self.fk_check_child_row(table, &old_row, Some(&set_col_mask), -1, &qopts)
-                    {
-                        if needs_row_savepoint {
-                            self.pager.rollback_statement_savepoint();
-                        }
-                        self.fk_restore(saved_fk);
-                        return Err(e);
-                    }
-                }
-
+            if fk_outgoing {
                 if let Err(e) =
-                    self.delete_row_and_indexes(table, &dml, old_rowid, &old_row, &qopts)
+                    self.fk_check_child_row(table, &old_row, Some(&set_col_mask), -1, &qopts)
                 {
                     if needs_row_savepoint {
                         self.pager.rollback_statement_savepoint();
@@ -11745,6 +11797,16 @@ impl SqliteConnection {
                     self.fk_restore(saved_fk);
                     return Err(e);
                 }
+            }
+
+            if let Err(e) =
+                self.delete_row_and_indexes(table, &dml, old_rowid, &old_row, &qopts)
+            {
+                if needs_row_savepoint {
+                    self.pager.rollback_statement_savepoint();
+                }
+                self.fk_restore(saved_fk);
+                return Err(e);
             }
 
             match self.insert_row_with_constraints(
@@ -11843,7 +11905,7 @@ impl SqliteConnection {
                             stmt.with.as_ref(),
                             params,
                             dialect,
-                            returning_needs_subq,
+                            &mut returning_subqueries,
                         )?;
                         if returning_mem.meter.is_some() {
                             returning_mem.reserve(estimate_sql_row_bytes(&ret_row))?;
@@ -11922,6 +11984,20 @@ impl SqliteConnection {
     // ───────────────────────────── DML: DELETE ─────────────────────────────
 
     fn exec_delete(
+        &mut self,
+        stmt: &DeleteStmt,
+        params: &QueryParams,
+        dialect: Dialect,
+    ) -> SqliteResult<ExecResult> {
+        // Per SQLite: the conflict handling of an outer statement ends here. Statements in triggers
+        // of this one use their own.
+        let outer_conflict = self.active_conflict_override.take();
+        let result = self.exec_delete_rows(stmt, params, dialect);
+        self.active_conflict_override = outer_conflict;
+        result
+    }
+
+    fn exec_delete_rows(
         &mut self,
         stmt: &DeleteStmt,
         params: &QueryParams,
@@ -12121,10 +12197,8 @@ impl SqliteConnection {
             }
             None => Vec::new(),
         };
-        let returning_needs_subq = stmt
-            .returning
-            .as_deref()
-            .is_some_and(returning_has_subqueries);
+        let mut returning_subqueries =
+            ReturningSubqueries::new(stmt.returning.as_deref(), table, &*self.schema_arc()?);
 
         let mut _existing_mem = ConnMemGuard::new(&self.pager);
         let mut to_delete = Vec::new();
@@ -12338,27 +12412,31 @@ impl SqliteConnection {
         let mut returning_rows = Vec::new();
         let fk_outgoing = self.foreign_keys && dml.has_outgoing_fks;
         let fk_incoming = self.foreign_keys && dml.has_incoming_fks;
-        let need_live_check = dml.has_delete_triggers || fk_incoming;
-        let del_conflict_override = self.active_conflict_override;
+        // Can a row still to be deleted change before it is its turn?
+        let row_may_change = (dml.has_delete_triggers || fk_incoming) && {
+            let schema = self.schema_arc()?;
+            let written = dml.written_by_delete(&schema, self.foreign_keys);
+            written.contains(&table.name.to_ascii_lowercase())
+        };
 
         for (rid, mut row) in to_delete {
-            if need_live_check {
+            if row_may_change {
                 match self.reload_live_row(table, &dml, rid, &row, &qopts)? {
                     None => continue,
                     Some(live_row) => row = live_row,
                 }
             }
             // Preserve pre-`BEFORE`-trigger row for `DELETE ... RETURNING` and `AFTER DELETE` `OLD.*`!
-            let orig_row = row.clone();
-            if dml.has_delete_triggers {
-                let tctx = Arc::new(TriggerRowCtx::for_table(table, Some((rid, &orig_row)), None));
+            let before_triggers = dml.has_delete_triggers.then(|| row.clone());
+            if let Some(orig_row) = &before_triggers {
+                let tctx = Arc::new(TriggerRowCtx::for_table(table, Some((rid, orig_row)), None));
                 let outcome = match self.fire_triggers(
                     &dml.triggers,
                     TriggerTime::Before,
                     TriggerEventKind::Delete,
                     None,
                     &tctx,
-                    del_conflict_override,
+                    None,
                     dialect,
                 ) {
                     Ok(o) => o,
@@ -12373,9 +12451,11 @@ impl SqliteConnection {
                 if outcome == TriggerOutcome::Ignore {
                     continue;
                 }
-                match self.reload_live_row(table, &dml, rid, &row, &qopts)? {
-                    None => continue,
-                    Some(live_row) => row = live_row,
+                if row_may_change {
+                    match self.reload_live_row(table, &dml, rid, &row, &qopts)? {
+                        None => continue,
+                        Some(live_row) => row = live_row,
+                    }
                 }
             }
             if fk_outgoing {
@@ -12393,16 +12473,17 @@ impl SqliteConnection {
                 }
             }
             // Per SQLite: `RETURNING` evaluates before `AFTER` triggers and uses original `OLD` row.
+            let orig_row = before_triggers.as_ref().unwrap_or(&row);
             if let Some(ref ret) = stmt.returning {
                 let ret_row = self.eval_returning(
                     table,
                     rid,
-                    &orig_row,
+                    orig_row,
                     ret,
                     stmt.with.as_ref(),
                     params,
                     dialect,
-                    returning_needs_subq,
+                    &mut returning_subqueries,
                 )?;
                 if returning_mem.meter.is_some() {
                     returning_mem.reserve(estimate_sql_row_bytes(&ret_row))?;
@@ -12410,14 +12491,14 @@ impl SqliteConnection {
                 returning_rows.push(ret_row);
             }
             if dml.has_delete_triggers {
-                let tctx = Arc::new(TriggerRowCtx::for_table(table, Some((rid, &orig_row)), None));
+                let tctx = Arc::new(TriggerRowCtx::for_table(table, Some((rid, orig_row)), None));
                 if let Err(e) = self.fire_triggers(
                     &dml.triggers,
                     TriggerTime::After,
                     TriggerEventKind::Delete,
                     None,
                     &tctx,
-                    del_conflict_override,
+                    None,
                     dialect,
                 ) {
                     if self.pending_error_conflict == Some(ConflictAction::Fail) {
@@ -12722,24 +12803,20 @@ impl SqliteConnection {
         Ok(true)
     }
 
-    /// Pre-delete non-self conflicting rows during `UPDATE` with `REPLACE` conflict resolution
-    /// and active recursive `DELETE` triggers, before removing the updated row's old entry.
-    /// Returns `Ok(true)` if any non-self conflict delete (or trigger side effect) ran.
+    /// The unique keys (`None`: the rowid) of `new_row` that rows other than the updated one have,
+    /// each with its `ON CONFLICT` clause.
     #[allow(clippy::too_many_arguments)]
-    fn pre_delete_update_replace_conflicts(
-        &mut self,
-        table: &TableInfo,
+    fn update_conflicts<'t>(
+        &self,
+        table: &'t TableInfo,
         dml: &DmlTableState,
-        wr_pk_idx: Option<&Arc<IndexInfo>>,
+        wr_pk_idx: Option<&'t Arc<IndexInfo>>,
         old_rowid: Option<i64>,
         old_row: &[SqlValue],
         new_rowid: Option<i64>,
         new_row: &[SqlValue],
-        stmt_conflict: Option<ConflictAction>,
         qopts: &QueryOptions,
-        row_replaced: &mut ReplacedTracker,
-        deleted_conflict: &mut bool,
-    ) -> SqliteResult<bool> {
+    ) -> SqliteResult<Vec<(Option<&'t IndexInfo>, OnError)>> {
         let old_wr_pk: Option<Vec<SqlValue>> = wr_pk_idx.map(|pk_idx| {
             pk_idx.columns[..pk_idx.key_count]
                 .iter()
@@ -12754,19 +12831,12 @@ impl SqliteConnection {
             }
         };
 
-        // First probe all initial non-self conflicts without mutating anything.
-        // Only proceed when EVERY non-self conflict resolves to `ConflictAction::Replace`.
-        let mut any_non_self = false;
+        let mut conflicts = Vec::new();
         if !table.without_rowid {
             if let Some(nrid) = new_rowid {
                 if Some(nrid) != old_rowid && table_contains_rowid(&self.pager, table.root_page, nrid)?
                 {
-                    if resolve_conflict(stmt_conflict, table.definition.ipk_on_error)
-                        != ConflictAction::Replace
-                    {
-                        return Ok(false);
-                    }
-                    any_non_self = true;
+                    conflicts.push((None, table.definition.ipk_on_error));
                 }
             }
         } else if let (Some(pk_idx), Some(ref ki)) = (wr_pk_idx, &dml.wr_pk_ki) {
@@ -12777,12 +12847,7 @@ impl SqliteConnection {
             if !is_self_wr(&new_pk)
                 && index_contains_prefix(&self.pager, table.root_page, &new_pk, ki)?.is_some()
             {
-                if resolve_conflict(stmt_conflict, pk_idx.definition.on_error)
-                    != ConflictAction::Replace
-                {
-                    return Ok(false);
-                }
-                any_non_self = true;
+                conflicts.push((Some(pk_idx.as_ref()), pk_idx.definition.on_error));
             }
         }
         for (ix_idx, ix) in table.indexes.iter().enumerate() {
@@ -12832,20 +12897,62 @@ impl SqliteConnection {
             } else {
                 false
             };
-            if is_self {
-                continue;
+            if !is_self {
+                conflicts.push((Some(ix.as_ref()), ix.definition.on_error));
             }
-            if resolve_conflict(stmt_conflict, ix.definition.on_error) != ConflictAction::Replace {
-                return Ok(false);
-            }
-            any_non_self = true;
         }
-        if !any_non_self {
+        Ok(conflicts)
+    }
+
+    /// Pre-delete non-self conflicting rows during `UPDATE` with `REPLACE` conflict resolution,
+    /// before removing the updated row's old entry.
+    /// Returns `Ok(true)` if any non-self conflict delete (or trigger side effect) ran.
+    #[allow(clippy::too_many_arguments)]
+    fn pre_delete_update_replace_conflicts(
+        &mut self,
+        table: &TableInfo,
+        dml: &DmlTableState,
+        wr_pk_idx: Option<&Arc<IndexInfo>>,
+        old_rowid: Option<i64>,
+        old_row: &[SqlValue],
+        new_rowid: Option<i64>,
+        new_row: &[SqlValue],
+        stmt_conflict: Option<ConflictAction>,
+        qopts: &QueryOptions,
+        row_replaced: &mut ReplacedTracker,
+        deleted_conflict: &mut bool,
+    ) -> SqliteResult<bool> {
+        let old_wr_pk: Option<Vec<SqlValue>> = wr_pk_idx.map(|pk_idx| {
+            pk_idx.columns[..pk_idx.key_count]
+                .iter()
+                .map(|ic| old_row[ic.cid as usize].clone())
+                .collect()
+        });
+        let is_self_wr = |pk: &[SqlValue]| -> bool {
+            if let (Some(ref opk), Some(ref ki)) = (&old_wr_pk, &dml.wr_pk_ki) {
+                key_tuples_equal(pk, opk, ki)
+            } else {
+                false
+            }
+        };
+
+        let conflicts = |db: &Self| {
+            db.update_conflicts(
+                table, dml, wr_pk_idx, old_rowid, old_row, new_rowid, new_row, qopts,
+            )
+        };
+        // Only proceed when EVERY non-self conflict resolves to `ConflictAction::Replace`.
+        let found = conflicts(self)?;
+        let is_replace = |&(_, on_error): &(_, OnError)| {
+            resolve_conflict(stmt_conflict, on_error) == ConflictAction::Replace
+        };
+        if found.is_empty() || !found.iter().all(is_replace) {
             return Ok(false);
         }
 
         // Sequentially re-probe and delete each live non-self conflict (PK first, then UNIQUE
         // secondary indexes in schema order), firing `BEFORE`/`AFTER DELETE` triggers live.
+        let fires_triggers = self.recursive_triggers && dml.has_delete_triggers;
         let mut ran_side_effects = false;
         let mut rep_opt = Some(row_replaced);
         if !table.without_rowid {
@@ -12860,9 +12967,8 @@ impl SqliteConnection {
                         Some(nrid),
                         live_row,
                         None,
-                        stmt_conflict,
                         qopts,
-                        true,
+                        fires_triggers,
                         &mut rep_opt,
                         deleted_conflict,
                         &mut ran_side_effects,
@@ -12886,9 +12992,8 @@ impl SqliteConnection {
                         None,
                         live_row,
                         Some(pk_idx.as_ref()),
-                        stmt_conflict,
                         qopts,
-                        true,
+                        fires_triggers,
                         &mut rep_opt,
                         deleted_conflict,
                         &mut ran_side_effects,
@@ -12938,9 +13043,8 @@ impl SqliteConnection {
                         Some(hrid),
                         live_row,
                         Some(ix.as_ref()),
-                        stmt_conflict,
                         qopts,
-                        true,
+                        fires_triggers,
                         &mut rep_opt,
                         deleted_conflict,
                         &mut ran_side_effects,
@@ -12975,9 +13079,8 @@ impl SqliteConnection {
                             None,
                             live_row,
                             Some(ix.as_ref()),
-                            stmt_conflict,
                             qopts,
-                            true,
+                            fires_triggers,
                             &mut rep_opt,
                             deleted_conflict,
                             &mut ran_side_effects,
@@ -12987,6 +13090,11 @@ impl SqliteConnection {
             }
         }
         if ran_side_effects {
+            // Per SQLite: triggers may have added such a row again, which is an error.
+            if let Some((index, _)) = conflicts(self)?.first() {
+                let message = unique_violation(table, *index);
+                return Err(self.constraint_err(ConflictAction::Abort, message));
+            }
             *deleted_conflict = true;
         }
         Ok(ran_side_effects || *deleted_conflict)
@@ -13001,7 +13109,6 @@ impl SqliteConnection {
         crid: Option<i64>,
         mut crow: Vec<SqlValue>,
         key: ConflictKey<'_>,
-        stmt_conflict: Option<ConflictAction>,
         qopts: &QueryOptions,
         fire_replace_del_triggers: bool,
         replaced: &mut Option<&mut ReplacedTracker>,
@@ -13029,7 +13136,7 @@ impl SqliteConnection {
                     TriggerEventKind::Delete,
                     None,
                     &tctx,
-                    stmt_conflict,
+                    Some(ConflictAction::Replace),
                     qopts.dialect,
                 )? == TriggerOutcome::Ignore
                 {
@@ -13074,7 +13181,7 @@ impl SqliteConnection {
                     TriggerEventKind::Delete,
                     None,
                     &tctx,
-                    stmt_conflict,
+                    Some(ConflictAction::Replace),
                     qopts.dialect,
                 )?;
             }
@@ -13094,7 +13201,7 @@ impl SqliteConnection {
                     TriggerEventKind::Delete,
                     None,
                     &tctx,
-                    stmt_conflict,
+                    Some(ConflictAction::Replace),
                     qopts.dialect,
                 )? == TriggerOutcome::Ignore
                 {
@@ -13136,12 +13243,29 @@ impl SqliteConnection {
                     TriggerEventKind::Delete,
                     None,
                     &tctx,
-                    stmt_conflict,
+                    Some(ConflictAction::Replace),
                     qopts.dialect,
                 )?;
             }
         }
         Ok(())
+    }
+
+    /// Writes the highest `AUTOINCREMENT` rowid given so far, including `rowid` for the current row,
+    /// so that triggers go on from there.
+    fn save_autoincrement(
+        &mut self,
+        table: &TableInfo,
+        pending: Option<&mut Option<i64>>,
+        rowid: Option<i64>,
+    ) -> SqliteResult<()> {
+        let Some(pending) = pending.filter(|_| table.definition.autoincrement) else {
+            return Ok(());
+        };
+        match pending.take().max(rowid) {
+            Some(highest) => self.update_sqlite_sequence(&table.name, highest),
+            None => Ok(()),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -13325,12 +13449,16 @@ impl SqliteConnection {
                                 hidden_unq.resize(scope_cols.len(), true);
 
                                 let should_update = {
-                                    // Flush deferred `sqlite_sequence` updates before UPSERT DO UPDATE
-                                    // evaluates WHERE / SET subqueries against `self.live_view()`.
-                                    if let Some(max_rid) =
-                                        pending_autoinc_max.as_deref_mut().and_then(Option::take)
+                                    // Per SQLite: `sqlite_sequence` is written at the end of the
+                                    // statement, so its own subqueries do not see new rowids.
+                                    if dml.has_update_triggers
+                                        || (self.foreign_keys && dml.has_incoming_fks)
                                     {
-                                        self.update_sqlite_sequence(&table.name, max_rid)?;
+                                        self.save_autoincrement(
+                                            table,
+                                            pending_autoinc_max.as_deref_mut(),
+                                            *rowid,
+                                        )?;
                                     }
                                     let view = self.live_view()?;
                                     let catalog = crate::sql::live_catalog_for(&view, qopts);
@@ -13617,10 +13745,8 @@ impl SqliteConnection {
             // triggers or FK actions ran, one final LIVE verification pass rejecting any surviving
             // or reborn PK / UNIQUE conflict with `UNIQUE constraint failed`.
             let fire_replace_del_triggers = self.recursive_triggers && dml.has_delete_triggers;
-            if fire_replace_del_triggers {
-                if let Some(max_rid) = pending_autoinc_max.and_then(Option::take) {
-                    self.update_sqlite_sequence(&table.name, max_rid)?;
-                }
+            if fire_replace_del_triggers || (self.foreign_keys && dml.has_incoming_fks) {
+                self.save_autoincrement(table, pending_autoinc_max, *rowid)?;
             }
             let mut ran_replace_side_effects = false;
 
@@ -13637,7 +13763,6 @@ impl SqliteConnection {
                         Some(rid),
                         live_row,
                         None,
-                        stmt_conflict,
                         qopts,
                         fire_replace_del_triggers,
                         &mut replaced,
@@ -13661,7 +13786,6 @@ impl SqliteConnection {
                         None,
                         live_row,
                         Some(pk_idx.as_ref()),
-                        stmt_conflict,
                         qopts,
                         fire_replace_del_triggers,
                         &mut replaced,
@@ -13721,7 +13845,6 @@ impl SqliteConnection {
                             Some(hrid),
                             live_row,
                             Some(ix.as_ref()),
-                            stmt_conflict,
                             qopts,
                             fire_replace_del_triggers,
                             &mut replaced,
@@ -13758,7 +13881,6 @@ impl SqliteConnection {
                                 None,
                                 live_row,
                                 Some(ix.as_ref()),
-                                stmt_conflict,
                                 qopts,
                                 fire_replace_del_triggers,
                                 &mut replaced,
@@ -13832,6 +13954,10 @@ impl SqliteConnection {
             self.fk_check_parent_insert(table, row, qopts)?;
         }
         self.write_row_and_indexes(table, dml, *rowid, row, qopts)?;
+        if !table.without_rowid {
+            // Triggers must not take the highest rowid from before this row for the current one.
+            self.invalidate_max_rowid_for(table.root_page);
+        }
         if is_insert && self.foreign_keys && dml.has_outgoing_fks {
             self.fk_check_child_row(table, row, None, 1, qopts)?;
         }
@@ -14038,6 +14164,7 @@ impl SqliteConnection {
         } else {
             let rid = rowid.expect("rowid table has rowid");
             table_delete(&mut self.pager, table.root_page, rid)?;
+            self.invalidate_max_rowid_for(table.root_page);
         }
         Ok(())
     }
@@ -14052,7 +14179,7 @@ impl SqliteConnection {
         with_clause: Option<&xdb_parser::WithClause>,
         params: &QueryParams,
         dialect: Dialect,
-        needs_subq: bool,
+        subqueries: &mut ReturningSubqueries,
     ) -> SqliteResult<Vec<SqlValue>> {
         let qopts = self.query_options(dialect);
         let scope_cols = build_table_scope_columns(table, &table.name);
@@ -14064,29 +14191,33 @@ impl SqliteConnection {
             }
         }
         let scope = [EvalScope::simple(&scope_cols, &vals)];
-        let mut out = Vec::new();
-        if needs_subq {
-            let view = self.live_view()?;
-            let catalog = crate::sql::live_catalog_for(&view, &qopts);
-            let sub_runner =
-                CatalogSubqueryRunner::with_ctes(&catalog, &qopts, params, with_clause)?;
-            let env = EvalEnv::new(&qopts, params, &sub_runner);
+        let eval = |env: &EvalEnv<'_>| -> SqliteResult<Vec<SqlValue>> {
+            let mut out = Vec::new();
             for rc in ret {
                 match rc {
                     ResultColumn::Star(_) => out.extend_from_slice(row),
-                    ResultColumn::Expr(re) => out.push(eval_expr(&re.expr, &scope, &env)?),
+                    ResultColumn::Expr(re) => out.push(eval_expr(&re.expr, &scope, env)?),
                 }
             }
-        } else {
-            let no_sub = NoSubqueries;
-            let env = EvalEnv::new(&qopts, params, &no_sub);
-            for rc in ret {
-                match rc {
-                    ResultColumn::Star(_) => out.extend_from_slice(row),
-                    ResultColumn::Expr(re) => out.push(eval_expr(&re.expr, &scope, &env)?),
-                }
-            }
+            Ok(out)
+        };
+        if subqueries.are_known {
+            let env = EvalEnv::new(&qopts, params, &NoSubqueries);
+            return eval(&env.with_saved_subqueries(&subqueries.kept)?);
         }
+        let view = self.live_view()?;
+        let catalog = crate::sql::live_catalog_for(&view, &qopts);
+        let sub_runner = CatalogSubqueryRunner::with_ctes(&catalog, &qopts, params, with_clause)?;
+        let env = EvalEnv::new(&qopts, params, &sub_runner);
+        let env = env.with_saved_subqueries(&subqueries.kept)?;
+        let out = eval(&env)?;
+        env.save_subqueries(&mut subqueries.kept);
+        subqueries.are_known = ret.iter().all(|rc| match rc {
+            ResultColumn::Expr(re) => {
+                effects::has_only_kept_subqueries(&re.expr, &subqueries.kept)
+            }
+            ResultColumn::Star(_) => true,
+        });
         Ok(out)
     }
 
@@ -15495,7 +15626,10 @@ impl SqliteConnection {
             let unmatched = match schema.table(&fk.table) {
                 None => true,
                 Some(parent) => match resolve_parent_key_cids(&table.name, parent, fk) {
-                    Ok(pcids) => !parent_has_key(&self.pager, &view, parent, &pcids, &cvals, qopts)?,
+                    Ok(pcids) => {
+                        let view = || Ok(&view);
+                        !parent_has_key(&self.pager, &view, parent, &pcids, &cvals, qopts)?
+                    }
                     Err(_) => true,
                 },
             };
@@ -15528,33 +15662,19 @@ impl SqliteConnection {
         if !self.foreign_keys || table.definition.foreign_keys.is_empty() {
             return Ok(());
         }
-        let view = self.live_view()?;
-        let schema = view.schema();
+        let schema = self.schema_arc()?;
+        let opened = std::cell::OnceCell::new();
+        let view = || match opened.get() {
+            Some(view) => Ok(view),
+            None => {
+                let view = self.live_view()?;
+                Ok(opened.get_or_init(|| view))
+            }
+        };
         let mut deltas: Vec<(bool, i64)> = Vec::new();
         for fk in &table.definition.foreign_keys {
             if let Some(m) = mask {
-                let is_self_ref = fk.table.eq_ignore_ascii_case(&table.name);
-                let child_touched = fk.from.iter().any(|&fcid| {
-                    m.get(fcid).copied().unwrap_or(false)
-                        || table
-                            .columns
-                            .get(fcid)
-                            .is_some_and(|c| c.generated.is_some())
-                });
-                let self_parent_touched = is_self_ref && {
-                    if let Ok(pcids) = resolve_parent_key_cids(&table.name, table, fk) {
-                        pcids.iter().any(|&pcid| {
-                            m.get(pcid).copied().unwrap_or(false)
-                                || table
-                                    .columns
-                                    .get(pcid)
-                                    .is_some_and(|c| c.generated.is_some())
-                        })
-                    } else {
-                        true
-                    }
-                };
-                if !child_touched && !self_parent_touched {
+                if !effects::touches_child_key(table, fk, m) {
                     continue;
                 }
             }
@@ -15584,7 +15704,6 @@ impl SqliteConnection {
                 } else {
                     format!("no such table: main.{}", fk.table)
                 };
-                drop(view);
                 return Err(SqliteError::Sql(msg));
             };
             let pcids = resolve_parent_key_cids(&table.name, parent, fk)?;
@@ -15595,7 +15714,6 @@ impl SqliteConnection {
                 deltas.push((fk.deferred, delta));
             }
         }
-        drop(view);
         for (is_def, d) in deltas {
             self.adjust_fk_counter(is_def, d);
         }
@@ -15621,11 +15739,7 @@ impl SqliteConnection {
         }
         let mut deltas: Vec<(bool, i64)> = Vec::new();
         for (child_name, fk) in incoming {
-            if fk.deferred {
-                if self.txn_def_fk == 0 {
-                    continue;
-                }
-            } else if self.stmt_imm_fk == 0 && self.txn_def_imm_fk == 0 {
+            if !self.has_pending_violation(fk.deferred) {
                 continue;
             }
             let Some(child_tbl) = schema.table(&child_name) else {
@@ -15697,7 +15811,6 @@ impl SqliteConnection {
         if incoming.is_empty() {
             return Ok(());
         }
-        let colls = self.cached_collations.1.clone();
         for (child_name, fk) in incoming {
             let pcids = resolve_parent_key_cids(&child_name, parent, &fk)?;
             let mut old_pvals = Vec::with_capacity(pcids.len());
@@ -15719,7 +15832,6 @@ impl SqliteConnection {
                 parent,
                 &pcids,
                 &old_pvals,
-                &colls,
             )?;
             if matches.is_empty() {
                 continue;
@@ -15833,28 +15945,8 @@ impl SqliteConnection {
             // Check whether the referenced parent columns actually changed BEFORE requiring
             // unique-index validation so updating an unrelated parent column does not trip on
             // a mismatched child FK referencing a different column.
-            let raw_pcids: Option<Vec<usize>> = match fk.to.as_deref() {
-                None | Some([]) => {
-                    if !parent.primary_key.is_empty()
-                        && parent.primary_key.iter().all(|&cid| cid >= 0)
-                    {
-                        Some(parent.primary_key.iter().map(|&cid| cid as usize).collect())
-                    } else {
-                        None
-                    }
-                }
-                Some(to_cols) => to_cols
-                    .iter()
-                    .map(|col_name| {
-                        parent
-                            .columns
-                            .iter()
-                            .position(|c| c.name.eq_ignore_ascii_case(col_name))
-                    })
-                    .collect(),
-            };
-            if let Some(ref rpcs) = raw_pcids {
-                if parent_key_unchanged(parent, rpcs, old_row, new_row, &colls)? {
+            if let Some(named) = named_parent_cids(parent, &fk) {
+                if parent_key_unchanged(parent, &named, old_row, new_row, &colls)? {
                     continue;
                 }
             }
@@ -15912,7 +16004,6 @@ impl SqliteConnection {
                 parent,
                 &pcids,
                 &old_pvals,
-                &colls,
             )?;
             if matches.is_empty() {
                 continue;
@@ -16010,7 +16101,7 @@ impl SqliteConnection {
         Ok(())
     }
 
-    #[allow(clippy::type_complexity)]
+    /// The child table and those of its rows that refer to the parent key `parent_vals`.
     fn find_matching_fk_child_rows(
         &self,
         child_name: &str,
@@ -16018,78 +16109,14 @@ impl SqliteConnection {
         parent: &TableInfo,
         pcids: &[usize],
         parent_vals: &[SqlValue],
-        colls: &CollationRegistry,
-    ) -> SqliteResult<(Arc<TableInfo>, Vec<(Option<i64>, Vec<SqlValue>)>)> {
+    ) -> SqliteResult<(Arc<TableInfo>, Vec<RowAndId>)> {
         let view = self.live_view()?;
         let Some(child) = view.schema().table(child_name).cloned() else {
             return Err(SqliteError::Sql(format!("no such table: {child_name}")));
         };
-        let child_vplan = if fk.from.iter().any(|&c| {
-            child
-                .columns
-                .get(c)
-                .is_some_and(|col| col.hidden == ColumnHiddenKind::Virtual)
-        }) {
-            Some(
-                crate::sql::VirtualColumnPlan::build_for(&child, Some(&fk.from))
-                    .map_err(SqliteError::from)?,
-            )
-        } else {
-            None
-        };
-        let mut virt_qopts = self.query_options(self.dialect);
-        virt_qopts.in_trigger = false;
-        let reader = view.table(&child.name)?;
-        let stored_cids: Vec<usize> = child
-            .columns
-            .iter()
-            .filter(|c| c.hidden != ColumnHiddenKind::Virtual)
-            .map(|c| c.cid)
-            .collect();
-        let scan_opts = ScanOptions {
-            columns: Some(stored_cids.iter().map(|&c| ColumnSpec::Cid(c)).collect()),
-            rowid: false,
-        };
-        let mut cur = reader.cursor(Some(&scan_opts))?;
-        let mut matched_mem = ConnMemGuard::new(&self.pager);
-        let mut matched = Vec::new();
-        while cur.next()? {
-            if !self.pager.is_noop_meter() {
-                self.pager.meter().charge_steps(1)?;
-            }
-            let rid = if child.without_rowid {
-                None
-            } else {
-                Some(cur.rowid()?)
-            };
-            let raw = cur.row()?;
-            let mut full = vec![SqlValue::Null; child.columns.len()];
-            for (&cid, val) in stored_cids.iter().zip(raw) {
-                full[cid] = val;
-            }
-            if let Some(ref vp) = child_vplan {
-                vp.evaluate(&mut full, &virt_qopts)
-                    .map_err(SqliteError::from)?;
-            }
-            let mut cvals = Vec::with_capacity(fk.from.len());
-            let mut any_null = false;
-            for &fcid in &fk.from {
-                let v = full.get(fcid).cloned().unwrap_or(SqlValue::Null);
-                if v.is_null() {
-                    any_null = true;
-                    break;
-                }
-                cvals.push(v);
-            }
-            if any_null {
-                continue;
-            }
-            if fk_keys_match(parent, pcids, &cvals, parent_vals, colls)? {
-                matched_mem.reserve(estimate_sql_row_bytes(&full).saturating_add(24))?;
-                matched.push((rid, full));
-            }
-        }
-        Ok((child, matched))
+        let qopts = self.query_options(self.dialect);
+        let rows = matching_child_rows(&view, &child, fk, parent, pcids, parent_vals, &qopts)?;
+        Ok((child, rows))
     }
 
     fn build_fk_row_where_clause(
@@ -16220,7 +16247,8 @@ impl SqliteConnection {
         let prev_changes = self.changes;
         let prev_last_rid = self.last_insert_rowid;
         let prev_tctx = self.trigger_ctx.take();
-        let prev_conflict = self.active_conflict_override.take();
+        // Per SQLite: actions of foreign keys, and what their triggers do, stop at conflicts.
+        let prev_conflict = self.active_conflict_override.replace(ConflictAction::Abort);
         let res = self.nested(|conn| {
             for (rid, row) in matches {
                 let mut pvals = new_vals.to_vec();
@@ -18073,6 +18101,27 @@ fn encode_table_record_into(
     encode_record_refs_into(&refs, enc, schema_format, out);
 }
 
+/// The subqueries of a `RETURNING` clause. Most of those that do not depend on the row run once.
+struct ReturningSubqueries {
+    kept: KeptSubqueries,
+    /// Are the results of all in `kept`?
+    are_known: bool,
+}
+
+impl ReturningSubqueries {
+    fn new(columns: Option<&[ResultColumn]>, table: &TableInfo, schema: &SchemaCatalog) -> Self {
+        let columns = columns.unwrap_or_default();
+        let mut kept = KeptSubqueries::default();
+        for column in columns {
+            if let ResultColumn::Expr(e) = column {
+                effects::exclude_live_subqueries(&e.expr, schema, Some(table), &mut kept);
+            }
+        }
+        let are_known = !returning_has_subqueries(columns);
+        ReturningSubqueries { kept, are_known }
+    }
+}
+
 #[derive(Debug)]
 struct DmlTableState {
     table: Arc<TableInfo>,
@@ -18096,9 +18145,47 @@ struct DmlTableState {
     has_delete_triggers: bool,
     has_outgoing_fks: bool,
     has_incoming_fks: bool,
+    /// What triggers and foreign keys can write to: see [`Self::written`].
+    written: [OnceLock<effects::TableNames>; 6],
 }
 
 impl DmlTableState {
+    /// See [`effects::written_through`]; `slot` stands for `events`.
+    fn written(
+        &self,
+        schema: &SchemaCatalog,
+        foreign_keys: bool,
+        slot: usize,
+        events: &[TriggerEventKind],
+    ) -> &effects::TableNames {
+        self.written[slot * 2 + usize::from(foreign_keys)].get_or_init(|| {
+            effects::written_through(schema, &self.table.name, events, foreign_keys)
+        })
+    }
+
+    /// The tables other statements may write to if rows of this one are updated.
+    fn written_by_update(
+        &self,
+        schema: &SchemaCatalog,
+        foreign_keys: bool,
+        replaces: bool,
+    ) -> &effects::TableNames {
+        let (update, delete) = (TriggerEventKind::Update, TriggerEventKind::Delete);
+        match replaces {
+            false => self.written(schema, foreign_keys, 0, &[update]),
+            true => self.written(schema, foreign_keys, 1, &[update, delete]),
+        }
+    }
+
+    /// The tables other statements may write to if rows of this one are deleted.
+    fn written_by_delete(
+        &self,
+        schema: &SchemaCatalog,
+        foreign_keys: bool,
+    ) -> &effects::TableNames {
+        self.written(schema, foreign_keys, 2, &[TriggerEventKind::Delete])
+    }
+
     fn build(
         table: Arc<TableInfo>,
         schema: &SchemaCatalog,
@@ -18234,6 +18321,7 @@ impl DmlTableState {
             has_delete_triggers,
             has_outgoing_fks,
             has_incoming_fks,
+            written: Default::default(),
         })
     }
 }

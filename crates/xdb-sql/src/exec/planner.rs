@@ -601,7 +601,7 @@ impl SeekTarget<'_> {
         let mut index = None;
         let mut keys = Vec::new();
         let mut rowids = Vec::new();
-        for row in &rhs.rows {
+        for row in rhs.rows.iter() {
             if row.iter().any(SqlValue::is_null) {
                 continue;
             }

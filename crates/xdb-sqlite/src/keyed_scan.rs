@@ -8,11 +8,11 @@ use std::cmp::Ordering;
 
 use xdb_core::value::{mem_compare, BuiltinCollation, Collation, TextEncoding};
 use xdb_core::{Affinity, Meter, SqlValue};
-use xdb_sql::{Bound, ScannedRow, SqlResult, TableScanHint};
+use xdb_sql::{Bound, QueryOptions, ScannedRow, SqlResult, TableScanHint};
 
 use crate::access::{KeyInfo, SearchKey};
 use crate::btree::SeekOp;
-use crate::database::{IndexEntryCursor, RowCursor, TableReader};
+use crate::database::{IndexEntryCursor, RowCursor, SqliteDatabase, TableReader};
 use crate::errors::SqliteResult;
 use crate::key_info_for_index;
 use crate::schema::{real_read_back, IndexInfo};
@@ -61,6 +61,41 @@ impl KeyCursor {
             KeyCursor::Index(c) => c.value(k),
         }
     }
+}
+
+/// Does an entry of `idx`, an index of the table of `reader`, begin with `key`? `None` if the index
+/// cannot tell.
+pub(crate) fn index_has_key(
+    db: &SqliteDatabase,
+    reader: &TableReader,
+    idx: &IndexInfo,
+    key: &[SqlValue],
+    options: &QueryOptions,
+) -> SqlResult<Option<bool>> {
+    if idx.partial || key.is_empty() || key.len() > idx.key_count {
+        return Ok(None);
+    }
+    let Ok(key_info) = key_info_for_index(idx, db.encoding(), Some(&options.collations)) else {
+        return Ok(None);
+    };
+    let mut cur = if idx.without_rowid_primary_key {
+        KeyCursor::Table(
+            Box::new(reader.cursor_cids(&[]).map_err(map_sqlite_err)?),
+            real_key_columns(reader, idx),
+        )
+    } else {
+        let Ok(index) = db.index(&idx.name) else {
+            return Ok(None);
+        };
+        KeyCursor::Index(Box::new(index.cursor().map_err(map_sqlite_err)?))
+    };
+    let mut found = false;
+    let mut visit = |_: &mut KeyCursor| {
+        found = true;
+        Ok(())
+    };
+    let done = visit_prefix(&mut cur, &key_info, key, options.meter.as_deref(), &mut visit)?;
+    Ok(done.then_some(found))
 }
 
 fn real_key_columns(reader: &TableReader, idx: &IndexInfo) -> Vec<bool> {

@@ -3810,7 +3810,7 @@ fn audit3_triggers_upsert_views_dml_indexed_by_and_eqp() {
         &[vec![i(2)], vec![i(3)]],
     );
 
-    // 9. Multi-row UPDATE with correlated SET subquery + trigger re-evaluates subquery per row!
+    // 9. Per SQLite, a SET subquery that does not depend on the row runs once, also with triggers.
     conn.execute(
         "CREATE TABLE cs(id INTEGER PRIMARY KEY, v INT, s INT);
          INSERT INTO cs VALUES (1, 10, 0), (2, 20, 0);
@@ -3820,7 +3820,7 @@ fn audit3_triggers_upsert_views_dml_indexed_by_and_eqp() {
     .unwrap();
     assert_rows_eq(
         &conn.query("SELECT id, v, s FROM cs ORDER BY id").unwrap().rows,
-        &[vec![i(1), i(11), i(30)], vec![i(2), i(21), i(31)]],
+        &[vec![i(1), i(11), i(30)], vec![i(2), i(21), i(30)]],
     );
 
     // 10. UPDATE OR REPLACE SET id = id + 1 matches C SQLite ([(3, 'a')])!

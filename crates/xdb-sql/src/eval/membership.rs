@@ -157,7 +157,7 @@ impl<'a> Membership<'a> {
         mem.reserve(estimate_rows_bytes(&cached.rows))?;
         let mut rows = Vec::with_capacity(cached.rows.len());
         let mut with_null = Vec::new();
-        for row in &cached.rows {
+        for row in cached.rows.iter() {
             if row.len() != self.operands.len() {
                 return Err(SqlError::runtime("row value width mismatch in IN"));
             }

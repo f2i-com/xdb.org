@@ -3,6 +3,7 @@
 
 pub mod btree;
 pub mod connection;
+mod effects;
 pub(crate) mod fast_scans;
 pub(crate) mod fk;
 mod leaf_space;
