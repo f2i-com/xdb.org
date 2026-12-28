@@ -6107,6 +6107,147 @@ fn correlated_in_matches_sqlite() {
     check(&setup, &cases, None);
 }
 
+/// `ORDER BY` with `LIMIT` sorts before it computes the result columns.
+#[test]
+fn first_rows_in_order_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE t(id INTEGER PRIMARY KEY, g INT, s TEXT, n NUMERIC, r TEXT COLLATE NOCASE)"#,
+        r#"INSERT INTO t WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM k WHERE i<40) SELECT i, i%7, char(97+i*5%26)||(i%3), CASE WHEN i%9=0 THEN NULL WHEN i%4=0 THEN i/4.0 ELSE i*11%17 END, CASE i%4 WHEN 0 THEN 'B' WHEN 1 THEN 'b' WHEN 2 THEN 'a' ELSE 'A' END FROM k"#,
+        r#"CREATE TABLE c(id INTEGER PRIMARY KEY, t INT, v TEXT)"#,
+        r#"INSERT INTO c WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM k WHERE i<90) SELECT i, i*i%41, 'v'||i%10 FROM k"#,
+        r#"CREATE INDEX ct ON c(t)"#,
+        r#"CREATE TABLE e(id INTEGER PRIMARY KEY, g INT, s TEXT)"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT id, n, upper(s) FROM t ORDER BY n DESC, id LIMIT 7"#,
+            r#"3,16,'P0'; 37,16,'D1'; 6,15,'E0'; 23,15,'L2'; 26,14,'A2'; 29,13,'P2'; 15,12,'X0'"#,
+        ),
+        (
+            r#"SELECT id, n FROM t ORDER BY n, id LIMIT 6 OFFSET 3"#,
+            r#"36,NULL; 17,0; 34,0; 4,1; 14,1; 31,1"#,
+        ),
+        (
+            r#"SELECT id, n FROM t ORDER BY n DESC NULLS FIRST, id DESC LIMIT 6"#,
+            r#"36,NULL; 27,NULL; 18,NULL; 9,NULL; 37,16; 3,16"#,
+        ),
+        (
+            r#"SELECT id, n FROM t ORDER BY n NULLS LAST, id LIMIT 5 OFFSET 33"#,
+            r#"23,15; 3,16; 37,16; 9,NULL; 18,NULL"#,
+        ),
+        (
+            r#"SELECT id, r FROM t ORDER BY r, id LIMIT 15"#,
+            r#"2,'a'; 3,'A'; 6,'a'; 7,'A'; 10,'a'; 11,'A'; 14,'a'; 15,'A'; 18,'a'; 19,'A'; 22,'a'; 23,'A'; 26,'a'; 27,'A'; 30,'a'"#,
+        ),
+        (
+            r#"SELECT id, r AS x FROM t ORDER BY x COLLATE BINARY, id LIMIT 15"#,
+            r#"3,'A'; 7,'A'; 11,'A'; 15,'A'; 19,'A'; 23,'A'; 27,'A'; 31,'A'; 35,'A'; 39,'A'; 4,'B'; 8,'B'; 12,'B'; 16,'B'; 20,'B'"#,
+        ),
+        (
+            r#"SELECT id, -n AS n FROM t ORDER BY n, id LIMIT 8"#,
+            r#"9,NULL; 18,NULL; 27,NULL; 36,NULL; 3,-16; 37,-16; 6,-15; 23,-15"#,
+        ),
+        (
+            r#"SELECT id, -n AS n FROM t ORDER BY n+0, id LIMIT 8"#,
+            r#"9,NULL; 18,NULL; 27,NULL; 36,NULL; 17,0; 34,0; 4,-1; 14,-1"#,
+        ),
+        (
+            r#"SELECT id, -n AS m FROM t ORDER BY m+0, id LIMIT 8"#,
+            r#"9,NULL; 18,NULL; 27,NULL; 36,NULL; 3,-16; 37,-16; 6,-15; 23,-15"#,
+        ),
+        (
+            r#"SELECT id, s FROM t ORDER BY substr(s, 2), s, id LIMIT 9"#,
+            r#"21,'b0'; 6,'e0'; 27,'f0'; 12,'i0'; 33,'j0'; 18,'m0'; 39,'n0'; 3,'p0'; 24,'q0'"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(*) FROM c WHERE c.t = t.id) AS k FROM t ORDER BY k DESC, id LIMIT 5"#,
+            r#"1,5; 4,5; 8,5; 9,5; 16,5"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(*) FROM c WHERE c.t = t.id) FROM t ORDER BY 2 DESC, 1 DESC LIMIT 5"#,
+            r#"36,5; 25,5; 23,5; 16,5; 9,5"#,
+        ),
+        (
+            r#"SELECT id, (SELECT group_concat(v) FROM c WHERE c.t = t.id) FROM t WHERE g > 1 ORDER BY g, s, id LIMIT 6"#,
+            r#"16,'0,0,0,0,0'; 37,'0,0,0,0'; 2,'0,0,0,0'; 23,'0,0,0,0,0'; 9,'0,0,0,0,0'; 30,NULL"#,
+        ),
+        (
+            r#"SELECT id FROM t ORDER BY (SELECT max(id) FROM c WHERE c.t = t.id) DESC, id LIMIT 5"#,
+            r#"23; 8; 36; 25; 16"#,
+        ),
+        (
+            r#"SELECT t.id, c.id, c.v || t.s FROM t JOIN c ON c.t = t.id ORDER BY c.v, t.n, c.id LIMIT 10"#,
+            r#"9,3,'0t0'; 36,6,'0y0'; 18,10,'0m0'; 18,31,'0m0'; 36,35,'0y0'; 9,38,'0t0'; 9,44,'0t0'; 36,47,'0y0'; 18,51,'0m0'; 18,72,'0m0'"#,
+        ),
+        (
+            r#"SELECT t.*, c.v FROM t LEFT JOIN c ON c.t = t.id ORDER BY c.v, t.id DESC, c.id LIMIT 4 OFFSET 2"#,
+            r#"34,6,'o1',0,'a',NULL; 30,2,'u0',7,'a',NULL; 29,1,'p2',13,'b',NULL; 28,0,'k1',7,'B',NULL"#,
+        ),
+        (
+            r#"SELECT g, count(*) AS k, sum(n) FROM t GROUP BY g ORDER BY sum(n) DESC, g LIMIT 3"#,
+            r#"2,6,47; 1,6,42; 5,6,42"#,
+        ),
+        (
+            r#"SELECT g, upper(max(s)) AS m FROM t GROUP BY g ORDER BY m DESC, g LIMIT 3 OFFSET 1"#,
+            r#"3,'Z1'; 1,'Y0'; 6,'W2'"#,
+        ),
+        (
+            r#"SELECT id, row_number() OVER (ORDER BY id DESC) AS rn FROM t ORDER BY g, rn LIMIT 6"#,
+            r#"35,6; 28,13; 21,20; 14,27; 7,34; 36,5"#,
+        ),
+        (
+            r#"SELECT DISTINCT g, r FROM t ORDER BY r DESC, g LIMIT 5"#,
+            r#"0,'b'; 1,'b'; 2,'b'; 3,'b'; 4,'B'"#,
+        ),
+        (
+            r#"SELECT t.id, (SELECT v FROM c WHERE c.t <> t.id ORDER BY c.t, length(v) + t.id, c.id DESC LIMIT 1) FROM t ORDER BY t.id LIMIT 5"#,
+            r#"1,'0'; 2,'0'; 3,'0'; 4,'0'; 5,'0'"#,
+        ),
+        (
+            r#"SELECT group_concat(id) FROM (SELECT id FROM t ORDER BY s, id LIMIT 8)"#,
+            r#"'26,21,16,37,11,6,32,27'"#,
+        ),
+        (
+            r#"SELECT id FROM t WHERE id IN (SELECT id FROM t ORDER BY n DESC, id LIMIT 4) ORDER BY id"#,
+            r#"3; 6; 23; 37"#,
+        ),
+        (
+            r#"SELECT id, s FROM t ORDER BY 3 LIMIT 2"#,
+            r#"error: 1st ORDER BY term out of range - should be between 1 and 2"#,
+        ),
+        (
+            r#"SELECT id, s FROM t ORDER BY nope LIMIT 2"#,
+            r#"error: no such column: nope"#,
+        ),
+        (
+            r#"SELECT id, s FROM t ORDER BY s COLLATE nope LIMIT 2"#,
+            r#"error: no such collation sequence: nope"#,
+        ),
+        (r#"SELECT id FROM t ORDER BY n LIMIT 0"#, r#""#),
+        (
+            r#"SELECT id, s FROM t ORDER BY s, id LIMIT -1 OFFSET 36"#,
+            r#"36,'y0'; 10,'y1'; 31,'z1'; 5,'z2'"#,
+        ),
+        (
+            r#"SELECT e.g FROM e JOIN t ON t.id = e.id ORDER BY g"#,
+            r#"error: ambiguous column name: g"#,
+        ),
+        (
+            r#"SELECT e.s AS g FROM e JOIN t ON t.id = e.id ORDER BY g"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT e.s AS g FROM e JOIN t ON t.id = e.id ORDER BY lower(g)"#,
+            r#"error: ambiguous column name: g"#,
+        ),
+        (
+            r#"SELECT e.s AS g FROM e JOIN t ON t.id = e.id ORDER BY nope"#,
+            r#"error: no such column: nope"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
 /// Steps charged by `sql` on a database of 2,000 users and 6,000 posts.
 fn steps_for(sql: &str) -> u64 {
     let meter = Arc::new(BudgetMeter::new(ResourceLimits::default()));

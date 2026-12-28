@@ -46,12 +46,14 @@ mod ordered;
 mod planner;
 mod probe;
 mod pushdown;
+mod sorting;
 
 use aggregate::{group_key_items, Having};
 use cte::CteMap;
 use distinct::RowDedup;
 use joins::JoinedRows;
 use planner::expr_is_seek_const;
+use sorting::{FromNames, OrderTermPlan};
 use pushdown::{Reader, ViewCache};
 
 /// Maximum nested query/compound/join recursion depth to prevent host stack overflow.
@@ -292,12 +294,18 @@ struct OrderTerm<'t> {
 }
 
 impl OrderEvalContext {
+    fn names(&self) -> FromNames<'_> {
+        FromNames {
+            columns: &self.from_columns,
+            using_hidden: &self.from_using_hidden,
+            source_ids: &self.from_source_ids,
+            explicit_aliases: &self.explicit_aliases,
+        }
+    }
+
     /// Row `ridx` of FROM.
     fn row_scope(&self, ridx: usize) -> EvalScope<'_> {
-        let mut scope = EvalScope::simple(&self.from_columns, &self.from_rows[ridx]);
-        scope.hidden_unqualified = Some(&self.from_using_hidden);
-        scope.source_ids = Some(&self.from_source_ids);
-        scope
+        self.names().scope(&self.from_rows[ridx])
     }
 }
 
@@ -875,6 +883,7 @@ impl<'a> QueryExec<'a> {
                                         precomputed: Vec::new(),
                                         explicit_aliases: vec![re.alias.is_some()],
                                         skipped: 0,
+                                        is_sorted: false,
                                     };
                                     return Ok((out_cols, out_colls, out_rows, order_ctx));
                                 }
@@ -1001,7 +1010,9 @@ impl<'a> QueryExec<'a> {
 
         // How many rows before `OFFSET` are left out already.
         let mut skipped = 0;
-        let (rel, expanded, work_rows, mut precomputed_per_row) =
+        // How many rows are wanted, if that was worked out for the scan.
+        let mut wanted = None;
+        let (rel, expanded, mut work_rows, mut precomputed_per_row) =
             if let Some((rel_meta, expanded, work_rows, pre)) = streamed_agg.or(distinct_rows) {
                 (rel_meta, expanded, work_rows, pre)
             } else {
@@ -1080,6 +1091,7 @@ impl<'a> QueryExec<'a> {
                 } else {
                     None
                 };
+                wanted = limit_cap;
                 let (limit_cap, offset) = match limit_cap {
                     Some((cap, offset)) => (Some(cap), offset),
                     None => (None, 0),
@@ -1437,6 +1449,36 @@ impl<'a> QueryExec<'a> {
             }
         }
 
+        let explicit_aliases: Vec<bool> = expanded.iter().map(ProjectedItem::is_named).collect();
+        let terms = outer_order_by.filter(|t| !t.is_empty() && !is_distinct && !self.validate_only);
+        let cap = terms.and_then(|_| {
+            wanted.or_else(|| self.limit_cap(outer_limit, reader_cap, outer_scopes, &env))
+        });
+        let mut first_rows = match (terms, cap) {
+            (Some(terms), Some((cap, _))) if cap > skipped && cap - skipped < work_rows.len() => {
+                let names = FromNames {
+                    columns: &rel.columns,
+                    using_hidden: &rel.using_hidden,
+                    source_ids: &rel.source_ids,
+                    explicit_aliases: &explicit_aliases,
+                };
+                self.sort_first_rows(
+                    terms,
+                    cap - skipped,
+                    &expanded,
+                    &out_cols,
+                    names,
+                    &mut work_rows,
+                    &mut precomputed_per_row,
+                    outer_scopes,
+                    &env,
+                )
+            }
+            _ => None,
+        };
+        // A value of result column `i` that is known from sorting.
+        let mut take_computed = |i: usize| first_rows.as_mut()?[i].as_mut()?.next();
+
         let has_pre = !precomputed_per_row.is_empty();
         let mut projected_rows = Vec::with_capacity(work_rows.len());
         let mut kept_work_rows = if need_order_ctx {
@@ -1595,6 +1637,8 @@ impl<'a> QueryExec<'a> {
                     for (i, p) in expanded.iter().enumerate() {
                         out_row.push(if let Some(didx) = p.direct_col {
                             row[didx].clone()
+                        } else if let Some(v) = take_computed(i) {
+                            v
                         } else if let Some(e) = compiled.get(i) {
                             e.eval(&sslice, &env)?
                         } else {
@@ -1613,12 +1657,14 @@ impl<'a> QueryExec<'a> {
                         aliases: None,
                         no_rowid_aliases: false,
                     });
-                    for p in &expanded {
-                        if let Some(didx) = p.direct_col {
-                            out_row.push(row[didx].clone());
+                    for (i, p) in expanded.iter().enumerate() {
+                        out_row.push(if let Some(didx) = p.direct_col {
+                            row[didx].clone()
+                        } else if let Some(v) = take_computed(i) {
+                            v
                         } else {
-                            out_row.push(eval_expr(&p.expr, &scopes, &env)?);
-                        }
+                            eval_expr(&p.expr, &scopes, &env)?
+                        });
                     }
                 }
                 if is_distinct && !dist_dedup.insert(&out_row, self.options)? {
@@ -1639,8 +1685,9 @@ impl<'a> QueryExec<'a> {
             from_source_ids: rel.source_ids,
             from_rows: kept_work_rows,
             precomputed: kept_pre,
-            explicit_aliases: expanded.iter().map(ProjectedItem::is_named).collect(),
+            explicit_aliases,
             skipped,
+            is_sorted: first_rows.is_some(),
         };
         drop(dist_dedup);
         Ok((out_cols, out_colls, projected_rows, order_ctx))
@@ -1836,6 +1883,7 @@ impl<'a> QueryExec<'a> {
             precomputed: Vec::new(),
             explicit_aliases: vec![re.alias.is_some()],
             skipped: 0,
+            is_sorted: false,
         };
         Ok(Some((out_cols, out_colls, out_rows, order_ctx)))
     }
@@ -2004,6 +2052,7 @@ impl<'a> QueryExec<'a> {
             precomputed: Vec::new(),
             explicit_aliases,
             skipped: offset,
+            is_sorted: false,
         };
         Ok(Some((out_cols, out_colls, out_rows, order_ctx)))
     }
@@ -2527,6 +2576,7 @@ impl<'a> QueryExec<'a> {
             precomputed: Vec::new(),
             explicit_aliases,
             skipped: 0,
+            is_sorted: false,
         };
         Ok(Some((out_cols, out_colls, out_rows, order_ctx)))
     }
@@ -2815,6 +2865,7 @@ impl<'a> QueryExec<'a> {
                 precomputed: Vec::new(),
                 explicit_aliases,
                 skipped: 0,
+                is_sorted: false,
             };
             return Ok(Some((out_cols, out_colls, Vec::new(), order_ctx)));
         }
@@ -3049,6 +3100,7 @@ impl<'a> QueryExec<'a> {
             precomputed: Vec::new(),
             explicit_aliases,
             skipped: 0,
+            is_sorted: false,
         };
         Ok(Some((out_cols, out_colls, out_rows, order_ctx)))
     }
@@ -6610,18 +6662,9 @@ impl<'a> QueryExec<'a> {
             }
         } else if let Some(terms) = order_by {
             if !terms.is_empty() {
-                enum OrderTermPlan {
-                    OutCol(usize),
-                    FromCol(usize),
-                    Expr { needs_aliases: bool },
-                }
-
                 let mut term_colls: Vec<&Collation> = Vec::with_capacity(terms.len());
                 let mut term_plans: Vec<OrderTermPlan> = Vec::with_capacity(terms.len());
-                let sample_aliases: Vec<(String, SqlValue, Affinity, String)> = out_cols
-                    .iter()
-                    .map(|c| (c.name.clone(), SqlValue::Null, c.affinity, c.collation.clone()))
-                    .collect();
+                let names = order_ctx.map(OrderEvalContext::names);
 
                 // Validate all ORDER BY terms, ordinals, and collations BEFORE evaluating LIMIT/OFFSET
                 // so `SELECT 1 ORDER BY 99 LIMIT 'abc'` reports the ORDER BY error first (per SQLite).
@@ -6635,18 +6678,9 @@ impl<'a> QueryExec<'a> {
                         let _ = env.lookup_collation(&collation.name)?;
                         coll_walk = operand;
                     }
-                    if let Some((ord, ov_coll)) = integer_ordinal_with_collation(&term.expr) {
-                        if ord < 1 || ord > out_cols.len() {
-                            return Err(SqlError::runtime(format!(
-                                "{} ORDER BY term out of range - should be between 1 and {}",
-                                ordinal_label(tidx + 1),
-                                out_cols.len()
-                            )));
-                        }
-                        let cname = ov_coll.unwrap_or(&out_cols[ord - 1].collation);
-                        term_colls.push(env.lookup_collation(cname)?);
-                        term_plans.push(OrderTermPlan::OutCol(ord - 1));
-                    } else if let Some(branches) = compound {
+                    let branches =
+                        compound.filter(|_| integer_ordinal_with_collation(&term.expr).is_none());
+                    if let Some(branches) = branches {
                         let Some(pos) = resolve_compound_order_term(&term.expr, branches) else {
                             return Err(SqlError::runtime(format!(
                                 "{} ORDER BY term does not match any column in the result set",
@@ -6661,83 +6695,16 @@ impl<'a> QueryExec<'a> {
                         term_colls.push(env.lookup_collation(cname)?);
                         term_plans.push(OrderTermPlan::OutCol(pos));
                     } else {
-                        let mut cname_opt = None;
-                        let mut plan: Option<OrderTermPlan> = None;
-
-                        if let Some((col_name, ov_coll)) = bare_unqualified_col_and_coll(&term.expr)
-                        {
-                            if let Some(ctx) = order_ctx {
-                                if let Some(pos) = out_cols.iter().enumerate().position(|(i, c)| {
-                                    ctx.explicit_aliases.get(i).copied().unwrap_or(false)
-                                        && c.name.eq_ignore_ascii_case(col_name)
-                                }) {
-                                    cname_opt = Some(
-                                        ov_coll
-                                            .map(str::to_string)
-                                            .unwrap_or_else(|| out_cols[pos].collation.clone()),
-                                    );
-                                    plan = Some(OrderTermPlan::OutCol(pos));
-                                }
-                            } else if let Some(pos) = out_cols
-                                .iter()
-                                .position(|c| c.name.eq_ignore_ascii_case(col_name))
-                            {
-                                cname_opt = Some(
-                                    ov_coll
-                                        .map(str::to_string)
-                                        .unwrap_or_else(|| out_cols[pos].collation.clone()),
-                                );
-                                plan = Some(OrderTermPlan::OutCol(pos));
-                            }
-                        }
-
-                        if cname_opt.is_none() {
-                            if let Some(ctx) = order_ctx {
-                                let mut scopes = outer_scopes.to_vec();
-                                scopes.push(EvalScope {
-                                    columns: &ctx.from_columns,
-                                    values: &[],
-                                    precomputed: None,
-                                    precomputed_json: None,
-                                    hidden_unqualified: Some(&ctx.from_using_hidden),
-                                    source_ids: Some(&ctx.from_source_ids),
-                                    aliases: Some(&sample_aliases),
-                                    no_rowid_aliases: false,
-                                });
-                                cname_opt = expr_collation(&term.expr, &scopes).name;
-                            }
-                        }
-                        if cname_opt.is_none() {
-                            let mut scopes = outer_scopes.to_vec();
-                            scopes.push(EvalScope::simple(out_cols, &[]));
-                            cname_opt = expr_collation(&term.expr, &scopes).name;
-                        }
-                        let cname = cname_opt.unwrap_or_else(|| "BINARY".to_string());
-                        term_colls.push(env.lookup_collation(&cname)?);
-
-                        // Fast-path resolution for direct column references in ORDER BY.
-                        if plan.is_none() {
-                            if let (Expr::Column(c), Some(ctx)) = (coll_walk, order_ctx) {
-                                if let Some(fidx) = resolve_direct_from_col(
-                                    c,
-                                    &ctx.from_columns,
-                                    &ctx.from_using_hidden,
-                                    &ctx.from_source_ids,
-                                ) {
-                                    plan = Some(OrderTermPlan::FromCol(fidx));
-                                }
-                            }
-                        }
-                        let resolved_plan = plan.unwrap_or_else(|| {
-                            let mut names = HashSet::new();
-                            collect_unqualified_col_names(&term.expr, &mut names);
-                            let needs_aliases = !names.is_empty()
-                                && out_cols
-                                    .iter()
-                                    .any(|c| names.contains(&c.name.to_ascii_lowercase()));
-                            OrderTermPlan::Expr { needs_aliases }
-                        });
-                        term_plans.push(resolved_plan);
+                        let (plan, collation) = self.plan_order_term(
+                            tidx,
+                            term,
+                            out_cols,
+                            names,
+                            outer_scopes,
+                            &env,
+                        )?;
+                        term_colls.push(collation);
+                        term_plans.push(plan);
 
                         let by_result = matches!(term_plans.last(), Some(OrderTermPlan::OutCol(_)));
                         if (rows.is_empty() || may_leave_parts_out(&term.expr)) && !by_result {
@@ -6800,7 +6767,8 @@ impl<'a> QueryExec<'a> {
                     return Ok(rows);
                 }
 
-                if rows.len() == 1 && compound.is_none() {
+                let is_sorted = order_ctx.is_some_and(|ctx| ctx.is_sorted);
+                if rows.len() == 1 && compound.is_none() && !is_sorted {
                     for (tidx, term) in terms.iter().enumerate() {
                         if !matches!(term_plans[tidx], OrderTermPlan::OutCol(_)) {
                             let _ = self.eval_order_term(
@@ -6830,7 +6798,7 @@ impl<'a> QueryExec<'a> {
                     }
                 });
 
-                if rows.len() > 1 {
+                if rows.len() > 1 && !is_sorted {
                     // Terms that need only the row of FROM.
                     let row_terms: Vec<Option<RowExpr>> = terms
                         .iter()
@@ -7081,7 +7049,11 @@ impl<'a> QueryExec<'a> {
             });
             match self.validate_expr_and_subqueries(expr, &scopes) {
                 Ok(()) => return Ok(()),
-                Err(e) => error = Some(e),
+                // It may be a result column.
+                Err(SqlError::Runtime(m)) if m.starts_with("no such column:") => {
+                    error = Some(SqlError::Runtime(m));
+                }
+                Err(e) => return Err(e),
             }
         }
         let mut scopes = outer_scopes.to_vec();
@@ -7837,6 +7809,8 @@ struct OrderEvalContext {
     explicit_aliases: Vec<bool>,
     /// How many of the rows before `OFFSET` the scan has left out already.
     skipped: usize,
+    /// The rows are in the order of `ORDER BY`, and those after `LIMIT` may be missing.
+    is_sorted: bool,
 }
 
 struct ProjectedItem {
