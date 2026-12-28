@@ -11,6 +11,7 @@ use crate::database::{IndexEntryCursor, RowCursor, TableReader};
 use crate::errors::{SqliteError, SqliteResult};
 use crate::index_rows::{IndexedRows, StoredRow};
 use crate::ordered_scan::{rowid_span, sorted_descending};
+use crate::schema::{IndexInfo, TableInfo};
 use crate::sql::{map_sqlite_err, SqliteSqlCatalog};
 
 fn charge(meter: Option<&dyn Meter>) -> SqlResult<()> {
@@ -42,17 +43,181 @@ fn index_key(hint: &TableScanHint) -> Option<(&str, IndexKey<'_>)> {
     })
 }
 
+/// Finds the row of an index entry.
+enum Rows {
+    /// The place of the rowid in an entry comes second.
+    ByRowid(IndexedRows, usize),
+    /// Of a `WITHOUT ROWID` table: the entry has all columns that are wanted, at these places.
+    InEntry(Vec<usize>),
+    ByKey(Box<RowByKey>),
+}
+
+/// Finds a row of a `WITHOUT ROWID` table for an entry of a secondary index.
+struct RowByKey {
+    /// The index that is the table.
+    rows: IndexEntryCursor,
+    key: SearchKey,
+    values: Vec<SqlValue>,
+    /// Where an entry has the columns of the key.
+    key_places: Vec<usize>,
+    /// Where a row has the columns that are wanted.
+    places: Vec<usize>,
+}
+
+/// Where the entries of `index` have the columns `cids`, if they have them all.
+fn places_in(index: &IndexInfo, cids: &[usize]) -> Option<Vec<usize>> {
+    let place = |&cid: &usize| {
+        let mut columns = index.columns.iter();
+        columns.position(|c| usize::try_from(c.cid) == Ok(cid))
+    };
+    cids.iter().map(place).collect()
+}
+
+fn read_places(
+    entry: &mut IndexEntryCursor,
+    places: &[usize],
+    buf: &mut [SqlValue],
+    cids: &[usize],
+    known: &[bool],
+) -> SqlResult<()> {
+    for ((&cid, &place), known) in cids.iter().zip(places).zip(known) {
+        if !*known {
+            buf[cid] = entry.value(place).map_err(map_sqlite_err)?;
+        }
+    }
+    Ok(())
+}
+
+impl RowByKey {
+    fn new(
+        catalog: &SqliteSqlCatalog<'_>,
+        table: &TableInfo,
+        index: &IndexInfo,
+        cids: &[usize],
+    ) -> SqlResult<Option<Self>> {
+        let mut indexes = table.indexes.iter();
+        let Some(pk) = indexes.find(|ix| ix.without_rowid_primary_key) else {
+            return Ok(None);
+        };
+        let key_places: Option<Vec<usize>> = pk.columns[..pk.key_count]
+            .iter()
+            .map(|key| {
+                index.columns.iter().position(|c| {
+                    c.cid == key.cid && c.collation.eq_ignore_ascii_case(&key.collation)
+                })
+            })
+            .collect();
+        let (Some(key_places), Some(places)) = (key_places, places_in(pk, cids)) else {
+            return Ok(None);
+        };
+        let reader = catalog.db.index(&pk.name).map_err(map_sqlite_err)?;
+        let key = reader
+            .key_info(Some(&catalog.options.collations))
+            .and_then(|key_info| SearchKey::new(key_info, &[], 1));
+        let Ok(key) = key else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            rows: reader.cursor().map_err(map_sqlite_err)?,
+            key,
+            values: Vec::with_capacity(key_places.len()),
+            key_places,
+            places,
+        }))
+    }
+
+    /// Go to the row of `entry`. False if there is none.
+    fn seek(&mut self, entry: &mut IndexEntryCursor) -> SqliteResult<bool> {
+        self.values.clear();
+        for &place in &self.key_places {
+            self.values.push(entry.value(place)?);
+        }
+        self.key.set(&self.values, 1)?;
+        if !self.rows.seek_key(&mut self.key, SeekOp::Ge)? {
+            return Ok(false);
+        }
+        self.key.default_rc = 0;
+        Ok(self.rows.compare(&mut self.key)? == 0)
+    }
+}
+
+impl Rows {
+    fn new(
+        catalog: &SqliteSqlCatalog<'_>,
+        reader: &TableReader,
+        index: &IndexInfo,
+        cids: &[usize],
+    ) -> SqlResult<Option<Self>> {
+        if !reader.info().without_rowid {
+            let rows = IndexedRows::new(reader, index, cids)?;
+            return Ok(Some(Self::ByRowid(rows, index.columns.len() - 1)));
+        }
+        if let Some(places) = places_in(index, cids) {
+            return Ok(Some(Self::InEntry(places)));
+        }
+        let rows = RowByKey::new(catalog, reader.info(), index, cids)?;
+        Ok(rows.map(|rows| Self::ByKey(Box::new(rows))))
+    }
+
+    /// Place in the index entry of the `i`-th column, if it is read from there.
+    fn place(&self, i: usize) -> Option<usize> {
+        match self {
+            Self::ByRowid(rows, _) => rows.place(i),
+            Self::InEntry(places) => Some(places[i]),
+            Self::ByKey(_) => None,
+        }
+    }
+
+    /// The rowid in `entry`, if the table has rowids.
+    fn rowid(&self, entry: &mut IndexEntryCursor) -> SqlResult<Option<i64>> {
+        let Self::ByRowid(_, place) = self else {
+            return Ok(None);
+        };
+        match entry.value(*place).map_err(map_sqlite_err)?.as_i64() {
+            None => Err(map_sqlite_err(SqliteError::corrupt(
+                "index entry without a rowid",
+            ))),
+            rowid => Ok(rowid),
+        }
+    }
+
+    /// Read the row of `entry`, which has this rowid, into `buf`. Columns marked in `known` are
+    /// there already. Returns false if the table has no such row.
+    fn read_into(
+        &mut self,
+        entry: &mut IndexEntryCursor,
+        rowid: Option<i64>,
+        buf: &mut [SqlValue],
+        cids: &[usize],
+        known: &[bool],
+    ) -> SqlResult<bool> {
+        match (self, rowid) {
+            (Self::ByRowid(rows, _), Some(rowid)) => {
+                return rows.read_into(entry, rowid, buf, cids, known);
+            }
+            (Self::ByRowid(..), None) => return Ok(false),
+            (Self::InEntry(places), _) => read_places(entry, places, buf, cids, known)?,
+            (Self::ByKey(by_key), _) => {
+                if !by_key.seek(entry).map_err(map_sqlite_err)? {
+                    return Ok(false);
+                }
+                read_places(&mut by_key.rows, &by_key.places, buf, cids, known)?;
+            }
+        }
+        Ok(true)
+    }
+}
+
 /// Rows with given values in the leading columns of an index, or with the next one in a range.
 pub(crate) struct IndexLookup {
     entries: IndexEntryCursor,
     from: SearchKey,
     to: SearchKey,
-    rows: IndexedRows,
+    rows: Rows,
     cids: Vec<usize>,
     /// Which of `cids` have to be read only once per lookup, since equal keys are identical.
     same: Vec<bool>,
     unread: Vec<bool>,
-    rowid_place: usize,
     /// From the last entry to the first.
     backward: bool,
     /// The column with the range is in descending order.
@@ -80,12 +245,12 @@ impl IndexLookup {
         let n = values.len();
         let used = n + usize::from(range.is_some());
         // The rowid comes after the last key column.
-        let after_key = usize::from(range.is_some() && n > 0);
-        if info.without_rowid_primary_key
-            || info.partial
-            || used == 0
-            || used > info.key_count + after_key
-        {
+        let has_rowid = !reader.info().without_rowid;
+        let after_key = usize::from(has_rowid && range.is_some() && n > 0);
+        if info.partial || used == 0 || used > info.key_count + after_key {
+            return Ok(None);
+        }
+        if order.is_some() && !has_rowid {
             return Ok(None);
         }
         let backward = match order {
@@ -99,10 +264,12 @@ impl IndexLookup {
             return Ok(None);
         };
         let entries = index.cursor().map_err(map_sqlite_err)?;
-        if entries.width() <= info.key_count {
+        if has_rowid && entries.width() <= info.key_count {
             return Ok(None);
         }
-        let rows = IndexedRows::new(reader, info, cids)?;
+        let Some(rows) = Rows::new(catalog, reader, info, cids)? else {
+            return Ok(None);
+        };
         let binary = |place: usize| match &key_info.collations[place] {
             None => true,
             Some(Collation::Builtin { kind, .. }) => *kind == BuiltinCollation::Binary,
@@ -116,7 +283,6 @@ impl IndexLookup {
             return Ok(None);
         };
         Ok(Some(Self {
-            rowid_place: entries.width() - 1,
             entries,
             to: from.clone(),
             from,
@@ -207,16 +373,8 @@ impl PreparedLookup for IndexLookup {
                     break;
                 }
             }
-            let rowid = self
-                .entries
-                .value(self.rowid_place)
-                .map_err(map_sqlite_err)?;
-            let Some(rowid) = rowid.as_i64() else {
-                return Err(map_sqlite_err(SqliteError::corrupt(
-                    "index entry without a rowid",
-                )));
-            };
             let known = if first { &self.unread } else { &self.same };
+            let rowid = self.rows.rowid(&mut self.entries)?;
             if self
                 .rows
                 .read_into(&mut self.entries, rowid, &mut self.buf, &self.cids, known)?
@@ -228,7 +386,7 @@ impl PreparedLookup for IndexLookup {
                     }
                     first = false;
                 }
-                if !visit(Some(rowid), &self.buf)? {
+                if !visit(rowid, &self.buf)? {
                     break;
                 }
             }
@@ -340,13 +498,13 @@ impl SqliteSqlCatalog<'_> {
         order: Option<&RowOrder<'_>>,
         cids: &[usize],
     ) -> SqlResult<Option<Box<dyn PreparedLookup>>> {
-        if reader.info().without_rowid {
-            return Ok(None);
-        }
         let TableScanHint::RowidRange { .. } = hint else {
             let lookup = IndexLookup::new(self, reader, hint, order, cids)?;
             return Ok(lookup.map(|l| Box::new(l) as Box<dyn PreparedLookup>));
         };
+        if reader.info().without_rowid {
+            return Ok(None);
+        }
         let by_rowid = |o: &RowOrder<'_>| {
             o.column.is_none() || o.column == reader.info().ipk_column
         };

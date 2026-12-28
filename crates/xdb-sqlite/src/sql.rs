@@ -356,6 +356,15 @@ impl<'a> SqliteSqlCatalog<'a> {
                     )));
                 }
             }
+            TableScanHint::IndexEq { .. }
+            | TableScanHint::IndexEqRange { .. }
+            | TableScanHint::IndexRange { .. }
+                if !has_rowid =>
+            {
+                if let Some(mut lookup) = self.lookup_for(reader, hint, None, &stored_cids)? {
+                    return lookup.visit(hint, meter, visit);
+                }
+            }
             TableScanHint::IndexEqRange { .. } if has_rowid => {
                 let done = self.walk_eq_range(reader, hint, &stored_cids, meter, &mut |rid, row| {
                     row.read_into(&mut buf, &stored_cids)?;

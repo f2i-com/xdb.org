@@ -12086,6 +12086,68 @@ fn conditions_do_not_fail_for_rows_that_are_not_joined() {
     assert_eq!(run(&mut conn, on), "3,3; 3,3");
 }
 
+/// Lookups in the primary key and in other indexes of tables without rowids.
+#[test]
+fn lookups_in_without_rowid_tables_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE t(room INT, ts REAL, who TEXT COLLATE NOCASE, body, PRIMARY KEY(room, ts DESC)) WITHOUT ROWID"#,
+        r#"CREATE INDEX t_who ON t(who, body)"#,
+        r#"CREATE INDEX t_body ON t(body) WHERE body > 2"#,
+        r#"INSERT INTO t VALUES(1, 1, 'ann', 1), (1, 2, 'Bob', 2), (1, 3.5, 'ANN', NULL), (2, 1, 'bob', 4), (3, 7, NULL, 5)"#,
+        r#"ALTER TABLE t ADD COLUMN extra INT DEFAULT 9"#,
+        r#"INSERT INTO t VALUES(2, 5, 'Cy', 6, 1), (4, 0, 'ann', 1, 2)"#,
+        r#"CREATE TABLE o(id INTEGER PRIMARY KEY, room, ts, who TEXT)"#,
+        r#"INSERT INTO o VALUES(1, 1, 2, 'BOB'), (2, 1, 3.5, 'ann'), (3, 2, NULL, 'cy'), (4, NULL, 1, NULL), (5, 9, 9, 'x')"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT id FROM o WHERE EXISTS (SELECT 1 FROM t WHERE t.room = o.room AND t.ts = o.ts)"#,
+            r#"1; 2"#,
+        ),
+        (
+            r#"SELECT id FROM o WHERE NOT EXISTS (SELECT 1 FROM t WHERE t.room = o.room)"#,
+            r#"4; 5"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(*) FROM t WHERE t.room = o.room), (SELECT sum(extra) FROM t WHERE t.room = o.room) FROM o"#,
+            r#"1,3,27; 2,3,27; 3,2,10; 4,0,NULL; 5,0,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT group_concat(ts) FROM t WHERE t.room = o.room AND t.ts < 3) FROM o"#,
+            r#"1,'2.0,1.0'; 2,'2.0,1.0'; 3,'1.0'; 4,NULL; 5,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT max(ts) FROM t WHERE t.who = o.who), (SELECT min(extra) FROM t WHERE t.who = o.who) FROM o"#,
+            r#"1,2.0,9; 2,3.5,2; 3,5.0,1; 4,NULL,NULL; 5,NULL,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT body FROM t WHERE t.who = o.who AND t.body > 1) FROM o"#,
+            r#"1,2; 2,NULL; 3,6; 4,NULL; 5,NULL"#,
+        ),
+        (
+            r#"SELECT o.id, t.ts, t.extra FROM o JOIN t ON t.room = o.room AND t.ts >= o.ts"#,
+            r#"1,2.0,9; 1,3.5,9; 2,3.5,9"#,
+        ),
+        (
+            r#"SELECT o.id, t.ts, t.who FROM o LEFT JOIN t ON t.who = o.who"#,
+            r#"1,1.0,'bob'; 1,2.0,'Bob'; 2,0.0,'ann'; 2,1.0,'ann'; 2,3.5,'ANN'; 3,5.0,'Cy'; 4,NULL,NULL; 5,NULL,NULL"#,
+        ),
+        (
+            r#"SELECT id FROM o WHERE ts IN (SELECT ts FROM t WHERE t.room = o.room)"#,
+            r#"1; 2"#,
+        ),
+        (
+            r#"SELECT * FROM t WHERE room = 1 AND ts BETWEEN 1.5 AND 4"#,
+            r#"1,2.0,'Bob',2,9; 1,3.5,'ANN',NULL,9"#,
+        ),
+        (
+            r#"SELECT * FROM t WHERE who = 'ann'"#,
+            r#"1,1.0,'ann',1,9; 1,3.5,'ANN',NULL,9; 4,0.0,'ann',1,2"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
 /// The primary key has a column twice, so a row stores it twice.
 #[test]
 fn a_key_with_a_repeated_column_matches_sqlite() {
