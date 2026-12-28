@@ -51,16 +51,7 @@ pub(crate) fn rowids_by_index(
         let (Some(key_info), false) = (key_info, index.partial) else {
             continue;
         };
-        let fixed = index.columns[..index.key_count]
-            .iter()
-            .take_while(|key| {
-                let mut terms = terms.iter();
-                terms.any(|t| {
-                    usize::try_from(key.cid) == Ok(t.cid)
-                        && (key.collation).eq_ignore_ascii_case(&table.columns[t.cid].collation)
-                })
-            })
-            .count();
+        let fixed = leading_values(table, index, &terms).count();
         if index.unique && fixed == index.key_count {
             best = Some((key_info, index, fixed));
             break;
@@ -74,17 +65,7 @@ pub(crate) fn rowids_by_index(
         return Ok(None);
     };
 
-    let value_of = |cid: i32| {
-        let mut terms = terms.iter();
-        terms.find(|t| usize::try_from(cid) == Ok(t.cid))
-    };
-    let prefix: Option<Vec<SqlValue>> = index.columns[..fixed]
-        .iter()
-        .map(|key| value_of(key.cid).map(|t| t.value.clone()))
-        .collect();
-    let Some(prefix) = prefix else {
-        return Ok(None);
-    };
+    let prefix: Vec<SqlValue> = leading_values(table, index, &terms).cloned().collect();
     if prefix.iter().any(SqlValue::is_null) {
         return Ok(Some(Vec::new()));
     }
@@ -109,6 +90,48 @@ pub(crate) fn rowids_by_index(
     }
     rowids.sort_unstable();
     Ok(Some(rowids))
+}
+
+/// The stored record of the only row that can satisfy `where_expr`, if any, in a table `WITHOUT
+/// ROWID`, whose key `key_info` is for. `None` if `where_expr` does not name the whole key.
+pub(crate) fn record_by_key(
+    pager: &WritePager,
+    table: &TableInfo,
+    key_info: &KeyInfo,
+    alias: &str,
+    where_expr: &Expr,
+    known: &dyn Fn(&Expr) -> Option<KnownValue>,
+) -> SqliteResult<Option<Option<Vec<SqlValue>>>> {
+    let mut indexes = table.indexes.iter();
+    let key = indexes.find(|ix| ix.without_rowid_primary_key);
+    let Some(key) = key.filter(|_| pager.encoding() == TextEncoding::Utf8) else {
+        return Ok(None);
+    };
+    let mut terms = Vec::new();
+    collect_terms(where_expr, table, alias, known, &mut terms);
+    let values: Vec<SqlValue> = leading_values(table, key, &terms).cloned().collect();
+    if values.len() < key.key_count {
+        return Ok(None);
+    }
+    if values.iter().any(SqlValue::is_null) {
+        return Ok(Some(None));
+    }
+    index_contains_prefix(pager, table.root_page, &values, key_info).map(Some)
+}
+
+/// The values that `terms` have for the first columns of an index.
+fn leading_values<'t>(
+    table: &'t TableInfo,
+    index: &'t IndexInfo,
+    terms: &'t [Equal],
+) -> impl Iterator<Item = &'t SqlValue> {
+    index.columns[..index.key_count].iter().map_while(|key| {
+        let mut terms = terms.iter();
+        let term = terms.find(|t| usize::try_from(key.cid) == Ok(t.cid))?;
+        let collation = &table.columns[term.cid].collation;
+        let is_same = key.collation.eq_ignore_ascii_case(collation);
+        is_same.then_some(&term.value)
+    })
 }
 
 /// Find the comparisons in `expr` that an index may help with. The result is `false` if it has

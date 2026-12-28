@@ -4860,6 +4860,9 @@ pub fn index_insert_with_values(
             if !replace {
                 return Err(SqliteError::Sql("UNIQUE constraint failed".to_string()));
             }
+            if index_replace_leaf_cell(pager, hit_pgno, hit_idx, payload)? {
+                return Ok(true);
+            }
             let data = pager.read_page(hit_pgno)?.to_vec();
             let hdr = if hit_pgno == 1 { HEADER_SIZE } else { 0 };
             let is_leaf = data[hdr] == BtreePageType::IndexLeaf as u8;
@@ -4914,6 +4917,29 @@ pub fn index_insert_with_values(
             Ok(false)
         }
     }
+}
+
+/// Give cell number `idx` of an index page another record. Returns `false`, having changed nothing,
+/// if that takes more than moving bytes around on a leaf page.
+fn index_replace_leaf_cell(
+    pager: &mut WritePager,
+    pgno: u32,
+    idx: usize,
+    payload: &[u8],
+) -> SqliteResult<bool> {
+    let limits = pager.payload_limits();
+    let hdr = if pgno == 1 { HEADER_SIZE } else { 0 };
+    let data = pager.read_page(pgno)?;
+    if data[hdr] != BtreePageType::IndexLeaf as u8 || payload.len() > limits.max_local as usize {
+        return Ok(false);
+    }
+    let (pc, len, overflow) =
+        inspect_index_leaf_cell(data, pgno, pager.usable_size(), limits, idx)?;
+    if overflow != 0 {
+        return Ok(false);
+    }
+    let cell = build_index_cell_body(pager, payload)?;
+    try_replace_table_leaf_cell_in_place(pager, pgno, idx, pc, len, &cell)
 }
 
 /// Add `new_cell` as number `ins_idx` to an index leaf page that has no room for it, by splitting

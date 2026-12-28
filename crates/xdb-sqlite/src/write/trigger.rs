@@ -1,6 +1,7 @@
 //! SQLite 3.54.1 trigger compilation, row-scope construction (`OLD.*` / `NEW.*`),
 //! and `ALTER TABLE` trigger DDL rewriting.
 
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, OnceLock};
 
 use xdb_core::{Affinity, SqlValue};
@@ -22,6 +23,8 @@ pub(crate) struct CompiledTrigger {
     pub update_of: Option<Vec<String>>,
     pub when: Option<Expr>,
     pub body: Vec<TriggerStep>,
+    /// For each step the generation of the schema, plus one, in which its names were found.
+    pub checked_in: Arc<[AtomicU64]>,
 }
 
 impl CompiledTrigger {
@@ -228,6 +231,7 @@ pub(crate) fn compile_triggers_for_target(
                     .update_of
                     .map(|list| list.into_iter().map(|n| n.name).collect()),
                 when: ct.when,
+                checked_in: ct.body.iter().map(|_| AtomicU64::new(0)).collect(),
                 body: ct.body,
             }));
         }

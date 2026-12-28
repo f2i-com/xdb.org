@@ -10003,6 +10003,637 @@ fn writes_by_key_match_sqlite() {
     check(&setup, &cases, Some(r#"SELECT id, a, b, n, hit FROM k"#));
 }
 
+/// Which row `DO UPDATE` changes if a new one collides with several, and subqueries that run once for all rows.
+#[test]
+fn upserts_choose_rows_like_sqlite() {
+    let setup = [
+        r#"CREATE TABLE w(id INT PRIMARY KEY, a, b, c) WITHOUT ROWID"#,
+        r#"CREATE UNIQUE INDEX w_a ON w(a)"#,
+        r#"CREATE UNIQUE INDEX w_b ON w(b)"#,
+        r#"CREATE TABLE x(a UNIQUE, b UNIQUE, c, id INT PRIMARY KEY) WITHOUT ROWID"#,
+        r#"CREATE TABLE r(id INTEGER PRIMARY KEY, a UNIQUE, b, c)"#,
+        r#"CREATE UNIQUE INDEX r_b ON r(b)"#,
+        r#"CREATE TABLE l(x)"#,
+        r#"INSERT INTO w(id, a, b, c) VALUES (1, 1, 1, 0), (2, 2, 2, 0), (3, 3, 3, 0)"#,
+        r#"INSERT INTO x(id, a, b, c) VALUES (1, 1, 1, 0), (2, 2, 2, 0), (3, 3, 3, 0)"#,
+        r#"INSERT INTO r(id, a, b, c) VALUES (1, 1, 1, 0), (2, 2, 2, 0), (3, 3, 3, 0)"#,
+    ];
+    let cases = [
+        (
+            r#"INSERT INTO w(id, a, b, c) VALUES (1, 2, 3, 0) ON CONFLICT DO UPDATE SET c = c + 1"#,
+            r#"-> '1:1:0 2:2:0 3:3:1','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO w(id, a, b, c) VALUES (9, 1, 2, 0) ON CONFLICT DO UPDATE SET c = c + 1"#,
+            r#"-> '1:1:0 2:2:1 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO w(id, a, b, c) VALUES (1, 9, 9, 0), (2, 1, 9, 0), (3, 3, 1, 0) ON CONFLICT DO UPDATE SET c = c + 1"#,
+            r#"-> '1:1:3 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO w(id, a, b, c) VALUES (1, 2, 3, 0) ON CONFLICT(a) DO UPDATE SET c = c + 1 ON CONFLICT(id) DO UPDATE SET c = c + 10"#,
+            r#"-> '1:1:0 2:2:1 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO w(id, a, b, c) VALUES (9, 1, 2, 0) ON CONFLICT(a) DO UPDATE SET c = c + 1 ON CONFLICT(id) DO UPDATE SET c = c + 10"#,
+            r#"-> '1:1:1 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO w(id, a, b, c) VALUES (1, 9, 9, 0), (2, 1, 9, 0), (3, 3, 1, 0) ON CONFLICT(a) DO UPDATE SET c = c + 1 ON CONFLICT(id) DO UPDATE SET c = c + 10"#,
+            r#"-> '1:1:11 2:2:0 3:3:1','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO w(id, a, b, c) VALUES (1, 2, 3, 0) ON CONFLICT(id) DO UPDATE SET c = c + 1 ON CONFLICT DO UPDATE SET c = c + 10"#,
+            r#"-> '1:1:1 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO w(id, a, b, c) VALUES (9, 1, 2, 0) ON CONFLICT(id) DO UPDATE SET c = c + 1 ON CONFLICT DO UPDATE SET c = c + 10"#,
+            r#"-> '1:1:0 2:2:10 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO w(id, a, b, c) VALUES (1, 9, 9, 0), (2, 1, 9, 0), (3, 3, 1, 0) ON CONFLICT(id) DO UPDATE SET c = c + 1 ON CONFLICT DO UPDATE SET c = c + 10"#,
+            r#"-> '1:1:1 2:2:1 3:3:1','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO w(id, a, b, c) VALUES (1, 2, 3, 0) ON CONFLICT(c) DO NOTHING"#,
+            r#"error: ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint -> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO w(id, a, b, c) VALUES (9, 1, 2, 0) ON CONFLICT(c) DO NOTHING"#,
+            r#"error: ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint -> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO w(id, a, b, c) VALUES (1, 9, 9, 0), (2, 1, 9, 0), (3, 3, 1, 0) ON CONFLICT(c) DO NOTHING"#,
+            r#"error: ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint -> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO w(id, a, b, c) VALUES (1, 2, 3, 0) ON CONFLICT(id) DO NOTHING ON CONFLICT(c) DO NOTHING"#,
+            r#"error: 2nd ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint -> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO w(id, a, b, c) VALUES (9, 1, 2, 0) ON CONFLICT(id) DO NOTHING ON CONFLICT(c) DO NOTHING"#,
+            r#"error: 2nd ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint -> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO w(id, a, b, c) VALUES (1, 9, 9, 0), (2, 1, 9, 0), (3, 3, 1, 0) ON CONFLICT(id) DO NOTHING ON CONFLICT(c) DO NOTHING"#,
+            r#"error: 2nd ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint -> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO w(id, a, b, c) VALUES (1, 2, 3, 0)"#,
+            r#"error: UNIQUE constraint failed: w.b -> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO w(id, a, b, c) VALUES (9, 1, 2, 0)"#,
+            r#"error: UNIQUE constraint failed: w.b -> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO w(id, a, b, c) VALUES (1, 9, 9, 0), (2, 1, 9, 0), (3, 3, 1, 0)"#,
+            r#"error: UNIQUE constraint failed: w.id -> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO x(id, a, b, c) VALUES (1, 2, 3, 0) ON CONFLICT DO UPDATE SET c = c + 1"#,
+            r#"-> '1:1:0 2:2:0 3:3:0','1:1:1 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO x(id, a, b, c) VALUES (9, 1, 2, 0) ON CONFLICT DO UPDATE SET c = c + 1"#,
+            r#"-> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:1 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO x(id, a, b, c) VALUES (1, 9, 9, 0), (2, 1, 9, 0), (3, 3, 1, 0) ON CONFLICT DO UPDATE SET c = c + 1"#,
+            r#"-> '1:1:0 2:2:0 3:3:0','1:1:1 2:2:1 3:3:1','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO x(id, a, b, c) VALUES (1, 2, 3, 0) ON CONFLICT(a) DO UPDATE SET c = c + 1 ON CONFLICT(id) DO UPDATE SET c = c + 10"#,
+            r#"-> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:1 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO x(id, a, b, c) VALUES (9, 1, 2, 0) ON CONFLICT(a) DO UPDATE SET c = c + 1 ON CONFLICT(id) DO UPDATE SET c = c + 10"#,
+            r#"-> '1:1:0 2:2:0 3:3:0','1:1:1 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO x(id, a, b, c) VALUES (1, 9, 9, 0), (2, 1, 9, 0), (3, 3, 1, 0) ON CONFLICT(a) DO UPDATE SET c = c + 1 ON CONFLICT(id) DO UPDATE SET c = c + 10"#,
+            r#"-> '1:1:0 2:2:0 3:3:0','1:1:11 2:2:0 3:3:1','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO x(id, a, b, c) VALUES (1, 2, 3, 0) ON CONFLICT(id) DO UPDATE SET c = c + 1 ON CONFLICT DO UPDATE SET c = c + 10"#,
+            r#"-> '1:1:0 2:2:0 3:3:0','1:1:1 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO x(id, a, b, c) VALUES (9, 1, 2, 0) ON CONFLICT(id) DO UPDATE SET c = c + 1 ON CONFLICT DO UPDATE SET c = c + 10"#,
+            r#"-> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:10 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO x(id, a, b, c) VALUES (1, 9, 9, 0), (2, 1, 9, 0), (3, 3, 1, 0) ON CONFLICT(id) DO UPDATE SET c = c + 1 ON CONFLICT DO UPDATE SET c = c + 10"#,
+            r#"-> '1:1:0 2:2:0 3:3:0','1:1:1 2:2:1 3:3:1','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO x(id, a, b, c) VALUES (1, 2, 3, 0) ON CONFLICT(c) DO NOTHING"#,
+            r#"error: ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint -> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO x(id, a, b, c) VALUES (9, 1, 2, 0) ON CONFLICT(c) DO NOTHING"#,
+            r#"error: ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint -> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO x(id, a, b, c) VALUES (1, 9, 9, 0), (2, 1, 9, 0), (3, 3, 1, 0) ON CONFLICT(c) DO NOTHING"#,
+            r#"error: ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint -> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO x(id, a, b, c) VALUES (1, 2, 3, 0) ON CONFLICT(id) DO NOTHING ON CONFLICT(c) DO NOTHING"#,
+            r#"error: 2nd ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint -> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO x(id, a, b, c) VALUES (9, 1, 2, 0) ON CONFLICT(id) DO NOTHING ON CONFLICT(c) DO NOTHING"#,
+            r#"error: 2nd ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint -> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO x(id, a, b, c) VALUES (1, 9, 9, 0), (2, 1, 9, 0), (3, 3, 1, 0) ON CONFLICT(id) DO NOTHING ON CONFLICT(c) DO NOTHING"#,
+            r#"error: 2nd ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint -> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO x(id, a, b, c) VALUES (1, 2, 3, 0)"#,
+            r#"error: UNIQUE constraint failed: x.id -> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO x(id, a, b, c) VALUES (9, 1, 2, 0)"#,
+            r#"error: UNIQUE constraint failed: x.b -> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO x(id, a, b, c) VALUES (1, 9, 9, 0), (2, 1, 9, 0), (3, 3, 1, 0)"#,
+            r#"error: UNIQUE constraint failed: x.id -> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO r(id, a, b, c) VALUES (1, 2, 3, 0) ON CONFLICT DO UPDATE SET c = c + 1"#,
+            r#"-> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:1 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO r(id, a, b, c) VALUES (9, 1, 2, 0) ON CONFLICT DO UPDATE SET c = c + 1"#,
+            r#"-> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:1 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO r(id, a, b, c) VALUES (1, 9, 9, 0), (2, 1, 9, 0), (3, 3, 1, 0) ON CONFLICT DO UPDATE SET c = c + 1"#,
+            r#"-> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:1 2:2:1 3:3:1'"#,
+        ),
+        (
+            r#"INSERT INTO r(id, a, b, c) VALUES (1, 2, 3, 0) ON CONFLICT(a) DO UPDATE SET c = c + 1 ON CONFLICT(id) DO UPDATE SET c = c + 10"#,
+            r#"-> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:1 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO r(id, a, b, c) VALUES (9, 1, 2, 0) ON CONFLICT(a) DO UPDATE SET c = c + 1 ON CONFLICT(id) DO UPDATE SET c = c + 10"#,
+            r#"-> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:1 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO r(id, a, b, c) VALUES (1, 9, 9, 0), (2, 1, 9, 0), (3, 3, 1, 0) ON CONFLICT(a) DO UPDATE SET c = c + 1 ON CONFLICT(id) DO UPDATE SET c = c + 10"#,
+            r#"-> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:11 2:2:0 3:3:1'"#,
+        ),
+        (
+            r#"INSERT INTO r(id, a, b, c) VALUES (1, 2, 3, 0) ON CONFLICT(id) DO UPDATE SET c = c + 1 ON CONFLICT DO UPDATE SET c = c + 10"#,
+            r#"-> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:1 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO r(id, a, b, c) VALUES (9, 1, 2, 0) ON CONFLICT(id) DO UPDATE SET c = c + 1 ON CONFLICT DO UPDATE SET c = c + 10"#,
+            r#"-> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:10 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO r(id, a, b, c) VALUES (1, 9, 9, 0), (2, 1, 9, 0), (3, 3, 1, 0) ON CONFLICT(id) DO UPDATE SET c = c + 1 ON CONFLICT DO UPDATE SET c = c + 10"#,
+            r#"-> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:1 2:2:1 3:3:1'"#,
+        ),
+        (
+            r#"INSERT INTO r(id, a, b, c) VALUES (1, 2, 3, 0) ON CONFLICT(c) DO NOTHING"#,
+            r#"error: ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint -> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO r(id, a, b, c) VALUES (9, 1, 2, 0) ON CONFLICT(c) DO NOTHING"#,
+            r#"error: ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint -> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO r(id, a, b, c) VALUES (1, 9, 9, 0), (2, 1, 9, 0), (3, 3, 1, 0) ON CONFLICT(c) DO NOTHING"#,
+            r#"error: ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint -> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO r(id, a, b, c) VALUES (1, 2, 3, 0) ON CONFLICT(id) DO NOTHING ON CONFLICT(c) DO NOTHING"#,
+            r#"error: 2nd ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint -> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO r(id, a, b, c) VALUES (9, 1, 2, 0) ON CONFLICT(id) DO NOTHING ON CONFLICT(c) DO NOTHING"#,
+            r#"error: 2nd ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint -> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO r(id, a, b, c) VALUES (1, 9, 9, 0), (2, 1, 9, 0), (3, 3, 1, 0) ON CONFLICT(id) DO NOTHING ON CONFLICT(c) DO NOTHING"#,
+            r#"error: 2nd ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint -> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO r(id, a, b, c) VALUES (1, 2, 3, 0)"#,
+            r#"error: UNIQUE constraint failed: r.id -> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO r(id, a, b, c) VALUES (9, 1, 2, 0)"#,
+            r#"error: UNIQUE constraint failed: r.b -> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO r(id, a, b, c) VALUES (1, 9, 9, 0), (2, 1, 9, 0), (3, 3, 1, 0)"#,
+            r#"error: UNIQUE constraint failed: r.id -> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER UPDATE ON w BEGIN INSERT INTO l VALUES (new.id); END; INSERT INTO w(id, a, b, c) VALUES (1, 11, 11, 0), (2, 12, 12, 0), (3, 13, 13, 0) ON CONFLICT(id) DO UPDATE SET c = (SELECT count(*) FROM l)"#,
+            r#"-> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO x(id, a, b, c) VALUES (1, 11, 11, 0), (2, 12, 12, 0), (3, 13, 13, 0) ON CONFLICT(id) DO UPDATE SET c = (SELECT count(*) FROM l)"#,
+            r#"-> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER UPDATE ON w BEGIN INSERT INTO l VALUES (new.id); END; INSERT INTO w(id, a, b, c) VALUES (1, 11, 11, 0), (2, 12, 12, 0), (3, 13, 13, 0) ON CONFLICT(id) DO UPDATE SET c = (SELECT sum(c) FROM w)"#,
+            r#"-> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO x(id, a, b, c) VALUES (1, 11, 11, 0), (2, 12, 12, 0), (3, 13, 13, 0) ON CONFLICT(id) DO UPDATE SET c = (SELECT sum(c) FROM w)"#,
+            r#"-> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER UPDATE ON w BEGIN INSERT INTO l VALUES (new.id); END; INSERT INTO w(id, a, b, c) VALUES (1, 11, 11, 0), (2, 12, 12, 0), (3, 13, 13, 0) ON CONFLICT(id) DO UPDATE SET c = (SELECT sum(c) + excluded.a FROM w)"#,
+            r#"-> '1:1:11 2:2:23 3:3:47','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO x(id, a, b, c) VALUES (1, 11, 11, 0), (2, 12, 12, 0), (3, 13, 13, 0) ON CONFLICT(id) DO UPDATE SET c = (SELECT sum(c) + excluded.a FROM w)"#,
+            r#"-> '1:1:0 2:2:0 3:3:0','1:1:11 2:2:12 3:3:13','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER UPDATE ON w BEGIN INSERT INTO l VALUES (new.id); END; INSERT INTO w(id, a, b, c) VALUES (1, 11, 11, 0), (2, 12, 12, 0), (3, 13, 13, 0) ON CONFLICT(id) DO UPDATE SET c = (SELECT count(*) FROM l) WHERE excluded.a > 11"#,
+            r#"-> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO x(id, a, b, c) VALUES (1, 11, 11, 0), (2, 12, 12, 0), (3, 13, 13, 0) ON CONFLICT(id) DO UPDATE SET c = (SELECT count(*) FROM l) WHERE excluded.a > 11"#,
+            r#"-> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER UPDATE ON w BEGIN INSERT INTO l VALUES (new.id); END; INSERT INTO w(id, a, b, c) VALUES (1, 11, 11, 0), (2, 12, 12, 0), (3, 13, 13, 0) ON CONFLICT(id) DO UPDATE SET a = excluded.a, c = CASE WHEN (SELECT count(*) FROM l) > 0 THEN 5 ELSE 6 END"#,
+            r#"-> '1:11:6 2:12:6 3:13:6','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO x(id, a, b, c) VALUES (1, 11, 11, 0), (2, 12, 12, 0), (3, 13, 13, 0) ON CONFLICT(id) DO UPDATE SET a = excluded.a, c = CASE WHEN (SELECT count(*) FROM l) > 0 THEN 5 ELSE 6 END"#,
+            r#"-> '1:1:0 2:2:0 3:3:0','1:11:6 2:12:6 3:13:6','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER UPDATE ON w BEGIN INSERT INTO l VALUES (new.id); END; INSERT INTO w(id, a, b, c) VALUES (1, 11, 11, 0), (2, 12, 12, 0), (3, 13, 13, 0) ON CONFLICT(id) DO UPDATE SET c = c + EXISTS (SELECT 1 FROM l)"#,
+            r#"-> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO x(id, a, b, c) VALUES (1, 11, 11, 0), (2, 12, 12, 0), (3, 13, 13, 0) ON CONFLICT(id) DO UPDATE SET c = c + EXISTS (SELECT 1 FROM l)"#,
+            r#"-> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER UPDATE ON w BEGIN INSERT INTO l VALUES (new.id); END; INSERT INTO w(id, a, b, c) VALUES (1, 11, 11, 0), (2, 12, 12, 0), (3, 13, 13, 0) ON CONFLICT(id) DO UPDATE SET c = 10 IN (SELECT c FROM w)"#,
+            r#"-> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+        (
+            r#"INSERT INTO x(id, a, b, c) VALUES (1, 11, 11, 0), (2, 12, 12, 0), (3, 13, 13, 0) ON CONFLICT(id) DO UPDATE SET c = 10 IN (SELECT c FROM w)"#,
+            r#"-> '1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0','1:1:0 2:2:0 3:3:0'"#,
+        ),
+    ];
+    check(
+        &setup,
+        &cases,
+        Some(
+            r#"SELECT (SELECT group_concat(id || ':' || a || ':' || c, ' ') FROM w), (SELECT group_concat(id || ':' || a || ':' || c, ' ') FROM x), (SELECT group_concat(id || ':' || a || ':' || c, ' ') FROM r)"#,
+        ),
+    );
+}
+
+/// Rows of a table `WITHOUT ROWID` that keep their key while they grow, shrink or move to overflow pages.
+#[test]
+fn rows_without_rowid_are_overwritten_like_sqlite() {
+    let setup = [
+        r#"PRAGMA page_size = 512"#,
+        r#"CREATE TABLE w(k TEXT COLLATE NOCASE, n INT, v, u UNIQUE, hit INT, PRIMARY KEY(k, n)) WITHOUT ROWID"#,
+        r#"CREATE INDEX w_v ON w(v)"#,
+        r#"CREATE INDEX w_p ON w(hit) WHERE v IS NOT NULL"#,
+        r#"INSERT INTO w VALUES ('a', 1, 'va', 'ua', 0), ('b', 2, 'vb', 'ub', 0), ('b', 3, substr(hex(zeroblob(400)), 1, 90), 'ub3', 0), ('c', 3, substr(hex(zeroblob(400)), 1, 700), 'uc', 0), ('e', 5, NULL, NULL, 0)"#,
+    ];
+    let cases = [
+        (
+            r#"UPDATE w SET v = 'b' WHERE k = 'b'"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,1,1,1,2,0,4; 'b',3,1,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET v = 'b' WHERE k = 'B' AND n = 2"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,1,1,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET v = 'b' WHERE n = '2' AND k = 'b'"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,1,1,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET v = 'b' WHERE k = 'c' AND n = 3 AND v IS NOT NULL"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,2,0,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,1,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET v = 'b' WHERE 'd' = k AND n = 9"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,2,0,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET v = 'b' WHERE n = 3"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,2,0,1,2,0,4; 'b',3,1,1,1,3,0,4; 'c',3,1,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET k = 'b' WHERE k = 'b' AND n = 2"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,2,0,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET u = 'b', n = n + 0 WHERE k = 'b'"#,
+            r#"error: UNIQUE constraint failed: w.u -> 'a',1,2,0,1,2,0,4; 'b',2,2,0,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"INSERT INTO w VALUES ('B', 2, 'b', 'new', 0) ON CONFLICT DO UPDATE SET v = excluded.v, hit = hit + 1"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,1,1,1,2,1,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"INSERT INTO w VALUES ('c', 3, 1, 'b', 0), ('c', 3, 2, 'q', 0), ('d', 4, 3, 'new', 0) ON CONFLICT(k, n) DO UPDATE SET v = excluded.v, u = excluded.u, k = excluded.k"#,
+            r#"-> 'a',1,2,0,1,2,0,3; 'b',2,2,0,1,2,0,3; 'b',3,90,1,1,3,0,3; 'c',3,1,1,1,1,0,3; 'd',4,1,1,1,3,0,3; 'e',5,NULL,NULL,NULL,NULL,0,3"#,
+        ),
+        (
+            r#"UPDATE w SET v = 'B' WHERE k = 'b'"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,1,1,1,2,0,4; 'b',3,1,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET v = 'B' WHERE k = 'B' AND n = 2"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,1,1,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET v = 'B' WHERE n = '2' AND k = 'b'"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,1,1,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET v = 'B' WHERE k = 'c' AND n = 3 AND v IS NOT NULL"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,2,0,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,1,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET v = 'B' WHERE 'd' = k AND n = 9"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,2,0,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET v = 'B' WHERE n = 3"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,2,0,1,2,0,4; 'b',3,1,1,1,3,0,4; 'c',3,1,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET k = 'B' WHERE k = 'b' AND n = 2"#,
+            r#"-> 'B',2,2,0,1,2,0,4; 'a',1,2,0,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET u = 'B', n = n + 0 WHERE k = 'b'"#,
+            r#"error: UNIQUE constraint failed: w.u -> 'a',1,2,0,1,2,0,4; 'b',2,2,0,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"INSERT INTO w VALUES ('B', 2, 'B', 'new', 0) ON CONFLICT DO UPDATE SET v = excluded.v, hit = hit + 1"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,1,1,1,2,1,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"INSERT INTO w VALUES ('c', 3, 1, 'B', 0), ('c', 3, 2, 'q', 0), ('d', 4, 3, 'new', 0) ON CONFLICT(k, n) DO UPDATE SET v = excluded.v, u = excluded.u, k = excluded.k"#,
+            r#"-> 'a',1,2,0,1,2,0,3; 'b',2,2,0,1,2,0,3; 'b',3,90,1,1,3,0,3; 'c',3,1,1,1,1,0,3; 'd',4,1,1,1,3,0,3; 'e',5,NULL,NULL,NULL,NULL,0,3"#,
+        ),
+        (
+            r#"UPDATE w SET v = 'zz' WHERE k = 'b'"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,2,0,1,2,0,4; 'b',3,2,0,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET v = 'zz' WHERE k = 'B' AND n = 2"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,2,0,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET v = 'zz' WHERE n = '2' AND k = 'b'"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,2,0,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET v = 'zz' WHERE k = 'c' AND n = 3 AND v IS NOT NULL"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,2,0,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,2,0,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET v = 'zz' WHERE 'd' = k AND n = 9"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,2,0,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET v = 'zz' WHERE n = 3"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,2,0,1,2,0,4; 'b',3,2,0,1,3,0,4; 'c',3,2,0,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET k = 'zz' WHERE k = 'b' AND n = 2"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4; 'zz',2,2,0,1,2,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET u = 'zz', n = n + 0 WHERE k = 'b'"#,
+            r#"error: UNIQUE constraint failed: w.u -> 'a',1,2,0,1,2,0,4; 'b',2,2,0,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"INSERT INTO w VALUES ('B', 2, 'zz', 'new', 0) ON CONFLICT DO UPDATE SET v = excluded.v, hit = hit + 1"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,2,0,1,2,1,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"INSERT INTO w VALUES ('c', 3, 1, 'zz', 0), ('c', 3, 2, 'q', 0), ('d', 4, 3, 'new', 0) ON CONFLICT(k, n) DO UPDATE SET v = excluded.v, u = excluded.u, k = excluded.k"#,
+            r#"-> 'a',1,2,0,1,2,0,3; 'b',2,2,0,1,2,0,3; 'b',3,90,1,1,3,0,3; 'c',3,1,1,1,1,0,3; 'd',4,1,1,1,3,0,3; 'e',5,NULL,NULL,NULL,NULL,0,3"#,
+        ),
+        (
+            r#"UPDATE w SET v = NULL WHERE k = 'b'"#,
+            r#"-> 'a',1,2,0,1,2,0,2; 'b',2,NULL,NULL,1,2,0,2; 'b',3,NULL,NULL,1,3,0,2; 'c',3,700,1,1,2,0,2; 'e',5,NULL,NULL,NULL,NULL,0,2"#,
+        ),
+        (
+            r#"UPDATE w SET v = NULL WHERE k = 'B' AND n = 2"#,
+            r#"-> 'a',1,2,0,1,2,0,3; 'b',2,NULL,NULL,1,2,0,3; 'b',3,90,1,1,3,0,3; 'c',3,700,1,1,2,0,3; 'e',5,NULL,NULL,NULL,NULL,0,3"#,
+        ),
+        (
+            r#"UPDATE w SET v = NULL WHERE n = '2' AND k = 'b'"#,
+            r#"-> 'a',1,2,0,1,2,0,3; 'b',2,NULL,NULL,1,2,0,3; 'b',3,90,1,1,3,0,3; 'c',3,700,1,1,2,0,3; 'e',5,NULL,NULL,NULL,NULL,0,3"#,
+        ),
+        (
+            r#"UPDATE w SET v = NULL WHERE k = 'c' AND n = 3 AND v IS NOT NULL"#,
+            r#"-> 'a',1,2,0,1,2,0,3; 'b',2,2,0,1,2,0,3; 'b',3,90,1,1,3,0,3; 'c',3,NULL,NULL,1,2,0,3; 'e',5,NULL,NULL,NULL,NULL,0,3"#,
+        ),
+        (
+            r#"UPDATE w SET v = NULL WHERE 'd' = k AND n = 9"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,2,0,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET v = NULL WHERE n = 3"#,
+            r#"-> 'a',1,2,0,1,2,0,2; 'b',2,2,0,1,2,0,2; 'b',3,NULL,NULL,1,3,0,2; 'c',3,NULL,NULL,1,2,0,2; 'e',5,NULL,NULL,NULL,NULL,0,2"#,
+        ),
+        (
+            r#"UPDATE w SET k = NULL WHERE k = 'b' AND n = 2"#,
+            r#"error: NOT NULL constraint failed: w.k -> 'a',1,2,0,1,2,0,4; 'b',2,2,0,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET u = NULL, n = n + 0 WHERE k = 'b'"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,2,0,NULL,NULL,0,4; 'b',3,90,1,NULL,NULL,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"INSERT INTO w VALUES ('B', 2, NULL, 'new', 0) ON CONFLICT DO UPDATE SET v = excluded.v, hit = hit + 1"#,
+            r#"-> 'a',1,2,0,1,2,0,3; 'b',2,NULL,NULL,1,2,1,3; 'b',3,90,1,1,3,0,3; 'c',3,700,1,1,2,0,3; 'e',5,NULL,NULL,NULL,NULL,0,3"#,
+        ),
+        (
+            r#"INSERT INTO w VALUES ('c', 3, 1, NULL, 0), ('c', 3, 2, 'q', 0), ('d', 4, 3, 'new', 0) ON CONFLICT(k, n) DO UPDATE SET v = excluded.v, u = excluded.u, k = excluded.k"#,
+            r#"-> 'a',1,2,0,1,2,0,3; 'b',2,2,0,1,2,0,3; 'b',3,90,1,1,3,0,3; 'c',3,1,1,1,1,0,3; 'd',4,1,1,1,3,0,3; 'e',5,NULL,NULL,NULL,NULL,0,3"#,
+        ),
+        (
+            r#"UPDATE w SET v = substr(hex(zeroblob(400)), 1, 5) WHERE k = 'b'"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,5,1,1,2,0,4; 'b',3,5,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET v = substr(hex(zeroblob(400)), 1, 5) WHERE k = 'B' AND n = 2"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,5,1,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET v = substr(hex(zeroblob(400)), 1, 5) WHERE n = '2' AND k = 'b'"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,5,1,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET v = substr(hex(zeroblob(400)), 1, 5) WHERE k = 'c' AND n = 3 AND v IS NOT NULL"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,2,0,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,5,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET v = substr(hex(zeroblob(400)), 1, 5) WHERE 'd' = k AND n = 9"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,2,0,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET v = substr(hex(zeroblob(400)), 1, 5) WHERE n = 3"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,2,0,1,2,0,4; 'b',3,5,1,1,3,0,4; 'c',3,5,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET k = substr(hex(zeroblob(400)), 1, 5) WHERE k = 'b' AND n = 2"#,
+            r#"-> '00000',2,2,0,1,2,0,4; 'a',1,2,0,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET u = substr(hex(zeroblob(400)), 1, 5), n = n + 0 WHERE k = 'b'"#,
+            r#"error: UNIQUE constraint failed: w.u -> 'a',1,2,0,1,2,0,4; 'b',2,2,0,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"INSERT INTO w VALUES ('B', 2, substr(hex(zeroblob(400)), 1, 5), 'new', 0) ON CONFLICT DO UPDATE SET v = excluded.v, hit = hit + 1"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,5,1,1,2,1,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"INSERT INTO w VALUES ('c', 3, 1, substr(hex(zeroblob(400)), 1, 5), 0), ('c', 3, 2, 'q', 0), ('d', 4, 3, 'new', 0) ON CONFLICT(k, n) DO UPDATE SET v = excluded.v, u = excluded.u, k = excluded.k"#,
+            r#"-> 'a',1,2,0,1,2,0,3; 'b',2,2,0,1,2,0,3; 'b',3,90,1,1,3,0,3; 'c',3,1,1,1,1,0,3; 'd',4,1,1,1,3,0,3; 'e',5,NULL,NULL,NULL,NULL,0,3"#,
+        ),
+        (
+            r#"UPDATE w SET v = substr(hex(zeroblob(400)), 1, 90) WHERE k = 'b'"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,90,1,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET v = substr(hex(zeroblob(400)), 1, 90) WHERE k = 'B' AND n = 2"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,90,1,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET v = substr(hex(zeroblob(400)), 1, 90) WHERE n = '2' AND k = 'b'"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,90,1,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET v = substr(hex(zeroblob(400)), 1, 90) WHERE k = 'c' AND n = 3 AND v IS NOT NULL"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,2,0,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,90,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET v = substr(hex(zeroblob(400)), 1, 90) WHERE 'd' = k AND n = 9"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,2,0,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET v = substr(hex(zeroblob(400)), 1, 90) WHERE n = 3"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,2,0,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,90,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET k = substr(hex(zeroblob(400)), 1, 90) WHERE k = 'b' AND n = 2"#,
+            r#"-> '000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000',2,2,0,1,2,0,4; 'a',1,2,0,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET u = substr(hex(zeroblob(400)), 1, 90), n = n + 0 WHERE k = 'b'"#,
+            r#"error: UNIQUE constraint failed: w.u -> 'a',1,2,0,1,2,0,4; 'b',2,2,0,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"INSERT INTO w VALUES ('B', 2, substr(hex(zeroblob(400)), 1, 90), 'new', 0) ON CONFLICT DO UPDATE SET v = excluded.v, hit = hit + 1"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,90,1,1,2,1,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"INSERT INTO w VALUES ('c', 3, 1, substr(hex(zeroblob(400)), 1, 90), 0), ('c', 3, 2, 'q', 0), ('d', 4, 3, 'new', 0) ON CONFLICT(k, n) DO UPDATE SET v = excluded.v, u = excluded.u, k = excluded.k"#,
+            r#"-> 'a',1,2,0,1,2,0,3; 'b',2,2,0,1,2,0,3; 'b',3,90,1,1,3,0,3; 'c',3,1,1,1,1,0,3; 'd',4,1,1,1,3,0,3; 'e',5,NULL,NULL,NULL,NULL,0,3"#,
+        ),
+        (
+            r#"UPDATE w SET v = substr(hex(zeroblob(900)), 1, 1700) WHERE k = 'b'"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,1700,1,1,2,0,4; 'b',3,1700,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET v = substr(hex(zeroblob(900)), 1, 1700) WHERE k = 'B' AND n = 2"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,1700,1,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET v = substr(hex(zeroblob(900)), 1, 1700) WHERE n = '2' AND k = 'b'"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,1700,1,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET v = substr(hex(zeroblob(900)), 1, 1700) WHERE k = 'c' AND n = 3 AND v IS NOT NULL"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,2,0,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,1700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET v = substr(hex(zeroblob(900)), 1, 1700) WHERE 'd' = k AND n = 9"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,2,0,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET v = substr(hex(zeroblob(900)), 1, 1700) WHERE n = 3"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,2,0,1,2,0,4; 'b',3,1700,1,1,3,0,4; 'c',3,1700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET k = substr(hex(zeroblob(900)), 1, 1700) WHERE k = 'b' AND n = 2"#,
+            r#"-> '00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000',2,2,0,1,2,0,4; 'a',1,2,0,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET u = substr(hex(zeroblob(900)), 1, 1700), n = n + 0 WHERE k = 'b'"#,
+            r#"error: UNIQUE constraint failed: w.u -> 'a',1,2,0,1,2,0,4; 'b',2,2,0,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"INSERT INTO w VALUES ('B', 2, substr(hex(zeroblob(900)), 1, 1700), 'new', 0) ON CONFLICT DO UPDATE SET v = excluded.v, hit = hit + 1"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,1700,1,1,2,1,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"INSERT INTO w VALUES ('c', 3, 1, substr(hex(zeroblob(900)), 1, 1700), 0), ('c', 3, 2, 'q', 0), ('d', 4, 3, 'new', 0) ON CONFLICT(k, n) DO UPDATE SET v = excluded.v, u = excluded.u, k = excluded.k"#,
+            r#"-> 'a',1,2,0,1,2,0,3; 'b',2,2,0,1,2,0,3; 'b',3,90,1,1,3,0,3; 'c',3,1,1,1,1,0,3; 'd',4,1,1,1,3,0,3; 'e',5,NULL,NULL,NULL,NULL,0,3"#,
+        ),
+        (
+            r#"UPDATE w SET u = 'ua' WHERE k = 'b' AND n = 2"#,
+            r#"error: UNIQUE constraint failed: w.u -> 'a',1,2,0,1,2,0,4; 'b',2,2,0,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE OR REPLACE w SET u = 'ua' WHERE k = 'b' AND n = 2"#,
+            r#"-> 'b',2,2,0,1,2,0,3; 'b',3,90,1,1,3,0,3; 'c',3,700,1,1,2,0,3; 'e',5,NULL,NULL,NULL,NULL,0,3"#,
+        ),
+        (
+            r#"UPDATE OR IGNORE w SET u = 'ua' WHERE k = 'b'"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,2,0,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET n = 3, k = 'c' WHERE k = 'b' AND n = 2"#,
+            r#"error: UNIQUE constraint failed: w.k, w.n -> 'a',1,2,0,1,2,0,4; 'b',2,2,0,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"DELETE FROM w WHERE k = 'B' AND n = 2.0"#,
+            r#"-> 'a',1,2,0,1,2,0,3; 'b',3,90,1,1,3,0,3; 'c',3,700,1,1,2,0,3; 'e',5,NULL,NULL,NULL,NULL,0,3"#,
+        ),
+        (
+            r#"DELETE FROM w WHERE k = 'b' AND n = NULL"#,
+            r#"-> 'a',1,2,0,1,2,0,4; 'b',2,2,0,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET hit = 5 WHERE k = 'b' AND n = 2 AND nosuch = 1"#,
+            r#"error: no such column: nosuch -> 'a',1,2,0,1,2,0,4; 'b',2,2,0,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+        (
+            r#"UPDATE w SET hit = 5 WHERE k = 'x' AND n = 2 AND nosuch = 1"#,
+            r#"error: no such column: nosuch -> 'a',1,2,0,1,2,0,4; 'b',2,2,0,1,2,0,4; 'b',3,90,1,1,3,0,4; 'c',3,700,1,1,2,0,4; 'e',5,NULL,NULL,NULL,NULL,0,4"#,
+        ),
+    ];
+    check(
+        &setup,
+        &cases,
+        Some(
+            r#"SELECT k, n, length(v), v < 'c', u < 'v', length(u), hit, (SELECT count(*) FROM w INDEXED BY w_v WHERE v > '') FROM w"#,
+        ),
+    );
+}
+
 /// Steps charged by `sql` on a database of 2,000 users and 6,000 posts.
 fn steps_for(sql: &str) -> u64 {
     let meter = Arc::new(BudgetMeter::new(ResourceLimits::default()));
