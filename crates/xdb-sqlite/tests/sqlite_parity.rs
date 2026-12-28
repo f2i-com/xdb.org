@@ -14599,3 +14599,89 @@ fn joined_rows_give_away_only_what_is_not_read_again() {
         assert_eq!(rows.join(";"), expected, "{sql}");
     }
 }
+
+/// If an index entry already shows that its row fails a condition, the row is not looked up.
+#[test]
+fn index_entries_are_checked_before_their_rows_are_looked_up() {
+    let meter = Arc::new(BudgetMeter::new(ResourceLimits::default()));
+    let mut conn = SqliteConnection::open_in_memory(ConnectionOptions {
+        meter: Some(meter.clone()),
+        ..ConnectionOptions::default()
+    })
+    .unwrap();
+    conn.execute(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, r REAL, m, note TEXT);
+         INSERT INTO t WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000)
+         SELECT i, i % 3, CASE WHEN i % 10 = 0 THEN NULL ELSE i % 50 END,
+                CASE i % 4 WHEN 0 THEN 'm' || i WHEN 1 THEN i WHEN 2 THEN i / 2.0 END, 'note ' || i
+         FROM n;
+         CREATE INDEX t_arm ON t(a, r DESC, m);
+         CREATE TABLE k(x INT, y TEXT, z INT, w TEXT, PRIMARY KEY(x, y)) WITHOUT ROWID;
+         INSERT INTO k SELECT id, 'y' || (id % 7), a, note FROM t;
+         CREATE INDEX k_z ON k(z);",
+    )
+    .unwrap();
+    // There are 1,000 rows with each value of `a` and of `z`. Looking up one takes about 20 steps.
+    for (condition, expected, most) in [
+        ("a = 1 AND id <= 100", [34, 1, 100], 6000),
+        ("a IN (0, 2) AND id > 2900", [67, 2901, 3000], 12000),
+        (
+            "a IN (0, 2) AND r = 7 AND id > 2000",
+            [14, 2007, 2957],
+            12000,
+        ),
+        ("a = 1 AND r > 40 AND m > 2500", [48, 148, 2992], 3000),
+        ("a = 1 AND m BETWEEN 100 AND 200", [25, 109, 394], 12000),
+        ("a = 1 AND m IS NULL", [250, 7, 2995], 12000),
+        ("a = 1 AND r IS NULL AND m >= 'm2'", [31, 40, 2980], 7000),
+        ("a = 1 AND m <> 5", [749, 1, 2998], 22000),
+        ("z = 1 AND x < 50", [17, 1, 49], 5000),
+        ("z = 1 AND y = 'y3' AND x < 500", [24, 10, 493], 5000),
+    ] {
+        let sql = match condition.starts_with('z') {
+            true => format!("SELECT count(w), min(x), max(x) FROM k WHERE {condition}"),
+            false => format!("SELECT count(note), min(id), max(id) FROM t WHERE {condition}"),
+        };
+        let before = meter.usage().steps;
+        let got = conn.execute(&sql).unwrap();
+        let used = meter.usage().steps - before;
+        let values: Vec<i64> = got.rows[0].iter().map(|v| v.as_i64().unwrap()).collect();
+        assert_eq!(values, expected, "{condition}");
+        assert!(used < most, "{used} steps for {condition}");
+    }
+}
+
+/// Storage checks numbers of all kinds before it makes values of a row.
+#[test]
+fn conditions_compare_stored_numbers_exactly() {
+    let mut conn = SqliteConnection::open_in_memory(ConnectionOptions::default()).unwrap();
+    conn.execute(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, r REAL, n);
+         INSERT INTO t VALUES (1, 2, 2), (2, 2.5, 2.5), (3, -0.0, 0), (4, 9007199254740993, 9007199254740993),
+           (5, 9e999, -9e999), (6, NULL, NULL), (7, 'x', '3'), (8, 1e300, x'32');",
+    )
+    .unwrap();
+    for (condition, expected) in [
+        ("r > 2", "2,4,5,7,8"),
+        ("r >= 2.5", "2,4,5,7,8"),
+        ("r = 2", "1"),
+        ("r = 0.0", "3"),
+        ("r BETWEEN 2 AND 3", "1,2"),
+        ("r < 1e299", "1,2,3,4"),
+        ("r <> 2.5", "1,3,4,5,7,8"),
+        ("n > 2", "2,4,7,8"),
+        ("n >= 2.5", "2,4,7,8"),
+        ("n < 0.5", "3,5"),
+        ("n > 9007199254740992.0", "4,7,8"),
+        ("n = 9007199254740992", ""),
+        ("n BETWEEN -1 AND 2", "1,3"),
+        ("n IN (2, 2.5, 7) AND r > 2", "2"),
+    ] {
+        let sql = format!("SELECT group_concat(id) FROM (SELECT id FROM t WHERE {condition})");
+        let got = conn.execute(&sql).unwrap();
+        let ids = xdb_sql::utf8::text_bytes_of(&got.rows[0][0])
+            .unwrap_or_default()
+            .into_owned();
+        assert_eq!(String::from_utf8(ids).unwrap(), expected, "{condition}");
+    }
+}

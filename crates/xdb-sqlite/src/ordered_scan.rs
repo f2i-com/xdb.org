@@ -4,13 +4,14 @@
 //! `(user_id, created)` yields one user's rows by `created`, and `(user_id)` by rowid.
 
 use xdb_core::{Meter, SqlValue};
+use xdb_sql::column_tests::ColumnTest;
 use xdb_sql::{Bound, RowOrder, SqlResult, TableScanHint, Tails};
 
 use crate::access::SearchKey;
 use crate::btree::{SeekOp, SeekResult};
 use crate::database::{IndexEntryCursor, TableReader};
 use crate::errors::SqliteError;
-use crate::index_rows::{IndexedRows, StoredRow};
+use crate::index_rows::{EntryTests, IndexedRows, StoredRow};
 use crate::schema::{IndexInfo, TableInfo};
 use crate::sql::{map_sqlite_err, SqliteSqlCatalog};
 
@@ -101,6 +102,7 @@ impl SqliteSqlCatalog<'_> {
         hint: &TableScanHint,
         order: &RowOrder<'_>,
         mut skip: usize,
+        tests: &[ColumnTest],
         stored_cids: &[usize],
         meter: Option<&dyn Meter>,
         on_row: &mut OnRow<'_>,
@@ -234,7 +236,8 @@ impl SqliteSqlCatalog<'_> {
             }
             .map_err(map_sqlite_err)
         };
-        let mut rows = IndexedRows::new(reader, idx, stored_cids)?;
+        let tests = EntryTests::new(info, idx, hint, tests);
+        let mut rows = IndexedRows::new(reader, idx, stored_cids, tests)?;
         while more {
             if let Some(m) = meter {
                 m.charge_steps(1)?;
@@ -353,12 +356,14 @@ impl SqliteSqlCatalog<'_> {
         Ok(Some(count))
     }
 
-    /// Visit the rows of an [`TableScanHint::IndexEqRange`] in index order. Returns `false`,
-    /// having visited nothing, if the index cannot be used for it.
+    /// Visit the rows of an [`TableScanHint::IndexEqRange`] in index order. Those that fail one of
+    /// `tests` may be left out. Returns `false`, having visited nothing, if the index cannot be used
+    /// for it.
     pub(crate) fn walk_eq_range(
         &self,
         reader: &TableReader,
         hint: &TableScanHint,
+        tests: &[ColumnTest],
         stored_cids: &[usize],
         meter: Option<&dyn Meter>,
         on_row: &mut OnRow<'_>,
@@ -390,7 +395,7 @@ impl SqliteSqlCatalog<'_> {
                 desc: false,
             },
         };
-        self.walk_in_order(reader, hint, &order, 0, stored_cids, meter, on_row)
+        self.walk_in_order(reader, hint, &order, 0, tests, stored_cids, meter, on_row)
     }
 
     #[allow(clippy::too_many_arguments)]

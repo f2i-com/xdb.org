@@ -558,6 +558,9 @@ impl QueryExec<'_> {
                 columns.filter(is_used).map(|(i, _)| i).collect::<Vec<_>>()
             });
             let needed = less.as_deref().or(needed);
+            let width = source.tmeta.columns.len();
+            let tests = compiled.as_ref().map(|pred| pred.column_tests(width));
+            let tests = tests.unwrap_or_default();
             let (compiled, visit) = (&mut compiled, &mut *visit);
             let accept = &mut *self.accept_where(
                 rest,
@@ -568,7 +571,7 @@ impl QueryExec<'_> {
                 env,
                 visit,
             );
-            if (self.catalog).visit_lookup(schema, name, &hint, needed, meter, accept)? {
+            if (self.catalog).visit_lookup(schema, name, &hint, &tests, needed, meter, accept)? {
                 return Ok(());
             }
         }

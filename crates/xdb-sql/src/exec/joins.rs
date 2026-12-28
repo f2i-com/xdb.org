@@ -46,6 +46,7 @@ use super::{
     SqlError, SqlResult, SqlValue, TableScanHint, TextEncoding,
 };
 use crate::catalog::{IndexMeta, TableMeta};
+use crate::column_tests::ColumnTests;
 use crate::shared_str::SharedStr;
 use xdb_core::value::number_to_text;
 use xdb_parser::{expr_children, ColumnRef, FromTable, JoinOperator, Name};
@@ -1395,7 +1396,7 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
         let width = t.tmeta.columns.len();
         let base = self.scope.base[leaf];
         let columns = base..base + width;
-        let mut tests = Vec::new();
+        let mut tests = ColumnTests::default();
         let mut filters = Vec::with_capacity(conjs.len());
         for &ci in conjs {
             let c = &self.conjs[ci];
@@ -1416,7 +1417,7 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
             let Ok(Some(filter)) = compiled else {
                 return Ok(None);
             };
-            tests.extend(filter.column_tests(width));
+            filter.add_column_tests(width, &mut tests);
             filters.push(filter);
         }
         let meter = self.exec.options.meter.as_deref();
@@ -1426,7 +1427,7 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
             t.ft.schema.as_ref().map(|n| n.name.as_str()),
             &t.ft.name.name,
             hint,
-            &tests,
+            &tests.into_tests(),
             t.needed.as_deref(),
             meter,
             &mut |rowid, values| {

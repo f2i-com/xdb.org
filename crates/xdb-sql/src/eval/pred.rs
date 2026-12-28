@@ -21,7 +21,7 @@ use super::{
     InLookupIndex, RowExpr, ScopeColumn, SortedInLookup,
 };
 use crate::catalog::QueryOptions;
-use crate::column_tests::{ColumnCheck, ColumnTest};
+use crate::column_tests::{ColumnCheck, ColumnTest, ColumnTests};
 use crate::errors::{SqlError, SqlResult};
 use crate::shared_str::SharedStr;
 use crate::functions::{
@@ -506,15 +506,28 @@ impl<'ast, 'env> CompiledRowPred<'ast, 'env> {
         self.0.eval_row(values, outer, env)
     }
 
-    /// The part of the condition that comes first and that storage can check, for a table with
-    /// `width` columns.
+    /// The parts of the condition that storage can check, for a table with `width` columns, up to
+    /// the first one that can raise an error.
     pub(crate) fn column_tests(&self, width: usize) -> Vec<ColumnTest> {
+        let mut tests = ColumnTests::default();
+        self.add_column_tests(width, &mut tests);
+        tests.into_tests()
+    }
+
+    /// The same for a condition after others.
+    pub(crate) fn add_column_tests(&self, width: usize, tests: &mut ColumnTests) {
         let parts = match &self.0 {
             CompiledRowPredKind::And(parts) => parts.as_slice(),
             whole => std::slice::from_ref(whole),
         };
-        let tests = parts.iter().map_while(CompiledRowPredKind::column_test);
-        tests.take_while(|test| test.column < width).collect()
+        for part in parts {
+            let test = part.column_test().filter(|(column, _)| *column < width);
+            let is_last = test.is_none() && !part.is_infallible();
+            tests.push(test);
+            if is_last {
+                break;
+            }
+        }
     }
 
     /// Compiling did not check all names in the condition; the caller has to.
@@ -630,10 +643,29 @@ impl<'ast, 'env> CompiledRowPredKind<'ast, 'env> {
         })
     }
 
+    /// Can it be evaluated for any row, for at least one step?
+    fn is_infallible(&self) -> bool {
+        match self {
+            Self::And(parts) | Self::Or(parts) => {
+                !parts.is_empty() && parts.iter().all(Self::is_infallible)
+            }
+            Self::ColCmpInt { .. }
+            | Self::ColBetweenInt { .. }
+            | Self::ColCmp { .. }
+            | Self::ColBetween { .. }
+            | Self::ColInList { .. }
+            | Self::ColIsNull { .. } => true,
+            Self::ColLike { .. }
+            | Self::ColInSelect { .. }
+            | Self::ColsInSelect { .. }
+            | Self::Other { .. } => false,
+        }
+    }
+
     /// This condition as one that storage can check, for one step like [`Self::eval_row`].
-    fn column_test(&self) -> Option<ColumnTest> {
+    fn column_test(&self) -> Option<(usize, ColumnCheck)> {
         let is_null_safe = |op: CompareOp| matches!(op, CompareOp::Is | CompareOp::IsNot);
-        let (column, check) = match self {
+        Some(match self {
             Self::ColCmpInt {
                 col, aff, op, rhs, ..
             } if *aff != Affinity::Text && !is_null_safe(*op) => {
@@ -655,11 +687,18 @@ impl<'ast, 'env> CompiledRowPredKind<'ast, 'env> {
             } if by.aff < Affinity::Numeric && !is_null_safe(*op) && by.is_binary() => {
                 (by.col, ColumnCheck::Text(*op, rhs.to_vec()))
             }
+            Self::ColCmp {
+                by,
+                op,
+                rhs: SqlValue::Real(rhs),
+                ..
+            } if by.aff != Affinity::Text && !is_null_safe(*op) => {
+                (by.col, ColumnCheck::Real(*op, *rhs))
+            }
             Self::ColIsNull { col, not: false } => (*col, ColumnCheck::Null),
             Self::ColIsNull { col, not: true } => (*col, ColumnCheck::NotNull),
             _ => return None,
-        };
-        Some(ColumnTest { column, check })
+        })
     }
 
     #[inline]

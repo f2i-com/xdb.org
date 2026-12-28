@@ -311,7 +311,7 @@ pub trait SqlCatalog {
     }
 
     /// Like [`Self::visit_table`], but rows that fail one of `tests` may be left out. That costs a
-    /// step for the row and one for each test up to the one that fails.
+    /// step for the row and those of the test.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn visit_table_where(
         &self,
@@ -326,13 +326,16 @@ pub trait SqlCatalog {
         self.visit_table(schema, name, hint, needed_columns, meter, visit)
     }
 
-    /// Visit the rows that `hint`, a lookup in an index, describes, and no others. Returns `false`,
-    /// having visited nothing, if storage cannot do that.
+    /// Visit the rows that `hint`, a lookup in an index, describes, and no others. Those that fail
+    /// one of `tests` may be left out, as in [`Self::visit_table_where`]. Returns `false`, having
+    /// visited nothing, if storage cannot do that.
+    #[allow(clippy::too_many_arguments)]
     fn visit_lookup(
         &self,
         _schema: Option<&str>,
         _name: &str,
         _hint: &TableScanHint,
+        _tests: &[ColumnTest],
         _needed_columns: Option<&[usize]>,
         _meter: Option<&dyn Meter>,
         _visit: &mut VisitRow<'_>,

@@ -26,14 +26,14 @@ use xdb_sql::column_tests::ColumnTest;
 use xdb_sql::{
     eval_generated_expr, execute_query, execute_select_stmt, Bound, ColumnMeta, IndexMeta,
     IndexedValue, PreparedLookup, QueryOptions, QueryParams, QueryResult, RowOrder, ScannedRow, ScopeColumn,
-    SharedStr, SqlCatalog, SqlError, SqlResult, TableMeta, TableScanHint, Tails, TableValuedResult, ViewMeta, VisitRow,
+    SharedStr, SqlCatalog, SqlError, SqlResult, TableMeta, TableScanHint, TableValuedResult, ViewMeta, VisitRow,
 };
 
 use crate::access::SearchKey;
 use crate::btree::{SeekOp, SeekResult};
 use crate::database::{FastPeekVal, RowCursor, SqliteDatabase, TableReader};
 use crate::errors::{SqliteError, SqliteResult};
-use crate::index_rows::{IndexedRows, StoredRow};
+use crate::index_rows::{EntryTests, IndexedRows, StoredRow};
 use crate::lookup::IndexLookup;
 use crate::ordered_scan::rowid_span;
 use crate::schema::catalog::GeneratedKind;
@@ -268,6 +268,7 @@ impl<'a> SqliteSqlCatalog<'a> {
         &self,
         reader: &TableReader,
         hint: &TableScanHint,
+        tests: &[ColumnTest],
         stored_cids: &[usize],
         meter: Option<&dyn Meter>,
         visit: &mut VisitRow<'_>,
@@ -275,20 +276,13 @@ impl<'a> SqliteSqlCatalog<'a> {
         let has_rowid = !reader.info().without_rowid;
         let new_buf = || vec![SqlValue::Null; reader.info().columns.len()];
         match hint {
-            TableScanHint::IndexRange {
-                index_name,
-                low,
-                high,
-                tails,
-            } if has_rowid => {
+            TableScanHint::IndexRange { .. } if has_rowid => {
                 let mut visited = false;
                 let mut buf = new_buf();
                 let done = self.walk_index_range(
                     reader,
-                    index_name,
-                    low,
-                    high,
-                    tails,
+                    hint,
+                    tests,
                     stored_cids,
                     meter,
                     &mut |rid, row| {
@@ -311,36 +305,39 @@ impl<'a> SqliteSqlCatalog<'a> {
             | TableScanHint::IndexRange { .. }
                 if !has_rowid =>
             {
-                if let Some(mut lookup) = self.lookup_for(reader, hint, None, stored_cids)? {
+                if let Some(mut lookup) = self.lookup_for(reader, hint, None, stored_cids, tests)? {
                     lookup.visit(hint, meter, visit)?;
                     return Ok(true);
                 }
             }
             TableScanHint::IndexEqRange { .. } if has_rowid => {
                 let mut buf = new_buf();
-                let done = self.walk_eq_range(reader, hint, stored_cids, meter, &mut |rid, row| {
+                let on_row = &mut |rid, row: &mut dyn StoredRow| {
                     row.read_into(&mut buf, stored_cids)?;
                     visit(Some(rid), &buf)
-                })?;
+                };
+                let done = self.walk_eq_range(reader, hint, tests, stored_cids, meter, on_row)?;
                 if done {
                     return Ok(true);
                 }
             }
             TableScanHint::IndexEq { .. } if has_rowid => {
-                if let Some(mut lookup) = IndexLookup::new(self, reader, hint, None, stored_cids)? {
+                if let Some(mut lookup) =
+                    IndexLookup::new(self, reader, hint, None, stored_cids, tests)?
+                {
                     lookup.visit(hint, meter, visit)?;
                     return Ok(true);
                 }
             }
             TableScanHint::IndexIn { index_name, values } if has_rowid => {
                 let keys: Vec<_> = values.iter().map(std::slice::from_ref).collect();
-                if self.visit_keys(reader, index_name, &keys, stored_cids, meter, visit)? {
+                if self.visit_keys(reader, index_name, &keys, tests, stored_cids, meter, visit)? {
                     return Ok(true);
                 }
             }
             TableScanHint::IndexInKeys { index_name, keys } if has_rowid => {
                 let keys: Vec<_> = keys.iter().map(Vec::as_slice).collect();
-                if self.visit_keys(reader, index_name, &keys, stored_cids, meter, visit)? {
+                if self.visit_keys(reader, index_name, &keys, tests, stored_cids, meter, visit)? {
                     return Ok(true);
                 }
             }
@@ -371,7 +368,7 @@ impl<'a> SqliteSqlCatalog<'a> {
         };
         let total_cols = info.columns.len();
         let has_rowid = !info.without_rowid;
-        if self.visit_by_index(reader, hint, &stored_cids, meter, visit)? {
+        if self.visit_by_index(reader, hint, tests, &stored_cids, meter, visit)? {
             return Ok(());
         }
         let mut buf = vec![SqlValue::Null; total_cols];
@@ -493,7 +490,7 @@ impl<'a> SqliteSqlCatalog<'a> {
             TableScanHint::IndexEqRange { .. } if has_rowid => {
                 let mut rows = Vec::new();
                 let mut mem = ScanMemGuard::new(meter);
-                let done = self.walk_eq_range(reader, hint, stored_cids, meter, &mut |rid, row| {
+                let done = self.walk_eq_range(reader, hint, &[], stored_cids, meter, &mut |rid, row| {
                     let values = row.read(shape)?;
                     if meter.is_some() {
                         mem.reserve(estimate_vals_bytes(&values))?;
@@ -508,15 +505,10 @@ impl<'a> SqliteSqlCatalog<'a> {
                     return Ok(rows);
                 }
             }
-            TableScanHint::IndexRange {
-                index_name,
-                low,
-                high,
-                tails,
-            } if has_rowid => {
-                if let Some(rows) = self.try_index_range_scan(
-                    reader, index_name, low, high, tails, stored_cids, shape, meter,
-                )? {
+            TableScanHint::IndexRange { .. } if has_rowid => {
+                if let Some(rows) =
+                    self.try_index_range_scan(reader, hint, stored_cids, shape, meter)?
+                {
                     return Ok(rows);
                 }
             }
@@ -700,7 +692,7 @@ impl<'a> SqliteSqlCatalog<'a> {
         }
         let mut rows = Vec::with_capacity(limit.min(1024));
         let mut mem = ScanMemGuard::new(meter);
-        let mut found = IndexedRows::new(reader, idx_info, scan_opts)?;
+        let mut found = IndexedRows::new(reader, idx_info, scan_opts, EntryTests::default())?;
         loop {
             if let Some(m) = meter {
                 m.charge_steps(1)?;
@@ -1033,7 +1025,7 @@ impl<'a> SqliteSqlCatalog<'a> {
             return Ok(Some(Vec::new()));
         }
 
-        let mut found = IndexedRows::new(reader, idx_info, scan_opts)?;
+        let mut found = IndexedRows::new(reader, idx_info, scan_opts, EntryTests::default())?;
         let mut rows = Vec::new();
         let mut mem = ScanMemGuard::new(meter);
 
@@ -1073,14 +1065,10 @@ impl<'a> SqliteSqlCatalog<'a> {
         Ok(Some(rows))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn try_index_range_scan(
         &self,
         reader: &TableReader,
-        index_name: &str,
-        low: &Bound,
-        high: &Bound,
-        tails: &Tails,
+        hint: &TableScanHint,
         scan_opts: &[usize],
         shape: RowShape<'_>,
         meter: Option<&dyn Meter>,
@@ -1089,10 +1077,8 @@ impl<'a> SqliteSqlCatalog<'a> {
         let mut mem = ScanMemGuard::new(meter);
         let done = self.walk_index_range(
             reader,
-            index_name,
-            low,
-            high,
-            tails,
+            hint,
+            &[],
             scan_opts,
             meter,
             &mut |rid, row| {
@@ -1111,19 +1097,27 @@ impl<'a> SqliteSqlCatalog<'a> {
     }
 
     /// Call `on_row` for each table row whose first index column is within bounds, in index order,
-    /// until it returns `false`. The result is `false` if the index cannot be used for this.
+    /// until it returns `false`. Rows that fail one of `tests` may be left out. The result is
+    /// `false` if the index cannot be used for this.
     #[allow(clippy::too_many_arguments)]
     fn walk_index_range(
         &self,
         reader: &TableReader,
-        index_name: &str,
-        low: &Bound,
-        high: &Bound,
-        tails: &Tails,
+        hint: &TableScanHint,
+        tests: &[ColumnTest],
         scan_opts: &[usize],
         meter: Option<&dyn Meter>,
         on_row: &mut dyn FnMut(i64, &mut dyn StoredRow) -> SqlResult<bool>,
     ) -> SqlResult<bool> {
+        let TableScanHint::IndexRange {
+            index_name,
+            low,
+            high,
+            tails,
+        } = hint
+        else {
+            return Ok(false);
+        };
         let Ok(idx_reader) = self.db.index(index_name) else {
             return Ok(false);
         };
@@ -1175,7 +1169,8 @@ impl<'a> SqliteSqlCatalog<'a> {
             return Ok(true);
         }
 
-        let mut found = IndexedRows::new(reader, idx_info, scan_opts)?;
+        let tests = EntryTests::new(reader.info(), idx_info, hint, tests);
+        let mut found = IndexedRows::new(reader, idx_info, scan_opts, tests)?;
         loop {
             if let Some(m) = meter {
                 m.charge_steps(1)?;
@@ -1263,7 +1258,7 @@ impl<'a> SqliteSqlCatalog<'a> {
             return Ok(None);
         }
         let rid_col = width - 1;
-        let mut found = IndexedRows::new(reader, idx_info, scan_opts)?;
+        let mut found = IndexedRows::new(reader, idx_info, scan_opts, EntryTests::default())?;
         let mut rows = Vec::new();
         let mut seen_rowids = HashSet::new();
         let mut mem = ScanMemGuard::new(meter);
@@ -2637,6 +2632,7 @@ impl SqlCatalog for SqliteSqlCatalog<'_> {
         schema: Option<&str>,
         name: &str,
         hint: &TableScanHint,
+        tests: &[ColumnTest],
         needed_columns: Option<&[usize]>,
         meter: Option<&dyn Meter>,
         visit: &mut VisitRow<'_>,
@@ -2646,7 +2642,7 @@ impl SqlCatalog for SqliteSqlCatalog<'_> {
         }
         let reader = self.db.table(name).map_err(map_sqlite_err)?;
         match stored_columns(reader.info(), needed_columns) {
-            Some(cids) => self.visit_by_index(&reader, hint, &cids, meter, visit),
+            Some(cids) => self.visit_by_index(&reader, hint, tests, &cids, meter, visit),
             None => Ok(false),
         }
     }
@@ -2664,7 +2660,7 @@ impl SqlCatalog for SqliteSqlCatalog<'_> {
         }
         let reader = self.db.table(name).ok()?;
         let cids = stored_columns(reader.info(), Some(needed_columns))?;
-        self.lookup_for(&reader, hint, order, &cids).ok()?
+        self.lookup_for(&reader, hint, order, &cids, &[]).ok()?
     }
 
     #[allow(clippy::type_complexity)]
@@ -2690,7 +2686,7 @@ impl SqlCatalog for SqliteSqlCatalog<'_> {
             return self.walk_keyed_in_order(&reader, hint, order, skip, &cids, meter, visit);
         }
         let mut buf = vec![SqlValue::Null; reader.info().columns.len()];
-        self.walk_in_order(&reader, hint, order, skip, &cids, meter, &mut |rowid, row| {
+        self.walk_in_order(&reader, hint, order, skip, &[], &cids, meter, &mut |rowid, row| {
             row.read_into(&mut buf, &cids)?;
             visit(Some(rowid), &buf)
         })

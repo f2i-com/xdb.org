@@ -1000,6 +1000,12 @@ impl IndexCursor {
             .then(|| (self.core.idx[self.core.depth()], page.n_cell))
     }
 
+    /// The leaf page that has the current entry, and its place there. `None` if it is not on a leaf.
+    pub(crate) fn leaf(&self) -> Option<(Arc<BtreePage>, usize)> {
+        let (place, _) = self.place_on_leaf()?;
+        Some((self.core.current_page().clone(), place))
+    }
+
     /// Move to another entry on the same leaf page.
     pub(crate) fn move_on_leaf(&mut self, place: usize) {
         debug_assert!(self.place_on_leaf().is_some_and(|(_, n)| place < n));

@@ -5,6 +5,7 @@ use std::cmp::Ordering;
 
 use xdb_core::value::{mem_compare, BuiltinCollation, Collation};
 use xdb_core::{Meter, SqlValue};
+use xdb_sql::column_tests::ColumnTest;
 use xdb_sql::{
     Bound, PreparedLookup, RowOrder, SqlError, SqlResult, TableScanHint, Tails, VisitRow,
 };
@@ -13,7 +14,7 @@ use crate::access::SearchKey;
 use crate::btree::{SeekOp, SeekResult};
 use crate::database::{IndexEntryCursor, RowCursor, TableReader};
 use crate::errors::{SqliteError, SqliteResult};
-use crate::index_rows::{IndexedRows, StoredRow};
+use crate::index_rows::{EntryTests, IndexedRows, StoredRow};
 use crate::ordered_scan::{rowid_span, sorted_descending};
 use crate::schema::{IndexInfo, TableInfo};
 use crate::sql::{map_sqlite_err, SqliteSqlCatalog};
@@ -72,6 +73,8 @@ struct RowByKey {
     key_places: Vec<usize>,
     /// Where a row has the columns that are wanted.
     places: Vec<usize>,
+    /// Rows whose entry fails one of them are left out.
+    tests: EntryTests,
 }
 
 /// Where the entries of `index` have the columns `cids`, if they have them all.
@@ -104,6 +107,7 @@ impl RowByKey {
         table: &TableInfo,
         index: &IndexInfo,
         cids: &[usize],
+        tests: EntryTests,
     ) -> SqlResult<Option<Self>> {
         let mut indexes = table.indexes.iter();
         let Some(pk) = indexes.find(|ix| ix.without_rowid_primary_key) else {
@@ -133,6 +137,7 @@ impl RowByKey {
             values: Vec::with_capacity(key_places.len()),
             key_places,
             places,
+            tests,
         }))
     }
 
@@ -157,15 +162,16 @@ impl Rows {
         reader: &TableReader,
         index: &IndexInfo,
         cids: &[usize],
+        tests: EntryTests,
     ) -> SqlResult<Option<Self>> {
         if !reader.info().without_rowid {
-            let rows = IndexedRows::new(reader, index, cids)?;
+            let rows = IndexedRows::new(reader, index, cids, tests)?;
             return Ok(Some(Self::ByRowid(rows, index.columns.len() - 1)));
         }
         if let Some(places) = places_in(index, cids) {
             return Ok(Some(Self::InEntry(places)));
         }
-        let rows = RowByKey::new(catalog, reader.info(), index, cids)?;
+        let rows = RowByKey::new(catalog, reader.info(), index, cids, tests)?;
         Ok(rows.map(|rows| Self::ByKey(Box::new(rows))))
     }
 
@@ -192,7 +198,7 @@ impl Rows {
     }
 
     /// Read the row of `entry`, which has this rowid, into `buf`. Columns marked in `known` are
-    /// there already. Returns false if the table has no such row.
+    /// there already. Returns false if the table has no such row, or if it is left out.
     fn read_into(
         &mut self,
         entry: &mut IndexEntryCursor,
@@ -208,7 +214,7 @@ impl Rows {
             (Self::ByRowid(..), None) => return Ok(false),
             (Self::InEntry(places), _) => read_places(entry, places, buf, cids, known)?,
             (Self::ByKey(by_key), _) => {
-                if !by_key.seek(entry).map_err(map_sqlite_err)? {
+                if by_key.tests.fail(entry)? || !by_key.seek(entry).map_err(map_sqlite_err)? {
                     return Ok(false);
                 }
                 read_places(&mut by_key.rows, &by_key.places, buf, cids, known)?;
@@ -239,13 +245,15 @@ pub(crate) struct IndexLookup {
 }
 
 impl IndexLookup {
-    /// `None` if an index cannot be used for `hint`, or has no such `order`.
+    /// `None` if an index cannot be used for `hint`, or has no such `order`. Rows that fail one of
+    /// `tests` may be left out.
     pub(crate) fn new(
         catalog: &SqliteSqlCatalog<'_>,
         reader: &TableReader,
         hint: &TableScanHint,
         order: Option<&RowOrder<'_>>,
         cids: &[usize],
+        tests: &[ColumnTest],
     ) -> SqlResult<Option<Self>> {
         let Some((index_name, (values, range))) = index_key(hint) else {
             return Ok(None);
@@ -276,7 +284,8 @@ impl IndexLookup {
         if has_rowid && entries.width() <= info.key_count {
             return Ok(None);
         }
-        let Some(rows) = Rows::new(catalog, reader, info, cids)? else {
+        let tests = EntryTests::new(reader.info(), info, hint, tests);
+        let Some(rows) = Rows::new(catalog, reader, info, cids, tests)? else {
             return Ok(None);
         };
         let binary = |place: usize| match &key_info.collations[place] {
@@ -430,6 +439,15 @@ impl IndexLookup {
                     return Ok(false);
                 }
             }
+            if let (Rows::ByRowid(rows, last), true, false) = (&mut self.rows, within > 0, first) {
+                let (entries, buf, cids) = (&mut self.entries, &mut self.buf, &self.cids);
+                let (passed, wants_more) = rows
+                    .visit_on_page(entries, within, *last, buf, cids, &self.same, meter, visit)?;
+                if !wants_more {
+                    return Ok(false);
+                }
+                within -= passed;
+            }
             more = self.step().map_err(map_sqlite_err)?;
         }
         Ok(true)
@@ -567,7 +585,8 @@ impl SqliteSqlCatalog<'_> {
             _ => None,
         };
         let hint = of_key.as_ref().unwrap_or(hint);
-        let Some(mut lookup) = IndexLookup::new(self, reader, hint, Some(order), cids)? else {
+        let Some(mut lookup) = IndexLookup::new(self, reader, hint, Some(order), cids, &[])?
+        else {
             return Ok(false);
         };
         lookup.skip = skip;
@@ -575,14 +594,16 @@ impl SqliteSqlCatalog<'_> {
         Ok(true)
     }
 
-    /// Visit the rows that have any of `keys` in the leading columns of an index, by key. Returns
-    /// `false`, having visited nothing, if the index cannot be used for that or if two keys are the
-    /// same.
+    /// Visit the rows that have any of `keys` in the leading columns of an index, by key. Those that
+    /// fail one of `tests` may be left out. Returns `false`, having visited nothing, if the index
+    /// cannot be used for that or if two keys are the same.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn visit_keys(
         &self,
         reader: &TableReader,
         index_name: &str,
         keys: &[&[SqlValue]],
+        tests: &[ColumnTest],
         cids: &[usize],
         meter: Option<&dyn Meter>,
         visit: &mut VisitRow<'_>,
@@ -597,7 +618,8 @@ impl SqliteSqlCatalog<'_> {
             index_name: index_name.to_string(),
             values: first.to_vec(),
         };
-        let Some(mut lookup) = IndexLookup::new(self, reader, &hint, None, cids)? else {
+        let Some(mut lookup) = IndexLookup::new(self, reader, &hint, None, cids, tests)?
+        else {
             return Ok(false);
         };
         for key in keys {
@@ -636,9 +658,10 @@ impl SqliteSqlCatalog<'_> {
         hint: &TableScanHint,
         order: Option<&RowOrder<'_>>,
         cids: &[usize],
+        tests: &[ColumnTest],
     ) -> SqlResult<Option<Box<dyn PreparedLookup>>> {
         let TableScanHint::RowidRange { .. } = hint else {
-            let lookup = IndexLookup::new(self, reader, hint, order, cids)?;
+            let lookup = IndexLookup::new(self, reader, hint, order, cids, tests)?;
             return Ok(lookup.map(|l| Box::new(l) as Box<dyn PreparedLookup>));
         };
         if reader.info().without_rowid {

@@ -751,6 +751,10 @@ pub(crate) fn passes(
         0 => Some(check.null()),
         1..=6 | 8 | 9 => decode_int_serial_inline(payload, st, start as usize)
             .and_then(|value| check.integer(value)),
+        7 => {
+            let bytes = payload.get(start as usize..end as usize)?;
+            check.real(f64::from_be_bytes(bytes.try_into().ok()?))
+        }
         13.. if st % 2 == 1 && is_utf8 => check.text(&payload[start as usize..end as usize]),
         _ => None,
     }
@@ -806,6 +810,15 @@ fn decode_int_serial_inline(payload: &[u8], st: u32, off: usize) -> Option<i64> 
 /// general way.
 #[inline]
 fn short_fields(record: &[u8], fields: &mut [(u32, u32)]) -> Option<i64> {
+    find_all_fields(record, fields)?;
+    let &(serial_type, start) = fields.last()?;
+    decode_int_serial_inline(record, serial_type, start as usize)
+}
+
+/// The serial types and places of all fields of a record, which has as many as `fields`. `None` if
+/// it has to be read in the general way.
+#[inline]
+fn find_all_fields(record: &[u8], fields: &mut [(u32, u32)]) -> Option<()> {
     let (&header_size, rest) = record.split_first()?;
     if usize::from(header_size) != fields.len() + 1 {
         return None;
@@ -819,11 +832,7 @@ fn short_fields(record: &[u8], fields: &mut [(u32, u32)]) -> Option<i64> {
         *field = (u32::from(serial_type), end as u32);
         end += serial_type_length(u32::from(serial_type));
     }
-    if end != record.len() {
-        return None;
-    }
-    let &(serial_type, start) = fields.last()?;
-    decode_int_serial_inline(record, serial_type, start as usize)
+    (end == record.len()).then_some(())
 }
 
 /// The last value of a record with this many `fields`. `None` if it is no integer or if the record
@@ -861,6 +870,8 @@ struct FieldTest<'t> {
     /// `None` for the rowid.
     field: Option<usize>,
     check: &'t ColumnCheck,
+    /// As in [`ColumnTest`].
+    steps: u64,
     /// Is text in the database UTF-8?
     is_utf8: bool,
 }
@@ -1297,8 +1308,8 @@ impl RowCursor {
         Some(col)
     }
 
-    /// Which of `tests` is the first one that a record surely fails, given the first `fields`
-    /// fields in `slots`?
+    /// What does it cost that a record surely fails one of `tests`, given the first `fields` fields in
+    /// `slots`? `None` if it may pass them all.
     #[inline(always)]
     fn failed_test(
         tests: &[FieldTest<'_>],
@@ -1306,8 +1317,8 @@ impl RowCursor {
         fields: usize,
         rid: i64,
         payload: &[u8],
-    ) -> Option<usize> {
-        for (i, test) in tests.iter().enumerate() {
+    ) -> Option<u64> {
+        for test in tests {
             let passes = match test.field {
                 None => test.check.integer(rid),
                 Some(field) if field < fields => {
@@ -1318,7 +1329,7 @@ impl RowCursor {
             };
             match passes {
                 Some(true) => {}
-                Some(false) => return Some(i),
+                Some(false) => return Some(test.steps),
                 None => return None,
             }
         }
@@ -1371,6 +1382,7 @@ impl RowCursor {
             Some(FieldTest {
                 field,
                 check: &test.check,
+                steps: test.steps,
                 is_utf8,
             })
         };
@@ -1653,8 +1665,8 @@ impl RowCursor {
                                     if fields > plan.max_field {
                                         let failed =
                                             Self::failed_test(&tests, slots, fields, rid, payload);
-                                        if let Some(i) = failed {
-                                            out_rows += 3 + i as u64;
+                                        if let Some(steps) = failed {
+                                            out_rows += 2 + steps;
                                             out_storage += moved + steps_for_values as u64;
                                             continue;
                                         }
@@ -1741,6 +1753,91 @@ pub(crate) struct IndexPlan {
     read: Vec<IxRead>,
     aff: Vec<Affinity>,
     dflt: Vec<SqlValue>,
+}
+
+/// A [`ColumnTest`] on a column of the entries of an index.
+pub(crate) struct EntryTest {
+    pub place: usize,
+    pub check: ColumnCheck,
+    pub steps: u64,
+}
+
+/// How to go on after an entry in [`IndexEntryCursor::walk_on_page`].
+pub(crate) enum Walk {
+    On,
+    /// The entry takes the general way. It has not been visited.
+    NotThis,
+    Stop,
+}
+
+impl IndexPlan {
+    /// The rowid in the record of an entry, which is its last column. `None` if this takes the
+    /// general way.
+    #[inline]
+    pub(crate) fn rowid(&self, record: &[u8]) -> Option<i64> {
+        let fields = Some(self.read.len()).filter(|n| *n <= MAX_FAST_FIELDS)?;
+        last_integer(record, fields)
+    }
+
+    /// What does it cost that an entry surely fails one of `tests`? `None` if it may pass them all.
+    pub(crate) fn failed_test(
+        &self,
+        record: &[u8],
+        is_utf8: bool,
+        tests: &[EntryTest],
+    ) -> Option<u64> {
+        let mut fields = [(0, 0); 12];
+        let fields = fields.get_mut(..self.read.len())?;
+        find_all_fields(record, fields)?;
+        for test in tests {
+            if self.read[test.place] == IxRead::Affinity {
+                return None;
+            }
+            let (st, start) = fields[test.place];
+            let end = start + serial_type_length(st) as u32;
+            if !passes(&test.check, record, st, start, end, is_utf8)? {
+                return Some(test.steps);
+            }
+        }
+        None
+    }
+
+    /// [`IndexEntryCursor::read_row`] for the record of an entry. Returns the steps to charge too.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) fn read_row(
+        &self,
+        record: &[u8],
+        enc: TextEncoding,
+        last: usize,
+        places: &[Option<usize>],
+        buf: &mut [SqlValue],
+        cids: &[usize],
+        known: &[bool],
+    ) -> Option<(i64, u64)> {
+        let mut fields = [(0, 0); 12];
+        if last >= fields.len() || last + 1 != self.read.len() {
+            return None;
+        }
+        let rowid = short_fields(record, &mut fields[..=last])?;
+        let columns = cids.iter().zip(places).zip(known).filter(|(_, known)| !**known);
+        let mut steps = 1;
+        for ((&cid, place), _) in columns {
+            let Some(place) = *place else {
+                buf[cid] = SqlValue::Int(rowid);
+                continue;
+            };
+            let read = self.read[place];
+            if read == IxRead::Affinity {
+                return None;
+            }
+            let (st, start) = fields[place];
+            let end = start + serial_type_length(st) as u32;
+            decode_field(&mut buf[cid], record, st, start, end, enc, read == IxRead::Real);
+            steps += 1;
+        }
+        Some((rowid, steps))
+    }
 }
 
 impl IndexPlan {
@@ -1997,6 +2094,58 @@ impl IndexEntryCursor {
         Ok(self.value(i)?.as_i64())
     }
 
+    /// Does the current entry surely fail one of `tests`? That costs the steps of the test.
+    pub(crate) fn fails(&mut self, tests: &[EntryTest]) -> SqliteResult<bool> {
+        self.check_open()?;
+        let is_utf8 = self.cur.text_encoding() == TextEncoding::Utf8;
+        let Some(record) = self.cur.current_local_payload()? else {
+            return Ok(false);
+        };
+        let failed = self.plan.failed_test(record, is_utf8, tests);
+        if let Some(steps) = failed {
+            self.cur.charge_steps(steps)?;
+        }
+        Ok(failed.is_some())
+    }
+
+    /// Call `visit` with the cells of up to `count` entries after the current one on its page, for as
+    /// long as they are small and it says how to go on. Goes to the last one of them.
+    pub(crate) fn walk_on_page<E>(
+        &mut self,
+        count: u64,
+        mut visit: impl FnMut(&Self, &[u8]) -> Result<Walk, E>,
+    ) -> Result<(u64, bool), E> {
+        let Some((page, here)) = self.cur.leaf() else {
+            return Ok((0, true));
+        };
+        let mut passed = 0;
+        let mut wants_more = true;
+        while wants_more && passed < count {
+            let Some(record) = page.small_entry(here + passed as usize + 1) else {
+                break;
+            };
+            match visit(self, record)? {
+                Walk::On => {}
+                Walk::NotThis => break,
+                Walk::Stop => wants_more = false,
+            }
+            passed += 1;
+        }
+        self.cur.move_on_leaf(here + passed as usize);
+        Ok((passed, wants_more))
+    }
+
+    /// Charge `steps` for entries read by [`Self::walk_on_page`].
+    #[inline]
+    pub(crate) fn charge_steps(&self, steps: u64) -> SqliteResult<()> {
+        self.cur.charge_steps(steps)
+    }
+
+    #[inline]
+    pub(crate) fn plan(&self) -> (&IndexPlan, TextEncoding) {
+        (&self.plan, self.cur.text_encoding())
+    }
+
     /// Read the row that the current entry stands for into `buf`: the columns `cids`, which the
     /// entry has at `places`, or which are the rowid if there is no place. Those marked in `known`
     /// are there already. The rowid is the `last` column of the entry. Returns it, or `None`, with
@@ -2010,33 +2159,14 @@ impl IndexEntryCursor {
         known: &[bool],
     ) -> SqliteResult<Option<i64>> {
         self.check_open()?;
-        let mut fields = [(0, 0); 12];
-        if last >= fields.len() || last + 1 != self.plan.read.len() {
-            return Ok(None);
-        }
         let enc = self.cur.text_encoding();
         let Some(record) = self.cur.current_local_payload()? else {
             return Ok(None);
         };
-        let Some(rowid) = short_fields(record, &mut fields[..=last]) else {
+        let read = self.plan.read_row(record, enc, last, places, buf, cids, known);
+        let Some((rowid, steps)) = read else {
             return Ok(None);
         };
-        let columns = cids.iter().zip(places).zip(known).filter(|(_, known)| !**known);
-        let mut steps = 1;
-        for ((&cid, place), _) in columns {
-            let Some(place) = *place else {
-                buf[cid] = SqlValue::Int(rowid);
-                continue;
-            };
-            let read = self.plan.read[place];
-            if read == IxRead::Affinity {
-                return Ok(None);
-            }
-            let (st, start) = fields[place];
-            let end = start + serial_type_length(st) as u32;
-            decode_field(&mut buf[cid], record, st, start, end, enc, read == IxRead::Real);
-            steps += 1;
-        }
         self.cur.charge_steps(steps)?;
         Ok(Some(rowid))
     }
