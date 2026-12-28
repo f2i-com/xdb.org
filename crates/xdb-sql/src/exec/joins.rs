@@ -89,19 +89,59 @@ pub(super) struct JoinedRows {
 }
 
 impl JoinedRows {
+    pub(super) fn len(&self) -> usize {
+        self.tuples.len() / self.leaves.len()
+    }
+
+    /// The bit for the leaf that has a column.
+    pub(super) fn leaf_bit(&self, column: usize) -> u64 {
+        bit(self.base[1..].partition_point(|&end| end <= column))
+    }
+
     /// Call `f` for each row.
     pub(super) fn visit(
-        mut self,
+        self,
         exec: &QueryExec<'_>,
         f: &mut dyn FnMut(&[SqlValue]) -> SqlResult<()>,
     ) -> SqlResult<()> {
+        self.each::<false>(exec, |row, _| f(row))
+    }
+
+    /// Call `f` for each row, and with the bits of the leaves whose part of it is not needed again.
+    /// It may take the values from there.
+    pub(super) fn visit_and_take(
+        self,
+        exec: &QueryExec<'_>,
+        f: &mut dyn FnMut(&mut [SqlValue], u64) -> SqlResult<()>,
+    ) -> SqlResult<()> {
+        self.each::<true>(exec, f)
+    }
+
+    #[inline]
+    fn each<const COUNTED: bool>(
+        mut self,
+        exec: &QueryExec<'_>,
+        mut f: impl FnMut(&mut [SqlValue], u64) -> SqlResult<()>,
+    ) -> SqlResult<()> {
         let n = self.leaves.len();
+        let mut uses = match COUNTED {
+            true => count_uses(&self.leaves, &self.tuples, 0),
+            false => Vec::new(),
+        };
         let mut row = vec![SqlValue::Null; self.base[n]];
         // The values of these rows are in `row`, and its `NULL`s are in their places.
         let mut inside = vec![NULL_ROW; n];
         for tuple in self.tuples.chunks_exact(n) {
             exec.charge_steps(1)?;
+            let mut last = 0;
             for (leaf, (now, &r)) in inside.iter_mut().zip(tuple).enumerate() {
+                if COUNTED && r != NULL_ROW {
+                    let left = &mut uses[leaf][r as usize];
+                    *left -= 1;
+                    if *left == 0 {
+                        last |= bit(leaf);
+                    }
+                }
                 if *now == r {
                     continue;
                 }
@@ -113,7 +153,7 @@ impl JoinedRows {
                 }
                 *now = r;
             }
-            f(&row)?;
+            f(&mut row, last)?;
         }
         Ok(())
     }
@@ -121,6 +161,23 @@ impl JoinedRows {
     pub(super) fn collect(mut self, exec: &QueryExec<'_>) -> SqlResult<Vec<Vec<SqlValue>>> {
         put_together(exec, &mut self.leaves, &self.tuples, &self.base, 0)
     }
+}
+
+/// How often each row of a leaf is in `tuples`, except for the leaves in `keep`.
+fn count_uses(leaves: &[Vec<Vec<SqlValue>>], tuples: &[u32], keep: u64) -> Vec<Vec<u32>> {
+    let counted = |(leaf, rows): (usize, &Vec<Vec<SqlValue>>)| match keep & bit(leaf) {
+        0 => vec![0; rows.len()],
+        _ => Vec::new(),
+    };
+    let mut uses: Vec<Vec<u32>> = leaves.iter().enumerate().map(counted).collect();
+    for t in tuples.chunks_exact(leaves.len()) {
+        for (leaf, &r) in t.iter().enumerate() {
+            if r != NULL_ROW && keep & bit(leaf) == 0 {
+                uses[leaf][r as usize] += 1;
+            }
+        }
+    }
+    uses
 }
 
 /// Build the joined rows, moving each row of a leaf into its last use, except for the leaves in
@@ -133,18 +190,7 @@ fn put_together(
     keep: u64,
 ) -> SqlResult<Vec<Vec<SqlValue>>> {
     let n = leaves.len();
-    let counted = |(leaf, rows): (usize, &Vec<Vec<SqlValue>>)| match keep & bit(leaf) {
-        0 => vec![0; rows.len()],
-        _ => Vec::new(),
-    };
-    let mut uses: Vec<Vec<u32>> = leaves.iter().enumerate().map(counted).collect();
-    for t in tuples.chunks_exact(n) {
-        for (leaf, &r) in t.iter().enumerate() {
-            if r != NULL_ROW && keep & bit(leaf) == 0 {
-                uses[leaf][r as usize] += 1;
-            }
-        }
-    }
+    let mut uses = count_uses(leaves, tuples, keep);
     let mut mem = exec.make_mem_guard();
     let has_meter = exec.options.meter.is_some();
     let mut out = Vec::with_capacity(tuples.len() / n);

@@ -1106,6 +1106,8 @@ impl<'a> QueryExec<'a> {
         let mut skipped = 0;
         // How many rows are wanted, if that was worked out for the scan.
         let mut wanted = None;
+        // The rows of a join, if they are not in `work_rows`.
+        let mut joined = None;
         let (rel, expanded, mut work_rows, mut precomputed_per_row) =
             if let Some((rel_meta, expanded, work_rows, pre)) = streamed_agg.or(distinct_rows) {
                 (rel_meta, expanded, work_rows, pre)
@@ -1200,8 +1202,6 @@ impl<'a> QueryExec<'a> {
                 // `WHERE` was applied to every row, and (second flag) its names were validated.
                 let mut where_enforced = false;
                 let mut where_validated = false;
-                // The rows of a join for an aggregate query, which are not in `rel`.
-                let mut joined = None;
                 let mut rel = match &core.from {
                     None => {
                         if self.validate_only {
@@ -1225,7 +1225,7 @@ impl<'a> QueryExec<'a> {
                             &env,
                             row_cap,
                             ordered_cap,
-                            self.is_aggregate_query(core),
+                            outer_order_by.is_none() || self.is_aggregate_query(core),
                             self.query_depth,
                         )? {
                             where_enforced = planned.where_enforced;
@@ -1406,13 +1406,20 @@ impl<'a> QueryExec<'a> {
                     self.eval_aggregation(
                         core,
                         &mut rel,
-                        joined,
+                        joined.take(),
                         &expanded,
                         outer_order_by,
                         outer_scopes,
                     )?
                 } else {
-                    if let Some(joined) = joined {
+                    // Rows that are the result as they are had better be put together.
+                    let mut places = expanded.iter().enumerate();
+                    let put_together = outer_order_by.is_some()
+                        || places.all(|(i, p)| p.direct_col == Some(i))
+                        || expanded
+                            .iter()
+                            .any(|p| p.direct_col.is_none() && expr_contains_window(&p.expr));
+                    if let Some(joined) = joined.take_if(|_| put_together) {
                         rel.rows = joined.collect(self)?;
                     }
                     (rel.rows, Vec::new())
@@ -1574,7 +1581,8 @@ impl<'a> QueryExec<'a> {
         let mut take_computed = |i: usize| first_rows.as_mut()?[i].as_mut()?.next();
 
         let has_pre = !precomputed_per_row.is_empty();
-        let mut projected_rows = Vec::with_capacity(work_rows.len());
+        let n_rows = joined.as_ref().map_or(work_rows.len(), JoinedRows::len);
+        let mut projected_rows = Vec::with_capacity(n_rows);
         let mut kept_work_rows = if need_order_ctx {
             Vec::with_capacity(work_rows.len())
         } else {
@@ -1691,7 +1699,7 @@ impl<'a> QueryExec<'a> {
                     projected_rows.push(out_row);
                 }
             }
-        } else if can_move_direct {
+        } else if can_move_direct && joined.is_none() {
             let is_whole_row = expanded.iter().enumerate().all(|(i, p)| p.direct_col == Some(i));
             for mut row in work_rows {
                 self.charge_steps(1)?;
@@ -1712,18 +1720,28 @@ impl<'a> QueryExec<'a> {
         } else {
             // One for each result column, unless aggregates or windows were computed before.
             let mut compiled: Vec<RowExpr> = Vec::new();
-            for row in work_rows {
-                self.charge_steps(1)?;
-                let pre = if has_pre {
-                    pre_iter.next().unwrap_or_else(PrecomputedRow::new)
-                } else {
-                    PrecomputedRow::new()
-                };
+            // The bit of the leaf from which a result column takes its value, if nothing else needs
+            // it there.
+            let mut takes = vec![0; expanded.len()];
+            if !need_order_ctx {
+                let mut is_taken = vec![false; rel.columns.len()];
+                for (p, takes) in expanded.iter().zip(&mut takes) {
+                    let Some(didx) = p.direct_col else {
+                        continue;
+                    };
+                    if !std::mem::replace(&mut is_taken[didx], true) {
+                        *takes = joined.as_ref().map_or(1, |joined| joined.leaf_bit(didx));
+                    }
+                }
+            }
+            // Values may be taken from the leaves in `free`.
+            let mut project = |row: &mut [SqlValue], free: u64, pre: &PrecomputedRow| {
                 let mut out_row = Vec::with_capacity(expanded.len());
+                let is_taken = |i: usize| takes[i] & free != 0;
                 if outer_scopes.is_empty() {
                     let sc = EvalScope {
                         columns: &rel.columns,
-                        values: &row,
+                        values: row,
                         precomputed: if has_pre { Some(&pre.slots) } else { None },
                         precomputed_json: if has_pre { Some(&pre.is_json) } else { None },
                         hidden_unqualified: Some(&rel.using_hidden),
@@ -1737,7 +1755,9 @@ impl<'a> QueryExec<'a> {
                         compiled = compile_all(expanded.iter().map(|p| &*p.expr), &sslice, &env);
                     }
                     for (i, p) in expanded.iter().enumerate() {
-                        out_row.push(if let Some(didx) = p.direct_col {
+                        out_row.push(if is_taken(i) {
+                            SqlValue::Null
+                        } else if let Some(didx) = p.direct_col {
                             row[didx].clone()
                         } else if let Some(v) = take_computed(i) {
                             v
@@ -1751,7 +1771,7 @@ impl<'a> QueryExec<'a> {
                     let mut scopes = outer_scopes.to_vec();
                     scopes.push(EvalScope {
                         columns: &rel.columns,
-                        values: &row,
+                        values: row,
                         precomputed: if has_pre { Some(&pre.slots) } else { None },
                         precomputed_json: if has_pre { Some(&pre.is_json) } else { None },
                         hidden_unqualified: Some(&rel.using_hidden),
@@ -1761,7 +1781,9 @@ impl<'a> QueryExec<'a> {
                         is_fixed: false,
                     });
                     for (i, p) in expanded.iter().enumerate() {
-                        out_row.push(if let Some(didx) = p.direct_col {
+                        out_row.push(if is_taken(i) {
+                            SqlValue::Null
+                        } else if let Some(didx) = p.direct_col {
                             row[didx].clone()
                         } else if let Some(v) = take_computed(i) {
                             v
@@ -1770,12 +1792,34 @@ impl<'a> QueryExec<'a> {
                         });
                     }
                 }
+                // Expressions may have read these as well.
+                for (i, p) in expanded.iter().enumerate() {
+                    if let Some(didx) = p.direct_col.filter(|_| is_taken(i)) {
+                        out_row[i] = std::mem::replace(&mut row[didx], SqlValue::Null);
+                    }
+                }
                 if is_distinct && !dist_dedup.insert(&out_row, self.options)? {
-                    continue;
+                    return Ok::<_, SqlError>(false);
                 }
                 mem.reserve(estimate_row_bytes(&out_row))?;
                 projected_rows.push(out_row);
-                if need_order_ctx {
+                Ok(true)
+            };
+            if let Some(joined) = joined {
+                let pre = PrecomputedRow::new();
+                joined.visit_and_take(self, &mut |row, free| {
+                    self.charge_steps(1)?;
+                    project(row, free, &pre).map(|_| ())
+                })?;
+            }
+            for mut row in work_rows {
+                self.charge_steps(1)?;
+                let pre = if has_pre {
+                    pre_iter.next().unwrap_or_else(PrecomputedRow::new)
+                } else {
+                    PrecomputedRow::new()
+                };
+                if project(&mut row, 1, &pre)? && need_order_ctx {
                     kept_work_rows.push(row);
                     kept_pre.push(pre);
                 }

@@ -14545,3 +14545,57 @@ fn row_values_bound_more_than_one_column_of_an_index() {
         &[64],
     );
 }
+
+/// The columns of a joined row go into the result without being copied, but only where nothing
+/// reads them again: another column, an expression, or another row with the same part.
+#[test]
+fn joined_rows_give_away_only_what_is_not_read_again() {
+    let mut conn = SqliteConnection::open_in_memory(ConnectionOptions::default()).unwrap();
+    conn.execute(
+        "CREATE TABLE a(id INTEGER PRIMARY KEY, name TEXT);
+         CREATE TABLE b(id INTEGER PRIMARY KEY, a_id INT, note TEXT);
+         INSERT INTO a VALUES (1, 'one'), (2, 'two'), (3, 'three');
+         INSERT INTO b VALUES (1, 2, 'p'), (2, 1, 'q'), (3, 2, 'r'), (4, 9, 's'), (5, 2, 't');",
+    )
+    .unwrap();
+    for (sql, expected) in [
+        (
+            "SELECT a.name, b.note || a.name, a.name, b.note FROM b JOIN a ON a.id = b.a_id",
+            "two,ptwo,two,p;one,qone,one,q;two,rtwo,two,r;two,ttwo,two,t",
+        ),
+        (
+            "SELECT upper(b.note), a.name, b.note FROM b LEFT JOIN a ON a.id = b.a_id",
+            "P,two,p;Q,one,q;R,two,r;S,-,s;T,two,t",
+        ),
+        (
+            "SELECT DISTINCT a.name, length(a.name) FROM b JOIN a ON a.id = b.a_id",
+            "two,3;one,3",
+        ),
+        (
+            "SELECT x.name, (SELECT count(*) FROM b WHERE b.a_id = x.id), x.name || y.name
+             FROM a x JOIN a y ON y.id = x.id + 1",
+            "one,1,onetwo;two,3,twothree",
+        ),
+        (
+            "SELECT (SELECT group_concat(b.note || z.name, '+') FROM b JOIN a ON a.id = b.a_id
+                     WHERE a.id = z.id), z.name FROM a z",
+            "qone,one;ptwo+rtwo+ttwo,two;-,three",
+        ),
+        (
+            "SELECT name, note, n + 1 FROM a JOIN (SELECT a_id, note, 6 AS n FROM b) ON a_id = id
+             ORDER BY note DESC LIMIT 2",
+            "two,t,7;two,r,7",
+        ),
+    ] {
+        let got = conn.execute(sql).unwrap();
+        let text = |v: &SqlValue| match v {
+            SqlValue::Null => "-".to_string(),
+            SqlValue::Int(i) => i.to_string(),
+            SqlValue::Text(t) => String::from_utf8(t.to_vec()).unwrap(),
+            other => panic!("{other:?}"),
+        };
+        let row = |r: &Vec<SqlValue>| r.iter().map(text).collect::<Vec<_>>().join(",");
+        let rows: Vec<String> = got.rows.iter().map(row).collect();
+        assert_eq!(rows.join(";"), expected, "{sql}");
+    }
+}
