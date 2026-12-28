@@ -2579,13 +2579,13 @@ fn test_pass10_audit_ctes_compounds_windows_case_math_date_json_utf16_and_meteri
     );
     assert_eq_val(
         &scalar("SELECT unicode(CAST(X'EFBFBE' AS TEXT))"),
-        &SqlValue::Int(0xFFFD),
-        "U+FFFE -> U+FFFD",
+        &SqlValue::Int(0xFFFE),
+        "U+FFFE is itself",
     );
     assert_eq_val(
         &scalar("SELECT unicode(CAST(X'EFBFBF' AS TEXT))"),
-        &SqlValue::Int(0xFFFD),
-        "U+FFFF -> U+FFFD",
+        &SqlValue::Int(0xFFFF),
+        "U+FFFF is itself",
     );
 
     // 7. JSON raw non-UTF-8 string bytes, trailing token error position, lazy paths, 0-arg & eponymous TVFs!

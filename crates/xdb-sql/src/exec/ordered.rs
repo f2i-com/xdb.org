@@ -1,7 +1,10 @@
 //! Scans that deliver rows in `ORDER BY` order, so that a `LIMIT` can end them early.
 
+use std::cmp::Ordering;
+
 use xdb_core::value::{mem_compare, Collation};
 
+use super::planner::LOOKUP_COST_ROWS;
 use super::{
     expr_contains_aggregate, expr_contains_window, is_rowid_column_ref, match_table_col_ref,
     OrderingTerm, QueryExec, RowOrder, SelectCore, SqlValue, TableScanHint,
@@ -191,4 +194,78 @@ pub(super) fn walk_budget(hint: &TableScanHint, estimated_rows: Option<u64>) -> 
         }
         _ => u64::MAX,
     }
+}
+
+/// The column an index lookup sorts its rows by before the rowid, if any, with the collation and
+/// whether that is descending.
+pub(super) type LookupOrder<'t> = Option<(usize, &'t Collation, bool)>;
+
+impl QueryExec<'_> {
+    /// The order of the rows `hint` finds in an index. `None` if it is not simple, or if `hint`
+    /// looks for a single value of the column of `order`.
+    pub(super) fn order_of_lookup(
+        &self,
+        tmeta: &TableMeta,
+        hint: &TableScanHint,
+        order: &RowOrder<'_>,
+    ) -> Option<LookupOrder<'_>> {
+        let (name, fixed, has_range) = match hint {
+            TableScanHint::IndexEq { index_name, values } => (index_name, values.len(), false),
+            TableScanHint::IndexRange { index_name, .. } => (index_name, 0, true),
+            TableScanHint::IndexEqRange {
+                index_name, values, ..
+            } => (index_name, values.len(), true),
+            _ => return None,
+        };
+        let ix = tmeta.indexes.iter().find(|ix| ix.name == *name)?;
+        let (fixed, rest) = ix.key_columns.split_at_checked(fixed)?;
+        if order.column.is_some() && fixed.contains(&order.column) {
+            return None;
+        }
+        let n = fixed.len();
+        match rest {
+            [] => Some(None),
+            [Some(column)] if has_range => {
+                let collation = self.options.collations.find(&ix.key_collations[n])?;
+                Some(Some((*column, collation, ix.key_desc[n])))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Put rows in the order of a lookup.
+pub(super) fn sort_like_lookup(
+    order: &LookupOrder<'_>,
+    rowids: Vec<Option<i64>>,
+    rows: Vec<Vec<SqlValue>>,
+) -> Vec<Vec<SqlValue>> {
+    let mut rows: Vec<_> = rowids.into_iter().zip(rows).collect();
+    rows.sort_unstable_by(|(a_id, a), (b_id, b)| {
+        let by_key = order.map_or(Ordering::Equal, |(column, collation, desc)| {
+            let by_key = mem_compare(&a[column], &b[column], Some(collation));
+            if desc {
+                by_key.reverse()
+            } else {
+                by_key
+            }
+        });
+        by_key.then(a_id.cmp(b_id))
+    });
+    rows.into_iter().map(|(_, row)| row).collect()
+}
+
+/// Rows to visit at most in a walk of the whole table by `walk`, if the other way is to read the
+/// `found` rows an index lookup gives and to sort them. 0 if that looks like the better way.
+pub(super) fn walk_budget_instead(walk: &TableScanHint, found: u64, all: u64, cap: usize) -> u64 {
+    let cost_of_lookup = match walk {
+        TableScanHint::IndexOrder { .. } => found,
+        _ => found.saturating_mul(LOOKUP_COST_ROWS),
+    };
+    let expected = (cap as u64).saturating_mul(all) / found.max(1);
+    if expected.saturating_add(expected / 4) > cost_of_lookup {
+        return 0;
+    }
+    // The rows may all be at the far end: do not go on for much longer than expected.
+    cost_of_lookup.min(expected.saturating_mul(4).max(64))
 }

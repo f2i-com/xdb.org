@@ -3409,17 +3409,38 @@ impl<'a> QueryExec<'a> {
             }
             _ => TableScanHint::FullScan,
         };
+        let name = ft.name.name.as_str();
+        let meter = self.options.meter.as_deref();
+        let mut budget = 0;
+        // For a walk that takes the place of `hint`: the order `hint` has.
+        let mut instead_of = None;
         let mut first = ordered_cap
             .filter(|_| ft.indexed_by.is_none())
             .and_then(|(core, terms, cap)| self.first_rows_of_table(core, terms, cap, &tmeta, alias))
-            .and_then(|first| {
-                let hint = ordered::hint_in_order(&tmeta, &hint, &first.order)?;
-                let by_index = matches!(hint, TableScanHint::IndexOrder { .. });
-                (!(ft.not_indexed && by_index)).then_some((first, hint))
+            .and_then(|mut first| {
+                let rows = || self.catalog.estimate_table_rows(schema, name);
+                if let Some(hint) = ordered::hint_in_order(&tmeta, &hint, &first.order) {
+                    budget = ordered::walk_budget(&hint, rows());
+                    let by_index = matches!(hint, TableScanHint::IndexOrder { .. });
+                    return (!(ft.not_indexed && by_index)).then_some((first, hint));
+                }
+                // If the lookup finds many rows, the first ones can be found sooner in order.
+                let own_order = self.order_of_lookup(&tmeta, &hint, &first.order)?;
+                let all = TableScanHint::FullScan;
+                let walk = ordered::hint_in_order(&tmeta, &all, &first.order)?;
+                let counted = self.catalog.count_hinted_rows(schema, name, &hint, meter);
+                let found = counted.ok()??;
+                budget = ordered::walk_budget_instead(&walk, found, rows()?, first.cap);
+                if budget == 0 {
+                    return None;
+                }
+                first.exact &= !matches!(walk, TableScanHint::IndexOrder { .. });
+                instead_of = Some(own_order);
+                Some((first, walk))
             });
         // For the walk of a whole index, which may be given up: how it orders equal keys.
         let ties = match &mut first {
-            Some((first, TableScanHint::IndexOrder { index_name, .. })) => {
+            Some((first, TableScanHint::IndexOrder { index_name, .. })) if instead_of.is_none() => {
                 let ties = ordered::ties_reversed(&tmeta, index_name, &first.order);
                 first.exact &= ties.is_some();
                 Some(ties.filter(|_| first.exact))
@@ -3442,7 +3463,8 @@ impl<'a> QueryExec<'a> {
             && first.is_some()
             && where_expr
                 .and_then(|e| self.exact_scan_hint(schema, &tmeta, alias, e, env))
-                .is_some_and(|exact| planner::same_lookup(&exact, &hint));
+                .is_some_and(|exact| planner::same_lookup(&exact, &hint))
+            && instead_of.is_none();
         let before_offset = std::cell::Cell::new(if untested { 0 } else { offset });
 
         let mut with_rowid: Vec<SqlValue> = Vec::new();
@@ -3468,15 +3490,11 @@ impl<'a> QueryExec<'a> {
             }
             Ok(keep.then(|| row.to_vec()))
         };
-        let name = ft.name.name.as_str();
-        let meter = self.options.meter.as_deref();
         let mut rows: Vec<Vec<SqlValue>> = Vec::new();
         let mut rowids: Vec<Option<i64>> = Vec::new();
         let mut done = false;
         let mut left_out = offset;
         if let Some((first, hint)) = &first {
-            let mut budget =
-                ordered::walk_budget(hint, self.catalog.estimate_table_rows(schema, name));
             let mut gave_up = false;
             let walked = self.catalog.visit_table_ordered(
                 schema,
@@ -3507,11 +3525,11 @@ impl<'a> QueryExec<'a> {
             done = walked && !gave_up;
             if !done {
                 rows.clear();
+            } else if let Some(own_order) = &instead_of {
+                rows = ordered::sort_like_lookup(own_order, rowids, rows);
             } else if ties == Some(None) {
                 // Equal keys come in table order.
-                let mut in_table: Vec<_> = rowids.into_iter().zip(rows).collect();
-                in_table.sort_unstable_by_key(|(rowid, _)| *rowid);
-                rows = in_table.into_iter().map(|(_, row)| row).collect();
+                rows = ordered::sort_like_lookup(&None, rowids, rows);
             }
         }
         if !done {
@@ -4816,6 +4834,25 @@ impl<'a> QueryExec<'a> {
         })
     }
 
+    /// `false` if no table in `source` has a column `name`; for subqueries and views always `true`.
+    fn may_have_column(&self, source: &FromSource, name: &str) -> bool {
+        match source {
+            FromSource::Table(ft) => {
+                let schema = ft.schema.as_ref().map(|n| n.name.as_str());
+                let table = ft.name.name.as_str();
+                (schema.is_none() && self.ctes.contains_key(&table.to_ascii_lowercase()))
+                    || match self.catalog.get_table_arc(schema, table) {
+                        Ok(Some(t)) => t.columns.iter().any(|c| c.name.eq_ignore_ascii_case(name)),
+                        _ => true,
+                    }
+            }
+            FromSource::Join { left, right, .. } => {
+                self.may_have_column(left, name) || self.may_have_column(right, name)
+            }
+            _ => true,
+        }
+    }
+
     /// The expression an `ORDER BY` term stands for: a position or the alias of a result column
     /// is replaced by that column's expression. `None` for a position that is not simple to find.
     fn order_term<'t>(
@@ -4853,23 +4890,29 @@ impl<'a> QueryExec<'a> {
                 return None;
             }
         } else if let Some((bare_name, _)) = bare_unqualified_col_and_coll(&term.expr) {
-            if let Some(expr) = core.columns.iter().find_map(|rc| match rc {
-                ResultColumn::Expr(re)
-                    if re
+            let mut after_star = false;
+            for rc in &core.columns {
+                let found = match rc {
+                    ResultColumn::Expr(re) => re
                         .alias
                         .as_ref()
-                        .is_some_and(|a| a.name.eq_ignore_ascii_case(bare_name)) =>
-                {
-                    Some(&re.expr)
+                        .is_some_and(|a| a.name.eq_ignore_ascii_case(bare_name))
+                        .then_some(&re.expr),
+                    ResultColumn::Star(rs) => rs.replace.as_deref().and_then(|reps| {
+                        reps.iter()
+                            .find(|rep| rep.name.name.eq_ignore_ascii_case(bare_name))
+                            .map(|rep| &rep.expr)
+                    }),
+                };
+                if let Some(expr) = found {
+                    // The first column of that name counts, and it may be one of the `*`.
+                    if after_star && self.may_have_column(core.from.as_ref()?, bare_name) {
+                        return None;
+                    }
+                    resolved_expr = expr;
+                    break;
                 }
-                ResultColumn::Star(rs) => rs.replace.as_deref().and_then(|reps| {
-                    reps.iter()
-                        .find(|rep| rep.name.name.eq_ignore_ascii_case(bare_name))
-                        .map(|rep| &rep.expr)
-                }),
-                _ => None,
-            }) {
-                resolved_expr = expr;
+                after_star |= matches!(rc, ResultColumn::Star(_));
             }
         }
 

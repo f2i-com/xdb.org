@@ -7470,6 +7470,1268 @@ fn subqueries_run_once_or_per_row_like_sqlite() {
     check(&setup, &cases, None);
 }
 
+/// `LIKE` and `GLOB` patterns that start with fixed text, over indexes of every kind.
+#[test]
+fn prefix_patterns_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE a(id INTEGER PRIMARY KEY, n TEXT, k INT)"#,
+        r#"INSERT INTO a(n, k) VALUES ('ab', 0), ('AB', 1), ('abc', 2), ('Abd', 0), ('aB', 1), ('a', 2), ('A', 0), ('b', 1), ('ba', 2), ('a%c', 0), ('a[x', 1), ('a\d', 2), ('z', 0), ('Z9', 1), ('{', 2), ('@home', 0), ('`x', 1), ('12', 2), ('1.5', 0), ('', 1), (' a', 2), ('é', 0), ('éa', 1), ('É', 2), ('�', 0), ('￿', 1), ('￾1', 2), ('퟿', 0), ('😀', 1), (NULL, 2), (x'6162', 0), (x'ff', 1), ('ab ', 2), ('abC', 0)"#,
+        r#"CREATE INDEX a1 ON a(n COLLATE NOCASE)"#,
+        r#"CREATE INDEX a2 ON a(n)"#,
+        r#"CREATE TABLE b(id INTEGER PRIMARY KEY, n TEXT COLLATE NOCASE, k INT)"#,
+        r#"INSERT INTO b(n, k) VALUES ('ab', 0), ('AB', 1), ('abc', 2), ('Abd', 0), ('aB', 1), ('a', 2), ('A', 0), ('b', 1), ('ba', 2), ('a%c', 0), ('a[x', 1), ('a\d', 2), ('z', 0), ('Z9', 1), ('{', 2), ('@home', 0), ('`x', 1), ('12', 2), ('1.5', 0), ('', 1), (' a', 2), ('é', 0), ('éa', 1), ('É', 2), ('�', 0), ('￿', 1), ('￾1', 2), ('퟿', 0), ('😀', 1), (NULL, 2), (x'6162', 0), (x'ff', 1), ('ab ', 2), ('abC', 0)"#,
+        r#"CREATE INDEX b1 ON b(n DESC)"#,
+        r#"CREATE TABLE c(id INTEGER PRIMARY KEY, n TEXT COLLATE RTRIM, k INT)"#,
+        r#"INSERT INTO c(n, k) VALUES ('ab', 0), ('AB', 1), ('abc', 2), ('Abd', 0), ('aB', 1), ('a', 2), ('A', 0), ('b', 1), ('ba', 2), ('a%c', 0), ('a[x', 1), ('a\d', 2), ('z', 0), ('Z9', 1), ('{', 2), ('@home', 0), ('`x', 1), ('12', 2), ('1.5', 0), ('', 1), (' a', 2), ('é', 0), ('éa', 1), ('É', 2), ('�', 0), ('￿', 1), ('￾1', 2), ('퟿', 0), ('😀', 1), (NULL, 2), (x'6162', 0), (x'ff', 1), ('ab ', 2), ('abC', 0)"#,
+        r#"CREATE INDEX c1 ON c(k, n COLLATE NOCASE)"#,
+        r#"CREATE INDEX c2 ON c(n)"#,
+        r#"CREATE TABLE d(id INTEGER PRIMARY KEY, n , k INT)"#,
+        r#"INSERT INTO d(n, k) VALUES ('ab', 0), ('AB', 1), ('abc', 2), ('Abd', 0), ('aB', 1), ('a', 2), ('A', 0), ('b', 1), ('ba', 2), ('a%c', 0), ('a[x', 1), ('a\d', 2), ('z', 0), ('Z9', 1), ('{', 2), ('@home', 0), ('`x', 1), ('12', 2), ('1.5', 0), ('', 1), (' a', 2), ('é', 0), ('éa', 1), ('É', 2), ('�', 0), ('￿', 1), ('￾1', 2), ('퟿', 0), ('😀', 1), (NULL, 2), (x'6162', 0), (x'ff', 1), ('ab ', 2), ('abC', 0)"#,
+        r#"CREATE INDEX d1 ON d(n COLLATE NOCASE)"#,
+        r#"CREATE TABLE e(n TEXT COLLATE NOCASE PRIMARY KEY, k INT) WITHOUT ROWID"#,
+        r#"INSERT OR IGNORE INTO e SELECT CAST(n AS TEXT), k FROM a WHERE n IS NOT NULL"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT id FROM a WHERE n LIKE 'ab%' ORDER BY id"#,
+            r#"1; 2; 3; 4; 5; 31; 33; 34"#,
+        ),
+        (
+            r#"SELECT id FROM a WHERE n LIKE 'AB%' ORDER BY id"#,
+            r#"1; 2; 3; 4; 5; 31; 33; 34"#,
+        ),
+        (
+            r#"SELECT id FROM a WHERE n LIKE 'a%b' ORDER BY id"#,
+            r#"1; 2; 5; 31"#,
+        ),
+        (
+            r#"SELECT id FROM a WHERE n LIKE 'ab_' ORDER BY id"#,
+            r#"3; 4; 33; 34"#,
+        ),
+        (
+            r#"SELECT id FROM a WHERE n LIKE 'ab' ORDER BY id"#,
+            r#"1; 2; 5; 31"#,
+        ),
+        (
+            r#"SELECT id FROM a WHERE n LIKE 'a[%' ORDER BY id"#,
+            r#"11"#,
+        ),
+        (
+            r#"SELECT id FROM a WHERE n LIKE 'z%' ORDER BY id"#,
+            r#"13; 14"#,
+        ),
+        (r#"SELECT id FROM a WHERE n LIKE '{%' ORDER BY id"#, r#"15"#),
+        (r#"SELECT id FROM a WHERE n LIKE '@%' ORDER BY id"#, r#"16"#),
+        (
+            r#"SELECT id FROM a WHERE n LIKE '1%' ORDER BY id"#,
+            r#"18; 19"#,
+        ),
+        (
+            r#"SELECT id FROM a WHERE n LIKE '%' ORDER BY id"#,
+            r#"1; 2; 3; 4; 5; 6; 7; 8; 9; 10; 11; 12; 13; 14; 15; 16; 17; 18; 19; 20; 21; 22; 23; 24; 25; 26; 27; 28; 29; 31; 32; 33; 34"#,
+        ),
+        (r#"SELECT id FROM a WHERE n LIKE '' ORDER BY id"#, r#"20"#),
+        (
+            r#"SELECT id FROM a WHERE n LIKE 'a\%%' ESCAPE '\' ORDER BY id"#,
+            r#"10"#,
+        ),
+        (
+            r#"SELECT id FROM a WHERE n LIKE 'aa%%' ESCAPE 'a' ORDER BY id"#,
+            r#"1; 2; 3; 4; 5; 6; 7; 10; 11; 12; 31; 33; 34"#,
+        ),
+        (
+            r#"SELECT id FROM a WHERE n LIKE 'é%' ORDER BY id"#,
+            r#"22; 23"#,
+        ),
+        (r#"SELECT id FROM a WHERE n LIKE 'É%' ORDER BY id"#, r#"24"#),
+        (
+            r#"SELECT id FROM a WHERE n LIKE '�%' ORDER BY id"#,
+            r#"25; 32"#,
+        ),
+        (r#"SELECT id FROM a WHERE n LIKE '￿%' ORDER BY id"#, r#"26"#),
+        (r#"SELECT id FROM a WHERE n LIKE '퟿%' ORDER BY id"#, r#"28"#),
+        (
+            r#"SELECT id FROM a WHERE n LIKE 'ab' || '%' ORDER BY id"#,
+            r#"1; 2; 3; 4; 5; 31; 33; 34"#,
+        ),
+        (
+            r#"SELECT id FROM a WHERE n NOT LIKE 'a%' ORDER BY id"#,
+            r#"8; 9; 13; 14; 15; 16; 17; 18; 19; 20; 21; 22; 23; 24; 25; 26; 27; 28; 29; 32"#,
+        ),
+        (
+            r#"SELECT id FROM a WHERE n GLOB 'ab*' ORDER BY id"#,
+            r#"1; 3; 31; 33; 34"#,
+        ),
+        (r#"SELECT id FROM a WHERE n GLOB 'AB*' ORDER BY id"#, r#"2"#),
+        (
+            r#"SELECT id FROM a WHERE n GLOB 'a[bB]*' ORDER BY id"#,
+            r#"1; 3; 5; 31; 33; 34"#,
+        ),
+        (
+            r#"SELECT id FROM a WHERE n GLOB 'a?*' ORDER BY id"#,
+            r#"1; 3; 5; 10; 11; 12; 31; 33; 34"#,
+        ),
+        (r#"SELECT id FROM a WHERE n GLOB '￿*' ORDER BY id"#, r#"26"#),
+        (
+            r#"SELECT id FROM a WHERE n LIKE 'a%' AND n LIKE '%b' ORDER BY id"#,
+            r#"1; 2; 5; 31"#,
+        ),
+        (
+            r#"SELECT id FROM a WHERE n LIKE 'a%' AND k = 1 ORDER BY id"#,
+            r#"2; 5; 11"#,
+        ),
+        (
+            r#"SELECT id FROM a WHERE n LIKE 'a%' AND n > 'ab' ORDER BY id"#,
+            r#"3; 31; 33; 34"#,
+        ),
+        (r#"SELECT id FROM a WHERE n LIKE NULL ORDER BY id"#, r#""#),
+        (
+            r#"SELECT id FROM a WHERE n LIKE 'a%' OR n LIKE 'b%' ORDER BY id"#,
+            r#"1; 2; 3; 4; 5; 6; 7; 8; 9; 10; 11; 12; 31; 33; 34"#,
+        ),
+        (
+            r#"SELECT id FROM b WHERE n LIKE 'ab%' ORDER BY id"#,
+            r#"1; 2; 3; 4; 5; 31; 33; 34"#,
+        ),
+        (
+            r#"SELECT id FROM b WHERE n LIKE 'AB%' ORDER BY id"#,
+            r#"1; 2; 3; 4; 5; 31; 33; 34"#,
+        ),
+        (
+            r#"SELECT id FROM b WHERE n LIKE 'a%b' ORDER BY id"#,
+            r#"1; 2; 5; 31"#,
+        ),
+        (
+            r#"SELECT id FROM b WHERE n LIKE 'ab_' ORDER BY id"#,
+            r#"3; 4; 33; 34"#,
+        ),
+        (
+            r#"SELECT id FROM b WHERE n LIKE 'ab' ORDER BY id"#,
+            r#"1; 2; 5; 31"#,
+        ),
+        (
+            r#"SELECT id FROM b WHERE n LIKE 'a[%' ORDER BY id"#,
+            r#"11"#,
+        ),
+        (
+            r#"SELECT id FROM b WHERE n LIKE 'z%' ORDER BY id"#,
+            r#"13; 14"#,
+        ),
+        (r#"SELECT id FROM b WHERE n LIKE '{%' ORDER BY id"#, r#"15"#),
+        (r#"SELECT id FROM b WHERE n LIKE '@%' ORDER BY id"#, r#"16"#),
+        (
+            r#"SELECT id FROM b WHERE n LIKE '1%' ORDER BY id"#,
+            r#"18; 19"#,
+        ),
+        (
+            r#"SELECT id FROM b WHERE n LIKE '%' ORDER BY id"#,
+            r#"1; 2; 3; 4; 5; 6; 7; 8; 9; 10; 11; 12; 13; 14; 15; 16; 17; 18; 19; 20; 21; 22; 23; 24; 25; 26; 27; 28; 29; 31; 32; 33; 34"#,
+        ),
+        (r#"SELECT id FROM b WHERE n LIKE '' ORDER BY id"#, r#"20"#),
+        (
+            r#"SELECT id FROM b WHERE n LIKE 'a\%%' ESCAPE '\' ORDER BY id"#,
+            r#"10"#,
+        ),
+        (
+            r#"SELECT id FROM b WHERE n LIKE 'aa%%' ESCAPE 'a' ORDER BY id"#,
+            r#"1; 2; 3; 4; 5; 6; 7; 10; 11; 12; 31; 33; 34"#,
+        ),
+        (
+            r#"SELECT id FROM b WHERE n LIKE 'é%' ORDER BY id"#,
+            r#"22; 23"#,
+        ),
+        (r#"SELECT id FROM b WHERE n LIKE 'É%' ORDER BY id"#, r#"24"#),
+        (
+            r#"SELECT id FROM b WHERE n LIKE '�%' ORDER BY id"#,
+            r#"25; 32"#,
+        ),
+        (r#"SELECT id FROM b WHERE n LIKE '￿%' ORDER BY id"#, r#"26"#),
+        (r#"SELECT id FROM b WHERE n LIKE '퟿%' ORDER BY id"#, r#"28"#),
+        (
+            r#"SELECT id FROM b WHERE n LIKE 'ab' || '%' ORDER BY id"#,
+            r#"1; 2; 3; 4; 5; 31; 33; 34"#,
+        ),
+        (
+            r#"SELECT id FROM b WHERE n NOT LIKE 'a%' ORDER BY id"#,
+            r#"8; 9; 13; 14; 15; 16; 17; 18; 19; 20; 21; 22; 23; 24; 25; 26; 27; 28; 29; 32"#,
+        ),
+        (
+            r#"SELECT id FROM b WHERE n GLOB 'ab*' ORDER BY id"#,
+            r#"1; 3; 31; 33; 34"#,
+        ),
+        (r#"SELECT id FROM b WHERE n GLOB 'AB*' ORDER BY id"#, r#"2"#),
+        (
+            r#"SELECT id FROM b WHERE n GLOB 'a[bB]*' ORDER BY id"#,
+            r#"1; 3; 5; 31; 33; 34"#,
+        ),
+        (
+            r#"SELECT id FROM b WHERE n GLOB 'a?*' ORDER BY id"#,
+            r#"1; 3; 5; 10; 11; 12; 31; 33; 34"#,
+        ),
+        (r#"SELECT id FROM b WHERE n GLOB '￿*' ORDER BY id"#, r#"26"#),
+        (
+            r#"SELECT id FROM b WHERE n LIKE 'a%' AND n LIKE '%b' ORDER BY id"#,
+            r#"1; 2; 5; 31"#,
+        ),
+        (
+            r#"SELECT id FROM b WHERE n LIKE 'a%' AND k = 1 ORDER BY id"#,
+            r#"2; 5; 11"#,
+        ),
+        (
+            r#"SELECT id FROM b WHERE n LIKE 'a%' AND n > 'ab' ORDER BY id"#,
+            r#"3; 4; 31; 33; 34"#,
+        ),
+        (r#"SELECT id FROM b WHERE n LIKE NULL ORDER BY id"#, r#""#),
+        (
+            r#"SELECT id FROM b WHERE n LIKE 'a%' OR n LIKE 'b%' ORDER BY id"#,
+            r#"1; 2; 3; 4; 5; 6; 7; 8; 9; 10; 11; 12; 31; 33; 34"#,
+        ),
+        (
+            r#"SELECT id FROM c WHERE n LIKE 'ab%' ORDER BY id"#,
+            r#"1; 2; 3; 4; 5; 31; 33; 34"#,
+        ),
+        (
+            r#"SELECT id FROM c WHERE n LIKE 'AB%' ORDER BY id"#,
+            r#"1; 2; 3; 4; 5; 31; 33; 34"#,
+        ),
+        (
+            r#"SELECT id FROM c WHERE n LIKE 'a%b' ORDER BY id"#,
+            r#"1; 2; 5; 31"#,
+        ),
+        (
+            r#"SELECT id FROM c WHERE n LIKE 'ab_' ORDER BY id"#,
+            r#"3; 4; 33; 34"#,
+        ),
+        (
+            r#"SELECT id FROM c WHERE n LIKE 'ab' ORDER BY id"#,
+            r#"1; 2; 5; 31"#,
+        ),
+        (
+            r#"SELECT id FROM c WHERE n LIKE 'a[%' ORDER BY id"#,
+            r#"11"#,
+        ),
+        (
+            r#"SELECT id FROM c WHERE n LIKE 'z%' ORDER BY id"#,
+            r#"13; 14"#,
+        ),
+        (r#"SELECT id FROM c WHERE n LIKE '{%' ORDER BY id"#, r#"15"#),
+        (r#"SELECT id FROM c WHERE n LIKE '@%' ORDER BY id"#, r#"16"#),
+        (
+            r#"SELECT id FROM c WHERE n LIKE '1%' ORDER BY id"#,
+            r#"18; 19"#,
+        ),
+        (
+            r#"SELECT id FROM c WHERE n LIKE '%' ORDER BY id"#,
+            r#"1; 2; 3; 4; 5; 6; 7; 8; 9; 10; 11; 12; 13; 14; 15; 16; 17; 18; 19; 20; 21; 22; 23; 24; 25; 26; 27; 28; 29; 31; 32; 33; 34"#,
+        ),
+        (r#"SELECT id FROM c WHERE n LIKE '' ORDER BY id"#, r#"20"#),
+        (
+            r#"SELECT id FROM c WHERE n LIKE 'a\%%' ESCAPE '\' ORDER BY id"#,
+            r#"10"#,
+        ),
+        (
+            r#"SELECT id FROM c WHERE n LIKE 'aa%%' ESCAPE 'a' ORDER BY id"#,
+            r#"1; 2; 3; 4; 5; 6; 7; 10; 11; 12; 31; 33; 34"#,
+        ),
+        (
+            r#"SELECT id FROM c WHERE n LIKE 'é%' ORDER BY id"#,
+            r#"22; 23"#,
+        ),
+        (r#"SELECT id FROM c WHERE n LIKE 'É%' ORDER BY id"#, r#"24"#),
+        (
+            r#"SELECT id FROM c WHERE n LIKE '�%' ORDER BY id"#,
+            r#"25; 32"#,
+        ),
+        (r#"SELECT id FROM c WHERE n LIKE '￿%' ORDER BY id"#, r#"26"#),
+        (r#"SELECT id FROM c WHERE n LIKE '퟿%' ORDER BY id"#, r#"28"#),
+        (
+            r#"SELECT id FROM c WHERE n LIKE 'ab' || '%' ORDER BY id"#,
+            r#"1; 2; 3; 4; 5; 31; 33; 34"#,
+        ),
+        (
+            r#"SELECT id FROM c WHERE n NOT LIKE 'a%' ORDER BY id"#,
+            r#"8; 9; 13; 14; 15; 16; 17; 18; 19; 20; 21; 22; 23; 24; 25; 26; 27; 28; 29; 32"#,
+        ),
+        (
+            r#"SELECT id FROM c WHERE n GLOB 'ab*' ORDER BY id"#,
+            r#"1; 3; 31; 33; 34"#,
+        ),
+        (r#"SELECT id FROM c WHERE n GLOB 'AB*' ORDER BY id"#, r#"2"#),
+        (
+            r#"SELECT id FROM c WHERE n GLOB 'a[bB]*' ORDER BY id"#,
+            r#"1; 3; 5; 31; 33; 34"#,
+        ),
+        (
+            r#"SELECT id FROM c WHERE n GLOB 'a?*' ORDER BY id"#,
+            r#"1; 3; 5; 10; 11; 12; 31; 33; 34"#,
+        ),
+        (r#"SELECT id FROM c WHERE n GLOB '￿*' ORDER BY id"#, r#"26"#),
+        (
+            r#"SELECT id FROM c WHERE n LIKE 'a%' AND n LIKE '%b' ORDER BY id"#,
+            r#"1; 2; 5; 31"#,
+        ),
+        (
+            r#"SELECT id FROM c WHERE n LIKE 'a%' AND k = 1 ORDER BY id"#,
+            r#"2; 5; 11"#,
+        ),
+        (
+            r#"SELECT id FROM c WHERE n LIKE 'a%' AND n > 'ab' ORDER BY id"#,
+            r#"3; 31; 34"#,
+        ),
+        (r#"SELECT id FROM c WHERE n LIKE NULL ORDER BY id"#, r#""#),
+        (
+            r#"SELECT id FROM c WHERE n LIKE 'a%' OR n LIKE 'b%' ORDER BY id"#,
+            r#"1; 2; 3; 4; 5; 6; 7; 8; 9; 10; 11; 12; 31; 33; 34"#,
+        ),
+        (
+            r#"SELECT id FROM d WHERE n LIKE 'ab%' ORDER BY id"#,
+            r#"1; 2; 3; 4; 5; 31; 33; 34"#,
+        ),
+        (
+            r#"SELECT id FROM d WHERE n LIKE 'AB%' ORDER BY id"#,
+            r#"1; 2; 3; 4; 5; 31; 33; 34"#,
+        ),
+        (
+            r#"SELECT id FROM d WHERE n LIKE 'a%b' ORDER BY id"#,
+            r#"1; 2; 5; 31"#,
+        ),
+        (
+            r#"SELECT id FROM d WHERE n LIKE 'ab_' ORDER BY id"#,
+            r#"3; 4; 33; 34"#,
+        ),
+        (
+            r#"SELECT id FROM d WHERE n LIKE 'ab' ORDER BY id"#,
+            r#"1; 2; 5; 31"#,
+        ),
+        (
+            r#"SELECT id FROM d WHERE n LIKE 'a[%' ORDER BY id"#,
+            r#"11"#,
+        ),
+        (
+            r#"SELECT id FROM d WHERE n LIKE 'z%' ORDER BY id"#,
+            r#"13; 14"#,
+        ),
+        (r#"SELECT id FROM d WHERE n LIKE '{%' ORDER BY id"#, r#"15"#),
+        (r#"SELECT id FROM d WHERE n LIKE '@%' ORDER BY id"#, r#"16"#),
+        (
+            r#"SELECT id FROM d WHERE n LIKE '1%' ORDER BY id"#,
+            r#"18; 19"#,
+        ),
+        (
+            r#"SELECT id FROM d WHERE n LIKE '%' ORDER BY id"#,
+            r#"1; 2; 3; 4; 5; 6; 7; 8; 9; 10; 11; 12; 13; 14; 15; 16; 17; 18; 19; 20; 21; 22; 23; 24; 25; 26; 27; 28; 29; 31; 32; 33; 34"#,
+        ),
+        (r#"SELECT id FROM d WHERE n LIKE '' ORDER BY id"#, r#"20"#),
+        (
+            r#"SELECT id FROM d WHERE n LIKE 'a\%%' ESCAPE '\' ORDER BY id"#,
+            r#"10"#,
+        ),
+        (
+            r#"SELECT id FROM d WHERE n LIKE 'aa%%' ESCAPE 'a' ORDER BY id"#,
+            r#"1; 2; 3; 4; 5; 6; 7; 10; 11; 12; 31; 33; 34"#,
+        ),
+        (
+            r#"SELECT id FROM d WHERE n LIKE 'é%' ORDER BY id"#,
+            r#"22; 23"#,
+        ),
+        (r#"SELECT id FROM d WHERE n LIKE 'É%' ORDER BY id"#, r#"24"#),
+        (
+            r#"SELECT id FROM d WHERE n LIKE '�%' ORDER BY id"#,
+            r#"25; 32"#,
+        ),
+        (r#"SELECT id FROM d WHERE n LIKE '￿%' ORDER BY id"#, r#"26"#),
+        (r#"SELECT id FROM d WHERE n LIKE '퟿%' ORDER BY id"#, r#"28"#),
+        (
+            r#"SELECT id FROM d WHERE n LIKE 'ab' || '%' ORDER BY id"#,
+            r#"1; 2; 3; 4; 5; 31; 33; 34"#,
+        ),
+        (
+            r#"SELECT id FROM d WHERE n NOT LIKE 'a%' ORDER BY id"#,
+            r#"8; 9; 13; 14; 15; 16; 17; 18; 19; 20; 21; 22; 23; 24; 25; 26; 27; 28; 29; 32"#,
+        ),
+        (
+            r#"SELECT id FROM d WHERE n GLOB 'ab*' ORDER BY id"#,
+            r#"1; 3; 31; 33; 34"#,
+        ),
+        (r#"SELECT id FROM d WHERE n GLOB 'AB*' ORDER BY id"#, r#"2"#),
+        (
+            r#"SELECT id FROM d WHERE n GLOB 'a[bB]*' ORDER BY id"#,
+            r#"1; 3; 5; 31; 33; 34"#,
+        ),
+        (
+            r#"SELECT id FROM d WHERE n GLOB 'a?*' ORDER BY id"#,
+            r#"1; 3; 5; 10; 11; 12; 31; 33; 34"#,
+        ),
+        (r#"SELECT id FROM d WHERE n GLOB '￿*' ORDER BY id"#, r#"26"#),
+        (
+            r#"SELECT id FROM d WHERE n LIKE 'a%' AND n LIKE '%b' ORDER BY id"#,
+            r#"1; 2; 5; 31"#,
+        ),
+        (
+            r#"SELECT id FROM d WHERE n LIKE 'a%' AND k = 1 ORDER BY id"#,
+            r#"2; 5; 11"#,
+        ),
+        (
+            r#"SELECT id FROM d WHERE n LIKE 'a%' AND n > 'ab' ORDER BY id"#,
+            r#"3; 31; 33; 34"#,
+        ),
+        (r#"SELECT id FROM d WHERE n LIKE NULL ORDER BY id"#, r#""#),
+        (
+            r#"SELECT id FROM d WHERE n LIKE 'a%' OR n LIKE 'b%' ORDER BY id"#,
+            r#"1; 2; 3; 4; 5; 6; 7; 8; 9; 10; 11; 12; 31; 33; 34"#,
+        ),
+        (
+            r#"SELECT n FROM e WHERE n LIKE 'ab%' ORDER BY n"#,
+            r#"'ab'; 'ab '; 'abc'; 'Abd'"#,
+        ),
+        (
+            r#"SELECT n FROM e WHERE n LIKE 'AB%' ORDER BY n"#,
+            r#"'ab'; 'ab '; 'abc'; 'Abd'"#,
+        ),
+        (
+            r#"SELECT n FROM e WHERE n LIKE 'a%b' ORDER BY n"#,
+            r#"'ab'"#,
+        ),
+        (
+            r#"SELECT n FROM e WHERE n LIKE 'ab_' ORDER BY n"#,
+            r#"'ab '; 'abc'; 'Abd'"#,
+        ),
+        (r#"SELECT n FROM e WHERE n LIKE 'ab' ORDER BY n"#, r#"'ab'"#),
+        (
+            r#"SELECT n FROM e WHERE n LIKE 'a[%' ORDER BY n"#,
+            r#"'a[x'"#,
+        ),
+        (
+            r#"SELECT n FROM e WHERE n LIKE 'z%' ORDER BY n"#,
+            r#"'z'; 'Z9'"#,
+        ),
+        (r#"SELECT n FROM e WHERE n LIKE '{%' ORDER BY n"#, r#"'{'"#),
+        (
+            r#"SELECT n FROM e WHERE n LIKE '@%' ORDER BY n"#,
+            r#"'@home'"#,
+        ),
+        (
+            r#"SELECT n FROM e WHERE n LIKE '1%' ORDER BY n"#,
+            r#"'1.5'; '12'"#,
+        ),
+        (
+            r#"SELECT n FROM e WHERE n LIKE '%' ORDER BY n"#,
+            r#"''; ' a'; '1.5'; '12'; '@home'; '`x'; 'a'; 'a%c'; 'a[x'; 'a\d'; 'ab'; 'ab '; 'abc'; 'Abd'; 'b'; 'ba'; 'z'; 'Z9'; '{'; 'É'; 'é'; 'éa'; '퟿'; '�'; '￾1'; '￿'; '😀'; '�'"#,
+        ),
+        (r#"SELECT n FROM e WHERE n LIKE '' ORDER BY n"#, r#"''"#),
+        (
+            r#"SELECT n FROM e WHERE n LIKE 'a\%%' ESCAPE '\' ORDER BY n"#,
+            r#"'a%c'"#,
+        ),
+        (
+            r#"SELECT n FROM e WHERE n LIKE 'aa%%' ESCAPE 'a' ORDER BY n"#,
+            r#"'a'; 'a%c'; 'a[x'; 'a\d'; 'ab'; 'ab '; 'abc'; 'Abd'"#,
+        ),
+        (
+            r#"SELECT n FROM e WHERE n LIKE 'é%' ORDER BY n"#,
+            r#"'é'; 'éa'"#,
+        ),
+        (r#"SELECT n FROM e WHERE n LIKE 'É%' ORDER BY n"#, r#"'É'"#),
+        (r#"UPDATE a SET k = k + 10 WHERE n LIKE 'ab%'"#, r#""#),
+        (r#"SELECT id, k FROM a WHERE k > 9"#, r#""#),
+        (r#"DELETE FROM b WHERE n LIKE 'a%'"#, r#""#),
+        (
+            r#"SELECT id FROM b"#,
+            r#"1; 10; 11; 12; 13; 14; 15; 16; 17; 18; 19; 2; 20; 21; 22; 23; 24; 25; 26; 27; 28; 29; 3; 30; 31; 32; 33; 34; 4; 5; 6; 7; 8; 9"#,
+        ),
+        (
+            r#"SELECT a.id, c.id FROM a LEFT JOIN c ON c.n LIKE 'ab%' AND c.k = a.k ORDER BY 1, 2"#,
+            r#"1,1; 1,4; 1,31; 1,34; 2,2; 2,5; 3,3; 3,33; 4,1; 4,4; 4,31; 4,34; 5,2; 5,5; 6,3; 6,33; 7,1; 7,4; 7,31; 7,34; 8,2; 8,5; 9,3; 9,33; 10,1; 10,4; 10,31; 10,34; 11,2; 11,5; 12,3; 12,33; 13,1; 13,4; 13,31; 13,34; 14,2; 14,5; 15,3; 15,33; 16,1; 16,4; 16,31; 16,34; 17,2; 17,5; 18,3; 18,33; 19,1; 19,4; 19,31; 19,34; 20,2; 20,5; 21,3; 21,33; 22,1; 22,4; 22,31; 22,34; 23,2; 23,5; 24,3; 24,33; 25,1; 25,4; 25,31; 25,34; 26,2; 26,5; 27,3; 27,33; 28,1; 28,4; 28,31; 28,34; 29,2; 29,5; 30,3; 30,33; 31,1; 31,4; 31,31; 31,34; 32,2; 32,5; 33,3; 33,33; 34,1; 34,4; 34,31; 34,34"#,
+        ),
+        (r#"PRAGMA case_sensitive_like = ON"#, r#""#),
+        (
+            r#"SELECT id FROM a WHERE n LIKE 'ab%' ORDER BY id"#,
+            r#"1; 2; 3; 4; 5; 31; 33; 34"#,
+        ),
+        (
+            r#"SELECT id FROM a WHERE n LIKE 'AB%' ORDER BY id"#,
+            r#"1; 2; 3; 4; 5; 31; 33; 34"#,
+        ),
+        (
+            r#"SELECT id FROM a WHERE n LIKE 'a%b' ORDER BY id"#,
+            r#"1; 2; 5; 31"#,
+        ),
+        (
+            r#"SELECT id FROM a WHERE n LIKE 'ab_' ORDER BY id"#,
+            r#"3; 4; 33; 34"#,
+        ),
+        (
+            r#"SELECT id FROM c WHERE n LIKE 'ab%' ORDER BY id"#,
+            r#"1; 2; 3; 4; 5; 31; 33; 34"#,
+        ),
+        (
+            r#"SELECT id FROM c WHERE n LIKE 'AB%' ORDER BY id"#,
+            r#"1; 2; 3; 4; 5; 31; 33; 34"#,
+        ),
+        (
+            r#"SELECT id FROM c WHERE n LIKE 'a%b' ORDER BY id"#,
+            r#"1; 2; 5; 31"#,
+        ),
+        (
+            r#"SELECT id FROM c WHERE n LIKE 'ab_' ORDER BY id"#,
+            r#"3; 4; 33; 34"#,
+        ),
+        (r#"PRAGMA case_sensitive_like = OFF"#, r#""#),
+    ];
+    check(&setup, &cases, None);
+}
+
+/// `ORDER BY` takes the first result column of a name, and that may be one of the `*`.
+#[test]
+fn order_by_a_name_after_a_star_matches_sqlite() {
+    let setup = [
+        r#"CREATE TABLE q(id INTEGER PRIMARY KEY, a INT, b INT)"#,
+        r#"INSERT INTO q VALUES (1, 5, 9), (2, 4, 7), (3, 3, 8), (4, 2, 1), (5, 1, 2)"#,
+        r#"CREATE INDEX q_a ON q(a)"#,
+        r#"CREATE TABLE r(x INT, y INT)"#,
+        r#"INSERT INTO r VALUES (1, 3), (2, 2), (3, 1)"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT *, id b FROM q ORDER BY b LIMIT 2"#,
+            r#"4,2,1,4; 5,1,2,5"#,
+        ),
+        (
+            r#"SELECT *, id b FROM q ORDER BY b DESC LIMIT 2"#,
+            r#"1,5,9,1; 3,3,8,3"#,
+        ),
+        (
+            r#"SELECT *, id b FROM q ORDER BY b, a LIMIT 3 OFFSET 1"#,
+            r#"5,1,2,5; 2,4,7,2; 3,3,8,3"#,
+        ),
+        (
+            r#"SELECT *, id b FROM q ORDER BY b"#,
+            r#"4,2,1,4; 5,1,2,5; 2,4,7,2; 3,3,8,3; 1,5,9,1"#,
+        ),
+        (
+            r#"SELECT *, a b FROM q ORDER BY b LIMIT 2"#,
+            r#"4,2,1,2; 5,1,2,1"#,
+        ),
+        (
+            r#"SELECT *, a b FROM q ORDER BY b DESC LIMIT 2"#,
+            r#"1,5,9,5; 3,3,8,3"#,
+        ),
+        (
+            r#"SELECT *, a b FROM q ORDER BY b, a LIMIT 3 OFFSET 1"#,
+            r#"5,1,2,1; 2,4,7,4; 3,3,8,3"#,
+        ),
+        (
+            r#"SELECT *, a b FROM q ORDER BY b"#,
+            r#"4,2,1,2; 5,1,2,1; 2,4,7,4; 3,3,8,3; 1,5,9,5"#,
+        ),
+        (
+            r#"SELECT q.*, id b FROM q WHERE a > 0 ORDER BY b LIMIT 2"#,
+            r#"4,2,1,4; 5,1,2,5"#,
+        ),
+        (
+            r#"SELECT q.*, id b FROM q WHERE a > 0 ORDER BY b DESC LIMIT 2"#,
+            r#"1,5,9,1; 3,3,8,3"#,
+        ),
+        (
+            r#"SELECT q.*, id b FROM q WHERE a > 0 ORDER BY b, a LIMIT 3 OFFSET 1"#,
+            r#"5,1,2,5; 2,4,7,2; 3,3,8,3"#,
+        ),
+        (
+            r#"SELECT q.*, id b FROM q WHERE a > 0 ORDER BY b"#,
+            r#"4,2,1,4; 5,1,2,5; 2,4,7,2; 3,3,8,3; 1,5,9,1"#,
+        ),
+        (
+            r#"SELECT id b, * FROM q ORDER BY b LIMIT 2"#,
+            r#"1,1,5,9; 2,2,4,7"#,
+        ),
+        (
+            r#"SELECT id b, * FROM q ORDER BY b DESC LIMIT 2"#,
+            r#"5,5,1,2; 4,4,2,1"#,
+        ),
+        (
+            r#"SELECT id b, * FROM q ORDER BY b, a LIMIT 3 OFFSET 1"#,
+            r#"2,2,4,7; 3,3,3,8; 4,4,2,1"#,
+        ),
+        (
+            r#"SELECT id b, * FROM q ORDER BY b"#,
+            r#"1,1,5,9; 2,2,4,7; 3,3,3,8; 4,4,2,1; 5,5,1,2"#,
+        ),
+        (
+            r#"SELECT *, -b AS b FROM q ORDER BY b LIMIT 2"#,
+            r#"4,2,1,-1; 5,1,2,-2"#,
+        ),
+        (
+            r#"SELECT *, -b AS b FROM q ORDER BY b DESC LIMIT 2"#,
+            r#"1,5,9,-9; 3,3,8,-8"#,
+        ),
+        (
+            r#"SELECT *, -b AS b FROM q ORDER BY b, a LIMIT 3 OFFSET 1"#,
+            r#"5,1,2,-2; 2,4,7,-7; 3,3,8,-8"#,
+        ),
+        (
+            r#"SELECT *, -b AS b FROM q ORDER BY b"#,
+            r#"4,2,1,-1; 5,1,2,-2; 2,4,7,-7; 3,3,8,-8; 1,5,9,-9"#,
+        ),
+        (
+            r#"SELECT *, a AS other FROM q ORDER BY other LIMIT 2"#,
+            r#"5,1,2,1; 4,2,1,2"#,
+        ),
+        (
+            r#"SELECT *, a AS other FROM q ORDER BY other DESC LIMIT 2 OFFSET 1"#,
+            r#"2,4,7,4; 3,3,8,3"#,
+        ),
+        (
+            r#"SELECT *, id AS b FROM q WHERE a IN (1, 2, 3) ORDER BY b LIMIT 2"#,
+            r#"4,2,1,4; 5,1,2,5"#,
+        ),
+        (
+            r#"SELECT *, id AS b FROM q WHERE a IN (1, 2, 3) ORDER BY b DESC LIMIT 2"#,
+            r#"3,3,8,3; 5,1,2,5"#,
+        ),
+        (
+            r#"SELECT *, id AS b FROM q WHERE a IN (1, 2, 3) ORDER BY b, a LIMIT 3 OFFSET 1"#,
+            r#"5,1,2,5; 3,3,8,3"#,
+        ),
+        (
+            r#"SELECT *, id AS b FROM q WHERE a IN (1, 2, 3) ORDER BY b"#,
+            r#"4,2,1,4; 5,1,2,5; 3,3,8,3"#,
+        ),
+        (
+            r#"SELECT DISTINCT *, id b FROM q ORDER BY b LIMIT 2"#,
+            r#"4,2,1,4; 5,1,2,5"#,
+        ),
+        (
+            r#"SELECT DISTINCT *, id b FROM q ORDER BY b DESC LIMIT 2"#,
+            r#"1,5,9,1; 3,3,8,3"#,
+        ),
+        (
+            r#"SELECT DISTINCT *, id b FROM q ORDER BY b, a LIMIT 3 OFFSET 1"#,
+            r#"5,1,2,5; 2,4,7,2; 3,3,8,3"#,
+        ),
+        (
+            r#"SELECT DISTINCT *, id b FROM q ORDER BY b"#,
+            r#"4,2,1,4; 5,1,2,5; 2,4,7,2; 3,3,8,3; 1,5,9,1"#,
+        ),
+        (
+            r#"SELECT r.*, q.id AS y FROM r JOIN q ON q.id = r.x ORDER BY y LIMIT 2"#,
+            r#"3,1,3; 2,2,2"#,
+        ),
+        (
+            r#"SELECT r.*, q.a AS z FROM r JOIN q ON q.id = r.x ORDER BY z LIMIT 2"#,
+            r#"3,1,3; 2,2,4"#,
+        ),
+        (
+            r#"SELECT r.*, q.a AS b FROM r JOIN q ON q.id = r.x ORDER BY b LIMIT 2"#,
+            r#"3,1,3; 2,2,4"#,
+        ),
+        (
+            r#"SELECT *, id AS b FROM (SELECT * FROM q) ORDER BY b LIMIT 2"#,
+            r#"4,2,1,4; 5,1,2,5"#,
+        ),
+        (
+            r#"WITH w AS (SELECT * FROM q) SELECT *, id AS b FROM w ORDER BY b LIMIT 2"#,
+            r#"4,2,1,4; 5,1,2,5"#,
+        ),
+        (
+            r#"SELECT r.x, (SELECT q.b FROM q WHERE q.a > r.x ORDER BY b LIMIT 1) FROM r"#,
+            r#"1,1; 2,7; 3,7"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
+/// `ORDER BY ... LIMIT` where an index finds many of the rows, but in another order.
+#[test]
+fn first_rows_of_a_wide_lookup_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE w(id INTEGER PRIMARY KEY, n TEXT COLLATE NOCASE, k INT, ts INT)"#,
+        r#"WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 600) INSERT INTO w SELECT i, char(97 + i * 7 % 26) || i, i % 3, i * 37 % 601 FROM s"#,
+        r#"CREATE INDEX w_n ON w(n)"#,
+        r#"CREATE INDEX w_k ON w(k)"#,
+        r#"CREATE INDEX w_ts ON w(ts)"#,
+        r#"CREATE INDEX w_kn ON w(k, n)"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT id, ts FROM w WHERE n >= 'a' ORDER BY id LIMIT 3"#,
+            r#"1,37; 2,74; 3,111"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n >= 'a' ORDER BY id LIMIT 5 OFFSET 7"#,
+            r#"8,296; 9,333; 10,370; 11,407; 12,444"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n >= 'a' ORDER BY id DESC LIMIT 3"#,
+            r#"600,564; 599,527; 598,490"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n >= 'a' ORDER BY id DESC LIMIT 5 OFFSET 7"#,
+            r#"593,305; 592,268; 591,231; 590,194; 589,157"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n >= 'a' ORDER BY ts LIMIT 3"#,
+            r#"65,1; 130,2; 195,3"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n >= 'a' ORDER BY ts LIMIT 5 OFFSET 7"#,
+            r#"520,8; 585,9; 49,10; 114,11; 179,12"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n >= 'a' ORDER BY ts DESC LIMIT 3"#,
+            r#"536,600; 471,599; 406,598"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n >= 'a' ORDER BY ts DESC LIMIT 5 OFFSET 7"#,
+            r#"81,593; 16,592; 552,591; 487,590; 422,589"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n >= 'a' ORDER BY ts DESC, id LIMIT 3"#,
+            r#"536,600; 471,599; 406,598"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n >= 'a' ORDER BY ts DESC, id LIMIT 5 OFFSET 7"#,
+            r#"81,593; 16,592; 552,591; 487,590; 422,589"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n >= 'a' ORDER BY ts, n DESC LIMIT 3"#,
+            r#"65,1; 130,2; 195,3"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n >= 'a' ORDER BY ts, n DESC LIMIT 5 OFFSET 7"#,
+            r#"520,8; 585,9; 49,10; 114,11; 179,12"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n >= 'a' ORDER BY n, id LIMIT 3"#,
+            r#"104,242; 130,2; 156,363"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n >= 'a' ORDER BY n, id LIMIT 5 OFFSET 7"#,
+            r#"260,4; 286,365; 312,125; 338,486; 364,246"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n >= 'a' ORDER BY k, id LIMIT 3"#,
+            r#"3,111; 6,222; 9,333"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n >= 'a' ORDER BY k, id LIMIT 5 OFFSET 7"#,
+            r#"24,287; 27,398; 30,509; 33,19; 36,130"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n > 'b' AND n < 'n' ORDER BY id LIMIT 3"#,
+            r#"1,37; 4,148; 5,185"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n > 'b' AND n < 'n' ORDER BY id LIMIT 5 OFFSET 7"#,
+            r#"16,592; 19,102; 20,139; 23,250; 24,287"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n > 'b' AND n < 'n' ORDER BY id DESC LIMIT 3"#,
+            r#"599,527; 596,416; 595,379"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n > 'b' AND n < 'n' ORDER BY id DESC LIMIT 5 OFFSET 7"#,
+            r#"584,573; 581,462; 580,425; 577,314; 576,277"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n > 'b' AND n < 'n' ORDER BY ts LIMIT 3"#,
+            r#"49,10; 179,12; 309,14"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n > 'b' AND n < 'n' ORDER BY ts LIMIT 5 OFFSET 7"#,
+            r#"358,24; 488,26; 82,29; 212,31; 342,33"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n > 'b' AND n < 'n' ORDER BY ts DESC LIMIT 3"#,
+            r#"536,600; 406,598; 276,596"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n > 'b' AND n < 'n' ORDER BY ts DESC LIMIT 5 OFFSET 7"#,
+            r#"227,586; 97,584; 503,581; 373,579; 243,577"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n > 'b' AND n < 'n' ORDER BY ts DESC, id LIMIT 3"#,
+            r#"536,600; 406,598; 276,596"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n > 'b' AND n < 'n' ORDER BY ts DESC, id LIMIT 5 OFFSET 7"#,
+            r#"227,586; 97,584; 503,581; 373,579; 243,577"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n > 'b' AND n < 'n' ORDER BY ts, n DESC LIMIT 3"#,
+            r#"49,10; 179,12; 309,14"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n > 'b' AND n < 'n' ORDER BY ts, n DESC LIMIT 5 OFFSET 7"#,
+            r#"358,24; 488,26; 82,29; 212,31; 342,33"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n > 'b' AND n < 'n' ORDER BY n, id LIMIT 3"#,
+            r#"119,196; 145,557; 15,555"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n > 'b' AND n < 'n' ORDER BY n, id LIMIT 5 OFFSET 7"#,
+            r#"275,559; 301,319; 327,79; 353,440; 379,200"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n > 'b' AND n < 'n' ORDER BY k, id LIMIT 3"#,
+            r#"9,333; 12,444; 15,555"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n > 'b' AND n < 'n' ORDER BY k, id LIMIT 5 OFFSET 7"#,
+            r#"45,463; 57,306; 60,417; 72,260; 75,371"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n LIKE 'a%' ORDER BY id LIMIT 3"#,
+            r#"26,361; 52,121; 78,482"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n LIKE 'a%' ORDER BY id LIMIT 5 OFFSET 7"#,
+            r#"208,484; 234,244; 260,4; 286,365; 312,125"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n LIKE 'a%' ORDER BY id DESC LIMIT 3"#,
+            r#"598,490; 572,129; 546,369"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n LIKE 'a%' ORDER BY id DESC LIMIT 5 OFFSET 7"#,
+            r#"416,367; 390,6; 364,246; 338,486; 312,125"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n LIKE 'a%' ORDER BY ts LIMIT 3"#,
+            r#"130,2; 260,4; 390,6"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n LIKE 'a%' ORDER BY ts LIMIT 5 OFFSET 7"#,
+            r#"442,127; 572,129; 104,242; 234,244; 364,246"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n LIKE 'a%' ORDER BY ts DESC LIMIT 3"#,
+            r#"598,490; 468,488; 338,486"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n LIKE 'a%' ORDER BY ts DESC LIMIT 5 OFFSET 7"#,
+            r#"286,365; 156,363; 26,361; 494,248; 364,246"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n LIKE 'a%' ORDER BY ts DESC, id LIMIT 3"#,
+            r#"598,490; 468,488; 338,486"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n LIKE 'a%' ORDER BY ts DESC, id LIMIT 5 OFFSET 7"#,
+            r#"286,365; 156,363; 26,361; 494,248; 364,246"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n LIKE 'a%' ORDER BY ts, n DESC LIMIT 3"#,
+            r#"130,2; 260,4; 390,6"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n LIKE 'a%' ORDER BY ts, n DESC LIMIT 5 OFFSET 7"#,
+            r#"442,127; 572,129; 104,242; 234,244; 364,246"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n LIKE 'a%' ORDER BY n, id LIMIT 3"#,
+            r#"104,242; 130,2; 156,363"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n LIKE 'a%' ORDER BY n, id LIMIT 5 OFFSET 7"#,
+            r#"260,4; 286,365; 312,125; 338,486; 364,246"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n LIKE 'a%' ORDER BY k, id LIMIT 3"#,
+            r#"78,482; 156,363; 234,244"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n LIKE 'a%' ORDER BY k, id LIMIT 5 OFFSET 7"#,
+            r#"52,121; 130,2; 208,484; 286,365; 364,246"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 1 ORDER BY id LIMIT 3"#,
+            r#"1,37; 4,148; 7,259"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 1 ORDER BY id LIMIT 5 OFFSET 7"#,
+            r#"22,213; 25,324; 28,435; 31,546; 34,56"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 1 ORDER BY id DESC LIMIT 3"#,
+            r#"598,490; 595,379; 592,268"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 1 ORDER BY id DESC LIMIT 5 OFFSET 7"#,
+            r#"577,314; 574,203; 571,92; 568,582; 565,471"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 1 ORDER BY ts LIMIT 3"#,
+            r#"130,2; 325,5; 520,8"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 1 ORDER BY ts LIMIT 5 OFFSET 7"#,
+            r#"358,24; 553,27; 82,29; 277,32; 472,35"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 1 ORDER BY ts DESC LIMIT 3"#,
+            r#"406,598; 211,595; 16,592"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 1 ORDER BY ts DESC LIMIT 5 OFFSET 7"#,
+            r#"373,579; 178,576; 454,571; 259,568; 64,565"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 1 ORDER BY ts DESC, id LIMIT 3"#,
+            r#"406,598; 211,595; 16,592"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 1 ORDER BY ts DESC, id LIMIT 5 OFFSET 7"#,
+            r#"373,579; 178,576; 454,571; 259,568; 64,565"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 1 ORDER BY ts, n DESC LIMIT 3"#,
+            r#"130,2; 325,5; 520,8"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 1 ORDER BY ts, n DESC LIMIT 5 OFFSET 7"#,
+            r#"358,24; 553,27; 82,29; 277,32; 472,35"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 1 ORDER BY n, id LIMIT 3"#,
+            r#"130,2; 208,484; 286,365"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 1 ORDER BY n, id LIMIT 5 OFFSET 7"#,
+            r#"598,490; 145,557; 223,438; 301,319; 379,200"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 1 ORDER BY k, id LIMIT 3"#,
+            r#"1,37; 4,148; 7,259"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 1 ORDER BY k, id LIMIT 5 OFFSET 7"#,
+            r#"22,213; 25,324; 28,435; 31,546; 34,56"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 1 AND n >= 'c' ORDER BY id LIMIT 3"#,
+            r#"1,37; 4,148; 7,259"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 1 AND n >= 'c' ORDER BY id LIMIT 5 OFFSET 7"#,
+            r#"22,213; 25,324; 28,435; 31,546; 34,56"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 1 AND n >= 'c' ORDER BY id DESC LIMIT 3"#,
+            r#"595,379; 592,268; 589,157"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 1 AND n >= 'c' ORDER BY id DESC LIMIT 5 OFFSET 7"#,
+            r#"574,203; 571,92; 568,582; 565,471; 562,360"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 1 AND n >= 'c' ORDER BY ts LIMIT 3"#,
+            r#"325,5; 49,10; 244,13"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 1 AND n >= 'c' ORDER BY ts LIMIT 5 OFFSET 7"#,
+            r#"82,29; 277,32; 472,35; 1,37; 196,40"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 1 AND n >= 'c' ORDER BY ts DESC LIMIT 3"#,
+            r#"406,598; 211,595; 16,592"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 1 AND n >= 'c' ORDER BY ts DESC LIMIT 5 OFFSET 7"#,
+            r#"373,579; 178,576; 454,571; 259,568; 64,565"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 1 AND n >= 'c' ORDER BY ts DESC, id LIMIT 3"#,
+            r#"406,598; 211,595; 16,592"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 1 AND n >= 'c' ORDER BY ts DESC, id LIMIT 5 OFFSET 7"#,
+            r#"373,579; 178,576; 454,571; 259,568; 64,565"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 1 AND n >= 'c' ORDER BY ts, n DESC LIMIT 3"#,
+            r#"325,5; 49,10; 244,13"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 1 AND n >= 'c' ORDER BY ts, n DESC LIMIT 5 OFFSET 7"#,
+            r#"82,29; 277,32; 472,35; 1,37; 196,40"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 1 AND n >= 'c' ORDER BY n, id LIMIT 3"#,
+            r#"160,511; 238,392; 316,273"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 1 AND n >= 'c' ORDER BY n, id LIMIT 5 OFFSET 7"#,
+            r#"82,29; 175,465; 19,102; 253,346; 331,227"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 1 AND n >= 'c' ORDER BY k, id LIMIT 3"#,
+            r#"1,37; 4,148; 7,259"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 1 AND n >= 'c' ORDER BY k, id LIMIT 5 OFFSET 7"#,
+            r#"22,213; 25,324; 28,435; 31,546; 34,56"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k > 0 ORDER BY id LIMIT 3"#,
+            r#"1,37; 2,74; 4,148"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k > 0 ORDER BY id LIMIT 5 OFFSET 7"#,
+            r#"11,407; 13,481; 14,518; 16,592; 17,28"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k > 0 ORDER BY id DESC LIMIT 3"#,
+            r#"599,527; 598,490; 596,416"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k > 0 ORDER BY id DESC LIMIT 5 OFFSET 7"#,
+            r#"589,157; 587,83; 586,46; 584,573; 583,536"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k > 0 ORDER BY ts LIMIT 3"#,
+            r#"65,1; 130,2; 260,4"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k > 0 ORDER BY ts LIMIT 5 OFFSET 7"#,
+            r#"179,12; 244,13; 374,15; 439,16; 569,18"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k > 0 ORDER BY ts DESC LIMIT 3"#,
+            r#"536,600; 406,598; 341,597"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k > 0 ORDER BY ts DESC LIMIT 5 OFFSET 7"#,
+            r#"422,589; 292,587; 227,586; 97,584; 32,583"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k > 0 ORDER BY ts DESC, id LIMIT 3"#,
+            r#"536,600; 406,598; 341,597"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k > 0 ORDER BY ts DESC, id LIMIT 5 OFFSET 7"#,
+            r#"422,589; 292,587; 227,586; 97,584; 32,583"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k > 0 ORDER BY ts, n DESC LIMIT 3"#,
+            r#"65,1; 130,2; 260,4"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k > 0 ORDER BY ts, n DESC LIMIT 5 OFFSET 7"#,
+            r#"179,12; 244,13; 374,15; 439,16; 569,18"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k > 0 ORDER BY n, id LIMIT 3"#,
+            r#"104,242; 130,2; 182,123"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k > 0 ORDER BY n, id LIMIT 5 OFFSET 7"#,
+            r#"338,486; 364,246; 416,367; 442,127; 494,248"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k > 0 ORDER BY k, id LIMIT 3"#,
+            r#"1,37; 4,148; 7,259"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k > 0 ORDER BY k, id LIMIT 5 OFFSET 7"#,
+            r#"22,213; 25,324; 28,435; 31,546; 34,56"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n < 'c' ORDER BY id LIMIT 3"#,
+            r#"15,555; 26,361; 41,315"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n < 'c' ORDER BY id LIMIT 5 OFFSET 7"#,
+            r#"104,242; 119,196; 130,2; 145,557; 156,363"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n < 'c' ORDER BY id DESC LIMIT 3"#,
+            r#"598,490; 587,83; 572,129"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n < 'c' ORDER BY id DESC LIMIT 5 OFFSET 7"#,
+            r#"509,202; 494,248; 483,442; 468,488; 457,81"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n < 'c' ORDER BY ts LIMIT 3"#,
+            r#"130,2; 260,4; 390,6"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n < 'c' ORDER BY ts LIMIT 5 OFFSET 7"#,
+            r#"457,81; 587,83; 52,121; 182,123; 312,125"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n < 'c' ORDER BY ts DESC LIMIT 3"#,
+            r#"535,563; 405,561; 275,559"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n < 'c' ORDER BY ts DESC LIMIT 5 OFFSET 7"#,
+            r#"338,486; 208,484; 78,482; 483,442; 353,440"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n < 'c' ORDER BY ts DESC, id LIMIT 3"#,
+            r#"535,563; 405,561; 275,559"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n < 'c' ORDER BY ts DESC, id LIMIT 5 OFFSET 7"#,
+            r#"338,486; 208,484; 78,482; 483,442; 353,440"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n < 'c' ORDER BY ts, n DESC LIMIT 3"#,
+            r#"130,2; 260,4; 390,6"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n < 'c' ORDER BY ts, n DESC LIMIT 5 OFFSET 7"#,
+            r#"457,81; 587,83; 52,121; 182,123; 312,125"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n < 'c' ORDER BY n, id LIMIT 3"#,
+            r#"104,242; 130,2; 156,363"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n < 'c' ORDER BY n, id LIMIT 5 OFFSET 7"#,
+            r#"260,4; 286,365; 312,125; 338,486; 364,246"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n < 'c' ORDER BY k, id LIMIT 3"#,
+            r#"15,555; 78,482; 93,436"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n < 'c' ORDER BY k, id LIMIT 5 OFFSET 7"#,
+            r#"312,125; 327,79; 390,6; 405,561; 468,488"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n >= 'x' ORDER BY id LIMIT 3"#,
+            r#"7,259; 11,407; 22,213"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n >= 'x' ORDER BY id LIMIT 5 OFFSET 7"#,
+            r#"63,528; 74,334; 85,140; 89,288; 100,94"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n >= 'x' ORDER BY id DESC LIMIT 3"#,
+            r#"594,342; 583,536; 579,388"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n >= 'x' ORDER BY id DESC LIMIT 5 OFFSET 7"#,
+            r#"531,415; 527,267; 516,461; 505,54; 501,507"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n >= 'x' ORDER BY ts LIMIT 3"#,
+            r#"33,19; 163,21; 293,23"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n >= 'x' ORDER BY ts LIMIT 5 OFFSET 7"#,
+            r#"375,52; 505,54; 100,94; 230,96; 360,98"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n >= 'x' ORDER BY ts DESC LIMIT 3"#,
+            r#"568,582; 438,580; 308,578"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n >= 'x' ORDER BY ts DESC LIMIT 5 OFFSET 7"#,
+            r#"323,532; 193,530; 63,528; 501,507; 371,505"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n >= 'x' ORDER BY ts DESC, id LIMIT 3"#,
+            r#"568,582; 438,580; 308,578"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n >= 'x' ORDER BY ts DESC, id LIMIT 5 OFFSET 7"#,
+            r#"323,532; 193,530; 63,528; 501,507; 371,505"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n >= 'x' ORDER BY ts, n DESC LIMIT 3"#,
+            r#"33,19; 163,21; 293,23"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n >= 'x' ORDER BY ts, n DESC LIMIT 5 OFFSET 7"#,
+            r#"375,52; 505,54; 100,94; 230,96; 360,98"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n >= 'x' ORDER BY n, id LIMIT 3"#,
+            r#"111,501; 137,261; 163,21"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n >= 'x' ORDER BY n, id LIMIT 5 OFFSET 7"#,
+            r#"293,23; 319,384; 33,19; 345,144; 371,505"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n >= 'x' ORDER BY k, id LIMIT 3"#,
+            r#"33,19; 48,574; 63,528"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE n >= 'x' ORDER BY k, id LIMIT 5 OFFSET 7"#,
+            r#"204,336; 219,290; 267,263; 282,217; 297,171"#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 9 ORDER BY id LIMIT 3"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 9 ORDER BY id LIMIT 5 OFFSET 7"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 9 ORDER BY id DESC LIMIT 3"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 9 ORDER BY id DESC LIMIT 5 OFFSET 7"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 9 ORDER BY ts LIMIT 3"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 9 ORDER BY ts LIMIT 5 OFFSET 7"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 9 ORDER BY ts DESC LIMIT 3"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 9 ORDER BY ts DESC LIMIT 5 OFFSET 7"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 9 ORDER BY ts DESC, id LIMIT 3"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 9 ORDER BY ts DESC, id LIMIT 5 OFFSET 7"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 9 ORDER BY ts, n DESC LIMIT 3"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 9 ORDER BY ts, n DESC LIMIT 5 OFFSET 7"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 9 ORDER BY n, id LIMIT 3"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 9 ORDER BY n, id LIMIT 5 OFFSET 7"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 9 ORDER BY k, id LIMIT 3"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT id, ts FROM w WHERE k = 9 ORDER BY k, id LIMIT 5 OFFSET 7"#,
+            r#""#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
 /// Steps charged by `sql` on a database of 2,000 users and 6,000 posts.
 fn steps_for(sql: &str) -> u64 {
     let meter = Arc::new(BudgetMeter::new(ResourceLimits::default()));

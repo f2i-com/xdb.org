@@ -5948,3 +5948,44 @@ fn audit5_batch4_dml_triggers_savepoints_and_seed_json() {
         &[vec![i(1), i(1)], vec![i(2), i(2)]],
     );
 }
+
+/// Queries that need few rows must not read the whole table.
+#[test]
+fn prefix_searches_and_first_rows_of_wide_lookups_take_few_steps() {
+    let mut conn = SqliteConnection::open_in_memory(ConnectionOptions::default()).unwrap();
+    conn.execute(
+        "CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE, code TEXT, ts INT);
+         WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 5000)
+         INSERT INTO p SELECT i, char(97 + i % 26) || i, 'C-' || i, i * 37 % 5003 FROM s;
+         CREATE INDEX p_name ON p(name);
+         CREATE INDEX p_code ON p(code);
+         CREATE INDEX p_ts ON p(ts);",
+    )
+    .unwrap();
+    let bytes = conn.to_bytes();
+    for sql in [
+        "SELECT * FROM p WHERE name LIKE 'B10%'",
+        "SELECT * FROM p WHERE name LIKE 'zz%' ORDER BY ts LIMIT 5",
+        "SELECT * FROM p WHERE code GLOB 'C-123*'",
+        "SELECT * FROM p WHERE name >= 'c' ORDER BY ts LIMIT 5",
+        "SELECT * FROM p WHERE name >= 'c' ORDER BY id DESC LIMIT 5",
+        "SELECT *, id AS n FROM p WHERE name LIKE 'a%' ORDER BY n LIMIT 5",
+    ] {
+        let tight = SqliteConnection::open_from_bytes(
+            &bytes,
+            None,
+            None,
+            ConnectionOptions {
+                meter: Some(Arc::new(BudgetMeter::new(ResourceLimits {
+                    max_steps: Some(4000),
+                    ..ResourceLimits::default()
+                }))),
+                ..ConnectionOptions::default()
+            },
+        )
+        .unwrap();
+        let found = tight.query(sql).map(|r| r.rows.len());
+        let all = conn.query(sql).unwrap().rows.len();
+        assert_eq!(found.ok(), Some(all), "{sql}");
+    }
+}

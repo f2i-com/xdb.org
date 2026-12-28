@@ -349,9 +349,25 @@ fn order_inside(
     let Expr::Column(c) = term else {
         return None;
     };
+    // The first result of that name counts, and it may be one of the `*`.
+    let mut of_star = false;
+    for rc in &outer.columns {
+        match rc {
+            ResultColumn::Star(s) if s.exclude.is_some() || s.replace.is_some() => return None,
+            ResultColumn::Star(_) => {
+                of_star = outputs.iter().any(|o| o.name.eq_ignore_ascii_case(&c.column.name));
+                break;
+            }
+            ResultColumn::Expr(re) => {
+                if re.alias.as_ref().is_some_and(|a| a.name.eq_ignore_ascii_case(&c.column.name)) {
+                    break;
+                }
+            }
+        }
+    }
     let renamed = match &c.table {
-        None => aliased(outer, &c.column.name),
-        Some(_) => None,
+        None if !of_star => aliased(outer, &c.column.name),
+        _ => None,
     };
     let c = match &renamed {
         Some(Expr::Column(c)) => c,

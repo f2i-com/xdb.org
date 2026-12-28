@@ -13,12 +13,17 @@ use super::{
 };
 use crate::catalog::{IndexMeta, ScannedRow, TableMeta};
 use crate::eval::CachedSelect;
-use xdb_parser::ColumnRef;
+use crate::functions::like::{prefix_bounds, GLOB_INFO, LIKE_CASE_SENSITIVE_INFO, LIKE_INFO};
+use crate::utf8::value_byte_len;
+use xdb_core::TextEncoding;
+use xdb_parser::{ColumnRef, LikeOperator};
 
 /// Below this many (estimated) rows a full scan beats a list of index seeks.
 const MIN_ROWS_FOR_SEEK_LIST: u64 = 64;
 /// Rough cost of one B-tree seek, measured in rows of a full scan.
 const SEEK_COST_ROWS: u64 = 4;
+/// Rough cost of finding a row in an index and then reading it from the table, in the same unit.
+pub(super) const LOOKUP_COST_ROWS: u64 = 3;
 /// Longest seek list used when the catalog cannot estimate the table size.
 const MAX_SEEKS_WITHOUT_ESTIMATE: usize = 256;
 
@@ -49,6 +54,7 @@ pub(super) struct SeekTarget<'x> {
     pub estimated_rows: Option<u64>,
 }
 
+#[derive(Clone)]
 struct SeekVal<'q> {
     expr: &'q Expr,
     value: SqlValue,
@@ -59,6 +65,7 @@ struct SeekVal<'q> {
     null_too: bool,
 }
 
+#[derive(Clone)]
 enum TermKind<'q> {
     Eq(SeekVal<'q>),
     /// Comparison normalized to `column op value`.
@@ -66,6 +73,7 @@ enum TermKind<'q> {
     In(Vec<SqlValue>),
 }
 
+#[derive(Clone)]
 struct Term<'q> {
     col: SeekCol,
     kind: TermKind<'q>,
@@ -1011,7 +1019,11 @@ impl QueryExec<'_> {
                 }
             }
         }
-        if let Some(h) = target.index_eq_hint(&terms, env) {
+        let prefixes = self.prefix_terms(target, conjs, outer_scopes, env);
+        let with_prefixes = |hint: &dyn Fn(&[Term<'_>]) -> Option<TableScanHint>| {
+            self.hint_with_prefixes(target, &terms, &prefixes, hint)
+        };
+        if let Some(h) = with_prefixes(&|terms| target.index_eq_hint(terms, env)) {
             return h;
         }
         for t in &terms {
@@ -1029,8 +1041,146 @@ impl QueryExec<'_> {
         }
         target
             .rowid_range_hint(&terms)
-            .or_else(|| target.index_range_hint(&terms, env))
+            .or_else(|| with_prefixes(&|terms| target.index_range_hint(terms, env)))
             .unwrap_or(TableScanHint::FullScan)
+    }
+
+    /// The hint for `terms`, or for them and `prefixes` if that finds fewer rows.
+    fn hint_with_prefixes<'q>(
+        &self,
+        target: &SeekTarget<'_>,
+        terms: &[Term<'q>],
+        prefixes: &[Term<'q>],
+        hint: &dyn Fn(&[Term<'_>]) -> Option<TableScanHint>,
+    ) -> Option<TableScanHint> {
+        let plain = hint(terms);
+        if prefixes.is_empty() {
+            return plain;
+        }
+        let narrowed = hint(&[terms, prefixes].concat());
+        // Patterns match blobs too, which come after all text.
+        let (low, high) = (Bound::Included(SqlValue::Blob(Box::new([]))), Bound::Unbounded);
+        let blobs = match &narrowed {
+            Some(TableScanHint::IndexRange { index_name, .. }) => TableScanHint::IndexRange {
+                index_name: index_name.clone(),
+                low,
+                high,
+            },
+            Some(TableScanHint::IndexEqRange {
+                index_name, values, ..
+            }) => TableScanHint::IndexEqRange {
+                index_name: index_name.clone(),
+                values: values.clone(),
+                low,
+                high,
+            },
+            _ => return plain,
+        };
+        let count = |hint: &TableScanHint| {
+            let (name, meter) = (&target.tmeta.name, self.options.meter.as_deref());
+            self.catalog.count_hinted_rows(None, name, hint, meter).ok()?
+        };
+        if count(&blobs) != Some(0) {
+            return plain;
+        }
+        if plain.is_none() {
+            let is_most = |n: u64| {
+                let all = target.estimated_rows.unwrap_or(0);
+                n.saturating_mul(LOOKUP_COST_ROWS) > all.max(MIN_ROWS_FOR_SEEK_LIST)
+            };
+            if narrowed.as_ref().and_then(count).is_none_or(is_most) {
+                return None;
+            }
+        }
+        narrowed
+    }
+
+    /// The range of the text that `column LIKE 'abc%'` can match, for every collation that an index
+    /// on the column may have.
+    fn prefix_terms<'q>(
+        &self,
+        target: &SeekTarget<'_>,
+        conjs: &[TaggedConj<'q>],
+        outer_scopes: &[EvalScope<'_>],
+        env: &EvalEnv<'_>,
+    ) -> Vec<Term<'q>> {
+        let mut terms = Vec::new();
+        if env.fn_ctx.encoding != TextEncoding::Utf8 {
+            return terms;
+        }
+        for (i, &(conj, tag)) in conjs.iter().enumerate() {
+            let Expr::Like {
+                op: op @ (LikeOperator::Like | LikeOperator::Glob),
+                not: false,
+                left,
+                right,
+                escape,
+                ilike,
+                ..
+            } = conj
+            else {
+                continue;
+            };
+            let col = match left.as_ref() {
+                Expr::Column(c) => (target.col)(c, tag),
+                _ => None,
+            };
+            let Some(col @ SeekCol::Column(cid)) = col else {
+                continue;
+            };
+            let is_key = |ix: &IndexMeta| ix.key_columns.contains(&Some(cid));
+            if target.affinity(col) != Affinity::Text || !target.indexes().any(is_key) {
+                continue;
+            }
+            let info = match op {
+                LikeOperator::Glob if escape.is_some() => continue,
+                LikeOperator::Glob => GLOB_INFO,
+                _ if *ilike || !self.options.case_sensitive_like => LIKE_INFO,
+                _ => LIKE_CASE_SENSITIVE_INFO,
+            };
+            let constant = |e: &Expr| {
+                let is_fixed = expr_is_seek_const(e, self.options, &|c| (target.outer)(c, tag));
+                is_fixed.then(|| eval_expr(e, outer_scopes, env).ok()).flatten()
+            };
+            let Some(pattern) = constant(right) else {
+                continue;
+            };
+            let escape = match escape.as_deref().map(constant) {
+                Some(None) => continue,
+                Some(escape) => escape,
+                None => None,
+            };
+            if value_byte_len(&pattern) > env.fn_ctx.limits.max_like_pattern_length {
+                continue;
+            }
+            let is_builtin = |name: &&str| {
+                let found = self.options.collations.find(name);
+                matches!(found, Some(Collation::Builtin { .. }))
+            };
+            for collation in ["NOCASE", "BINARY"].into_iter().filter(is_builtin) {
+                let no_case = collation == "NOCASE";
+                let Some((low, high)) = prefix_bounds(&pattern, escape.as_ref(), info, no_case)
+                else {
+                    continue;
+                };
+                for (op, value) in [(BinaryOp::Ge, low), (BinaryOp::Lt, high)] {
+                    let value = SeekVal {
+                        expr: right,
+                        value,
+                        aff: None,
+                        coll: ExprCollation::explicit(collation.to_string()),
+                        col_on_left: true,
+                        null_too: false,
+                    };
+                    terms.push(Term {
+                        col,
+                        kind: TermKind::Range(op, value),
+                        conj: i,
+                    });
+                }
+            }
+        }
+        terms
     }
 
     /// Comparisons of a column with a scan-constant value. Returns `None` if one of them can

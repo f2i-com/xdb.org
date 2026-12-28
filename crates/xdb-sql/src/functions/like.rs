@@ -457,22 +457,63 @@ impl LikePattern {
     }
 }
 
+/// The character of an `ESCAPE` clause, if there is one; `None` if it is not a single character.
+fn escape_char(escape: Option<&SqlValue>) -> Option<Option<char>> {
+    let Some(escape) = escape else {
+        return Some(None);
+    };
+    let bytes = text_bytes_of(escape)?;
+    let mut chars = std::str::from_utf8(&bytes).ok()?.chars();
+    let c = chars.next().filter(|c| *c != '\0')?;
+    chars.next().is_none().then_some(Some(c))
+}
+
+/// Bounds `low <= text < high` of all text that can match a pattern like `abc%`, in the order of
+/// `NOCASE` or else of `BINARY`. `None` if the pattern does not start with literal text.
+pub(crate) fn prefix_bounds(
+    pattern: &SqlValue,
+    escape: Option<&SqlValue>,
+    info: CompareInfo,
+    sorts_no_case: bool,
+) -> Option<(SqlValue, SqlValue)> {
+    let bytes = pattern.as_text_bytes()?;
+    let pattern = std::str::from_utf8(&bytes[..c_str_len(bytes)]).ok()?;
+    let escape = escape_char(escape)?;
+    let mut low = String::new();
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        let code = u32::from(c);
+        let literal = if Some(c) == escape {
+            chars.next()
+        } else {
+            Some(c).filter(|_| ![info.match_all, info.match_one, info.match_set].contains(&code))
+        };
+        let ends = |c: &char| {
+            // Bytes that are no valid text match it as well.
+            *c == '\u{fffd}'
+                || (info.no_case && !sorts_no_case && c.is_ascii_alphabetic())
+        };
+        let Some(c) = literal.filter(|c| !ends(c)) else {
+            break;
+        };
+        low.push(if sorts_no_case { c.to_ascii_lowercase() } else { c });
+    }
+    let mut high = low.clone();
+    let next = loop {
+        let last = u32::from(high.pop()?);
+        if let Some(c) = (last + 1..=u32::from(char::MAX)).find_map(char::from_u32) {
+            break c;
+        }
+    };
+    high.push(next);
+    Some((SqlValue::from(low), SqlValue::from(high)))
+}
+
 impl Texts {
     fn of(pattern: &SqlValue, escape: Option<&SqlValue>, info: CompareInfo) -> Option<Self> {
         let bytes = text_bytes_of(pattern)?;
         let pattern = std::str::from_utf8(&bytes[..c_str_len(&bytes)]).ok()?;
-        let escape = match escape {
-            None => None,
-            Some(e) => {
-                let bytes = text_bytes_of(e)?;
-                let mut chars = std::str::from_utf8(&bytes).ok()?.chars();
-                let c = chars.next().filter(|c| *c != '\0')?;
-                if chars.next().is_some() {
-                    return None;
-                }
-                Some(c)
-            }
-        };
+        let escape = escape_char(escape)?;
         let mut parts = vec![Vec::new()];
         let mut chars = pattern.chars();
         while let Some(c) = chars.next() {
@@ -487,8 +528,8 @@ impl Texts {
             } else {
                 c
             };
-            // These three count as equal.
-            if matches!(literal, '\u{fffd}'..='\u{ffff}') {
+            // Bytes that are no valid text match it as well.
+            if literal == '\u{fffd}' {
                 return None;
             }
             let part = parts.last_mut()?;
