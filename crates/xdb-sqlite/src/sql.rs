@@ -32,6 +32,7 @@ use crate::database::{FastPeekVal, RowCursor, SqliteDatabase, TableReader};
 use crate::errors::{SqliteError, SqliteResult};
 use crate::index_rows::{IndexedRows, StoredRow};
 use crate::lookup::IndexLookup;
+use crate::ordered_scan::rowid_span;
 use crate::schema::catalog::GeneratedKind;
 use crate::schema::{ColumnHiddenKind, SchemaObject, TableInfo};
 
@@ -297,60 +298,33 @@ impl<'a> SqliteSqlCatalog<'a> {
                 return Ok(());
             }
             TableScanHint::RowidRange { low, high } if has_rowid => {
-                let lo_opt: Option<Option<i64>> = match low {
-                    Bound::Unbounded => Some(None),
-                    Bound::Included(v) => bound_to_int(v).map(Some),
-                    Bound::Excluded(v) => match bound_to_int(v) {
-                        Some(i) => match i.checked_add(1) {
-                            Some(n) => Some(Some(n)),
-                            None => return Ok(()),
-                        },
-                        None => None,
-                    },
-                };
-                let hi_opt: Option<Option<i64>> = match high {
-                    Bound::Unbounded => Some(None),
-                    Bound::Included(v) => bound_to_int(v).map(Some),
-                    Bound::Excluded(v) => match bound_to_int(v) {
-                        Some(i) => match i.checked_sub(1) {
-                            Some(n) => Some(Some(n)),
-                            None => return Ok(()),
-                        },
-                        None => None,
-                    },
-                };
-                if let (Some(lo_i64), Some(hi_i64)) = (lo_opt, hi_opt) {
-                    if let (Some(lo), Some(hi)) = (lo_i64, hi_i64) {
-                        if lo > hi {
-                            return Ok(());
-                        }
-                        if lo == hi {
-                            if let Some(m) = meter {
-                                m.charge_steps(1)?;
-                            }
-                            let mut rcur =
-                                reader.cursor_cids(&stored_cids).map_err(map_sqlite_err)?;
-                            if rcur.seek(lo).map_err(map_sqlite_err)? == SeekResult::Exact {
-                                rcur.decode_into_sparse_buf(&mut buf, &stored_cids)
-                                    .map_err(map_sqlite_err)?;
-                                let _ = visit(Some(lo), &buf)?;
-                            }
-                            return Ok(());
-                        }
-                    }
-                    let mut rcur = reader.cursor_cids(&stored_cids).map_err(map_sqlite_err)?;
-                    rcur.visit_sparse_range(
-                        &mut buf,
-                        &stored_cids,
-                        lo_i64,
-                        hi_i64,
-                        meter,
-                        map_sqlite_err,
-                        SqlError::ResourceLimit,
-                        |rowid, row| visit(rowid, row),
-                    )?;
+                let (lo, hi) = rowid_span(low, high);
+                if lo > hi {
                     return Ok(());
                 }
+                let mut rcur = reader.cursor_cids(&stored_cids).map_err(map_sqlite_err)?;
+                if lo == hi {
+                    if let Some(m) = meter {
+                        m.charge_steps(1)?;
+                    }
+                    if rcur.seek(lo).map_err(map_sqlite_err)? == SeekResult::Exact {
+                        rcur.decode_into_sparse_buf(&mut buf, &stored_cids)
+                            .map_err(map_sqlite_err)?;
+                        let _ = visit(Some(lo), &buf)?;
+                    }
+                    return Ok(());
+                }
+                rcur.visit_sparse_range(
+                    &mut buf,
+                    &stored_cids,
+                    (lo != i64::MIN).then_some(lo),
+                    (hi != i64::MAX).then_some(hi),
+                    meter,
+                    map_sqlite_err,
+                    SqlError::ResourceLimit,
+                    |rowid, row| visit(rowid, row),
+                )?;
+                return Ok(());
             }
             TableScanHint::IndexRange {
                 index_name,
@@ -449,11 +423,7 @@ impl<'a> SqliteSqlCatalog<'a> {
                 }
             }
             TableScanHint::RowidRange { low, high } if has_rowid => {
-                if let Some(rows) =
-                    self.try_rowid_range_scan(reader, low, high, stored_cids, shape, meter)?
-                {
-                    return Ok(rows);
-                }
+                return self.rowid_range_scan(reader, low, high, stored_cids, shape, meter);
             }
             TableScanHint::RowidIn { values } if has_rowid => {
                 return self.try_rowid_in_scan(reader, values, stored_cids, shape, meter);
@@ -928,7 +898,7 @@ impl<'a> SqliteSqlCatalog<'a> {
         Ok(rows)
     }
 
-    fn try_rowid_range_scan(
+    fn rowid_range_scan(
         &self,
         reader: &TableReader,
         low: &Bound,
@@ -936,61 +906,27 @@ impl<'a> SqliteSqlCatalog<'a> {
         scan_opts: &[usize],
         shape: RowShape<'_>,
         meter: Option<&dyn Meter>,
-    ) -> SqlResult<Option<RawRowList>> {
-        // Parse integer lower/upper rowid bounds safely; on non-integer or exotic bounds,
-        // return Ok(None) to fall back to full scan (WHERE will still evaluate exact SQLite semantics).
-        let lo_i64: Option<i64> = match low {
-            Bound::Unbounded => None,
-            Bound::Included(v) => match bound_to_int(v) {
-                Some(i) => Some(i),
-                None => return Ok(None),
-            },
-            Bound::Excluded(v) => match bound_to_int(v) {
-                Some(i) => match i.checked_add(1) {
-                    Some(n) => Some(n),
-                    None => return Ok(Some(Vec::new())),
-                },
-                None => return Ok(None),
-            },
-        };
-        let hi_i64: Option<i64> = match high {
-            Bound::Unbounded => None,
-            Bound::Included(v) => match bound_to_int(v) {
-                Some(i) => Some(i),
-                None => return Ok(None),
-            },
-            Bound::Excluded(v) => match bound_to_int(v) {
-                Some(i) => match i.checked_sub(1) {
-                    Some(n) => Some(n),
-                    None => return Ok(Some(Vec::new())),
-                },
-                None => return Ok(None),
-            },
-        };
-
-        if let (Some(lo), Some(hi)) = (lo_i64, hi_i64) {
-            if lo > hi {
-                return Ok(Some(Vec::new()));
-            }
-            if lo == hi {
-                if let Some(m) = meter {
-                    m.charge_steps(1)?;
-                }
-                let mut rcur = reader.cursor_cids(scan_opts).map_err(map_sqlite_err)?;
-                return if rcur.seek(lo).map_err(map_sqlite_err)? == SeekResult::Exact {
-                    let vals = Self::decode_cursor_row(&mut rcur, shape)?;
-                    Ok(Some(vec![ScannedRow {
-                        rowid: Some(lo),
-                        values: vals,
-                    }]))
-                } else {
-                    Ok(Some(Vec::new()))
-                };
-            }
+    ) -> SqlResult<RawRowList> {
+        let (lo, hi) = rowid_span(low, high);
+        if lo > hi {
+            return Ok(Vec::new());
         }
-
-        let cur = reader.cursor_cids(scan_opts).map_err(map_sqlite_err)?;
-        Self::collect_range(cur, shape, lo_i64, hi_i64, usize::MAX, meter).map(Some)
+        let mut cur = reader.cursor_cids(scan_opts).map_err(map_sqlite_err)?;
+        if lo == hi {
+            if let Some(m) = meter {
+                m.charge_steps(1)?;
+            }
+            if cur.seek(lo).map_err(map_sqlite_err)? != SeekResult::Exact {
+                return Ok(Vec::new());
+            }
+            return Ok(vec![ScannedRow {
+                rowid: Some(lo),
+                values: Self::decode_cursor_row(&mut cur, shape)?,
+            }]);
+        }
+        let lo = (lo != i64::MIN).then_some(lo);
+        let hi = (hi != i64::MAX).then_some(hi);
+        Self::collect_range(cur, shape, lo, hi, usize::MAX, meter)
     }
 
     fn try_index_eq_scan(
@@ -2778,29 +2714,6 @@ fn collect_col_deps(expr: &Expr, table: &TableInfo, out: &mut Vec<usize>) {
     }
     for child in expr_children(expr) {
         collect_col_deps(child, table, out);
-    }
-}
-
-pub(crate) fn bound_to_int(v: &SqlValue) -> Option<i64> {
-    match v {
-        SqlValue::Int(i) => Some(*i),
-        SqlValue::Real(r) => {
-            let iv = xdb_core::value::real_to_i64(*r);
-            if xdb_core::value::real_same_as_int(*r, iv) {
-                Some(iv)
-            } else {
-                None
-            }
-        }
-        SqlValue::Text(b) => {
-            let parsed = xdb_core::value::atoi64(b);
-            if parsed.rc == 0 {
-                Some(parsed.value)
-            } else {
-                None
-            }
-        }
-        _ => None,
     }
 }
 

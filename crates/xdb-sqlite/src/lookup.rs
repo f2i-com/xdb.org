@@ -240,6 +240,32 @@ impl PreparedLookup for IndexLookup {
         }
         Ok(())
     }
+
+    fn count(
+        &mut self,
+        hint: &TableScanHint,
+        meter: Option<&dyn Meter>,
+    ) -> SqlResult<Option<u64>> {
+        let (false, Some((_, key))) = (self.backward, index_key(hint)) else {
+            return Ok(None);
+        };
+        let (found, has_end) = self.start(key).map_err(map_sqlite_err)?;
+        if key.1.is_none() {
+            self.to.default_rc = -1;
+        }
+        let mut count = 0;
+        if found {
+            let end = &mut self.to;
+            count = self
+                .entries
+                .count_while(|entry| Ok(!has_end || entry.compare(end)? < 0))
+                .map_err(map_sqlite_err)?;
+        }
+        if let Some(m) = meter {
+            m.charge_steps(1 + count / 64)?;
+        }
+        Ok(Some(count))
+    }
 }
 
 /// The rows with rowids in a range.
@@ -260,9 +286,7 @@ impl PreparedLookup for RowidLookup {
         let TableScanHint::RowidRange { low, high } = hint else {
             return Err(map_sqlite_err(SqliteError::misuse("not a rowid lookup")));
         };
-        // A bound that is not an integer is left to the caller.
-        let (low, _) = rowid_span(low, &Bound::Unbounded).unwrap_or((i64::MIN, 0));
-        let (_, high) = rowid_span(&Bound::Unbounded, high).unwrap_or((0, i64::MAX));
+        let (low, high) = rowid_span(low, high);
         if low > high {
             return Ok(());
         }

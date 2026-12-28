@@ -272,6 +272,20 @@ fn is_same(a: &SqlValue, b: &SqlValue) -> bool {
         && mem_compare(a, b, None) == Ordering::Equal
 }
 
+/// A condition on a row that may use columns of the enclosing queries.
+pub(super) type Condition<'x> = Option<CompiledRowPred<'static, 'x>>;
+
+/// `a AND b AND ...`
+pub(super) fn all_of<'e>(mut parts: impl Iterator<Item = &'e Expr>) -> Option<Expr> {
+    let first = parts.next()?.clone();
+    Some(parts.fold(first, |left, right| Expr::Binary {
+        span: left.span(),
+        op: BinaryOp::And,
+        left: Box::new(left),
+        right: Box::new(right.clone()),
+    }))
+}
+
 /// Where the rows come from.
 enum Rows<'x> {
     Table(Box<TableRows<'x>>),
@@ -285,7 +299,8 @@ struct TableRows<'x> {
     tmeta: Arc<TableMeta>,
     condition: Expr,
     needed: Vec<usize>,
-    filter: CompiledRowPred<'static, 'x>,
+    /// What the rows still have to pass.
+    filter: Condition<'x>,
     access: Access<'x>,
 }
 
@@ -643,6 +658,14 @@ impl<'a> QueryExec<'a> {
             return Ok(None);
         };
 
+        let fixed = self.fixed_seek(schema, &tmeta, &alias, condition, outer_scopes, &env);
+        // What a lookup does not ensure.
+        let mut parts = Vec::new();
+        collect_and_conjuncts(condition, &mut parts);
+        let covered = fixed.as_ref().map_or(&[][..], |f| &f.covered);
+        let parts = parts.into_iter().enumerate();
+        let rest = all_of(parts.filter(|(i, _)| !covered.contains(i)).map(|(_, e)| e));
+
         // Every name has to be a column, of the table or of an enclosing query.
         let mut needed = Vec::new();
         let terms = stmt.order_by.as_deref().unwrap_or(&[]);
@@ -666,7 +689,7 @@ impl<'a> QueryExec<'a> {
         }
         let mut outer: Vec<OuterColumn> = Vec::new();
         let mut all_known = true;
-        let mut note = |e: &Expr| {
+        let mut note = |e: &Expr, needed: &mut Vec<usize>| {
             rewrite_columns(&mut e.clone(), &mut |c| {
                 if let Some(i) = find_column(c, &columns, &[], &[]) {
                     if !needed.contains(&i) {
@@ -688,25 +711,22 @@ impl<'a> QueryExec<'a> {
                 Ok(None)
             })
         };
-        note(condition)?;
+        let mut needed_to_scan = Vec::new();
+        note(condition, &mut needed_to_scan)?;
+        if let Some(rest) = &rest {
+            note(rest, &mut needed)?;
+        }
         if let (Answer::First(_) | Answer::Aggregates(_), [ResultColumn::Expr(re)]) =
             (&answer, core.columns.as_slice())
         {
-            note(&re.expr)?;
+            note(&re.expr, &mut needed)?;
         }
         if !all_known {
             return Ok(None);
         }
         needed.sort_unstable();
 
-        let Some(filter) =
-            CompiledRowPred::try_compile_correlated(condition, &columns, outer_scopes, &env)?
-        else {
-            return Ok(None);
-        };
-        let seek = self
-            .fixed_seek(schema, &tmeta, &alias, condition, outer_scopes, &env)
-            .and_then(|fixed| self.seek_of(fixed, outer_scopes, &env));
+        let seek = fixed.and_then(|fixed| self.seek_of(fixed, outer_scopes, &env));
         let access = match seek {
             Some(mut seek) => {
                 // The same index as without a probe, so that rows with equal keys come in the
@@ -772,9 +792,28 @@ impl<'a> QueryExec<'a> {
             }
             None => Access::Plan,
         };
-        if order.is_some() && !matches!(access, Access::Lookup(..)) {
-            return Ok(None);
-        }
+        let filter = if matches!(access, Access::Lookup(..)) {
+            rest.as_ref()
+        } else {
+            if order.is_some() {
+                return Ok(None);
+            }
+            needed.extend(needed_to_scan);
+            needed.sort_unstable();
+            needed.dedup();
+            Some(condition)
+        };
+        let filter = match filter {
+            Some(e) => {
+                let compiled =
+                    CompiledRowPred::try_compile_correlated(e, &columns, outer_scopes, &env)?;
+                if compiled.is_none() {
+                    return Ok(None);
+                }
+                compiled
+            }
+            None => None,
+        };
         Ok(Some(Prepared {
             exec: self,
             env,
@@ -942,6 +981,38 @@ impl<'x> Prepared<'x, '_> {
         eval_expr(result, &scopes, &self.env)
     }
 
+    /// The number of rows that pass the condition. `None` if they have to be counted in another way.
+    fn count_rows(
+        &self,
+        outer_scopes: &[EvalScope<'_>],
+        rows: &mut Rows<'x>,
+    ) -> SqlResult<Option<u64>> {
+        match rows {
+            Rows::Table(t) => {
+                if let (Access::Lookup(lookup, seek), None) = (&mut t.access, &t.filter) {
+                    match seek.renew(outer_scopes, (&[], &[]), &self.env) {
+                        Ready::Yes => {}
+                        Ready::NoRows => return Ok(Some(0)),
+                        Ready::Failed => return Ok(None),
+                    }
+                    let counted = lookup.count(&seek.hint, self.exec.options.meter.as_deref())?;
+                    if counted.is_some() {
+                        return Ok(counted);
+                    }
+                }
+            }
+            Rows::Join(j) => {
+                return j.count(self.exec, &self.env, outer_scopes, &self.columns);
+            }
+        }
+        let mut n = 0;
+        let usable = self.for_each_row(outer_scopes, rows, false, &mut |_, _| {
+            n += 1;
+            Ok(true)
+        })?;
+        Ok(usable.then_some(n))
+    }
+
     /// Call `f` for the rows that pass the condition until it returns false. The result is false if
     /// this cannot be used for this outer row. `ordered`: it matters which rows come first.
     fn for_each_row(
@@ -973,11 +1044,15 @@ impl<'x> Prepared<'x, '_> {
                 Ready::Failed => return Ok(false),
             }
         }
-        filter.bind(outer_scopes);
+        if let Some(filter) = filter {
+            filter.bind(outer_scopes);
+        }
         let mut visit = |rowid: Option<i64>, row: &[SqlValue]| {
             self.exec.charge_steps(1)?;
-            if !filter.eval_correlated(row, outer_scopes, &self.env)? {
-                return Ok(true);
+            if let Some(filter) = filter {
+                if !filter.eval_correlated(row, outer_scopes, &self.env)? {
+                    return Ok(true);
+                }
             }
             f(rowid, row)
         };
@@ -1051,15 +1126,10 @@ impl Probe for Prepared<'_, '_> {
                 Ok(if usable { found } else { Probed::Unsuited })
             }
             Answer::CountRows => {
-                let mut n = 0;
-                let usable = self.for_each_row(outer_scopes, &mut rows, false, &mut |_, _| {
-                    n += 1;
-                    Ok(true)
-                })?;
-                Ok(match usable {
-                    true => Probed::Row(SqlValue::Int(n)),
-                    false => Probed::Unsuited,
-                })
+                let n = self.count_rows(outer_scopes, &mut rows)?;
+                Ok(n.map_or(Probed::Unsuited, |n| {
+                    Probed::Row(SqlValue::Int(i64::try_from(n).unwrap_or(i64::MAX)))
+                }))
             }
             Answer::Aggregates(aggregates) => {
                 let calls = &aggregates.calls;

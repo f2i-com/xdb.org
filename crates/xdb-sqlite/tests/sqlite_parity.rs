@@ -4837,6 +4837,269 @@ fn rowid_ranges_after_index_keys_match_sqlite() {
     check(&setup, &cases, None);
 }
 
+/// Bounds on the rowid that are fractions, out of range, text or blobs.
+#[test]
+fn rowid_bounds_that_are_no_integers_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE n(id INTEGER PRIMARY KEY, x)"#,
+        r#"INSERT INTO n VALUES (-9223372036854775808, 'min'), (-2, 'a'), (-1, 'b'), (0, 'c'), (1, 'd'), (2, 'e'), (3, 'f'), (9223372036854775807, 'max')"#,
+        r#"CREATE TABLE b(v)"#,
+        r#"INSERT INTO b VALUES (1.5), (-1.5), (2.0), ('2'), ('2.5'), ('x'), (x'32'), (NULL), (1e300), (-1e300), (9223372036854775807), (9223372036854775808.0), (-9223372036854775808.0), (-0.0)"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT id FROM n WHERE id < 1.5 ORDER BY id"#,
+            r#"-9223372036854775808; -2; -1; 0; 1"#,
+        ),
+        (
+            r#"SELECT id FROM n WHERE id <= 1.5 ORDER BY id"#,
+            r#"-9223372036854775808; -2; -1; 0; 1"#,
+        ),
+        (
+            r#"SELECT id FROM n WHERE id > 1.5 ORDER BY id"#,
+            r#"2; 3; 9223372036854775807"#,
+        ),
+        (
+            r#"SELECT id FROM n WHERE id >= 1.5 ORDER BY id"#,
+            r#"2; 3; 9223372036854775807"#,
+        ),
+        (
+            r#"SELECT id FROM n WHERE id < -1.5 ORDER BY id"#,
+            r#"-9223372036854775808; -2"#,
+        ),
+        (
+            r#"SELECT id FROM n WHERE id <= -1.5 ORDER BY id"#,
+            r#"-9223372036854775808; -2"#,
+        ),
+        (
+            r#"SELECT id FROM n WHERE id > -1.5 ORDER BY id"#,
+            r#"-1; 0; 1; 2; 3; 9223372036854775807"#,
+        ),
+        (
+            r#"SELECT id FROM n WHERE id >= -1.5 ORDER BY id"#,
+            r#"-1; 0; 1; 2; 3; 9223372036854775807"#,
+        ),
+        (
+            r#"SELECT id FROM n WHERE id < 2.0 ORDER BY id"#,
+            r#"-9223372036854775808; -2; -1; 0; 1"#,
+        ),
+        (
+            r#"SELECT id FROM n WHERE id <= 2.0 ORDER BY id"#,
+            r#"-9223372036854775808; -2; -1; 0; 1; 2"#,
+        ),
+        (
+            r#"SELECT id FROM n WHERE id > 2.0 ORDER BY id"#,
+            r#"3; 9223372036854775807"#,
+        ),
+        (
+            r#"SELECT id FROM n WHERE id >= 2.0 ORDER BY id"#,
+            r#"2; 3; 9223372036854775807"#,
+        ),
+        (
+            r#"SELECT id FROM n WHERE id < '2.5' ORDER BY id"#,
+            r#"-9223372036854775808; -2; -1; 0; 1; 2"#,
+        ),
+        (
+            r#"SELECT id FROM n WHERE id <= '2.5' ORDER BY id"#,
+            r#"-9223372036854775808; -2; -1; 0; 1; 2"#,
+        ),
+        (
+            r#"SELECT id FROM n WHERE id > '2.5' ORDER BY id"#,
+            r#"3; 9223372036854775807"#,
+        ),
+        (
+            r#"SELECT id FROM n WHERE id >= '2.5' ORDER BY id"#,
+            r#"3; 9223372036854775807"#,
+        ),
+        (
+            r#"SELECT id FROM n WHERE id < ' 2 ' ORDER BY id"#,
+            r#"-9223372036854775808; -2; -1; 0; 1"#,
+        ),
+        (
+            r#"SELECT id FROM n WHERE id <= ' 2 ' ORDER BY id"#,
+            r#"-9223372036854775808; -2; -1; 0; 1; 2"#,
+        ),
+        (
+            r#"SELECT id FROM n WHERE id > ' 2 ' ORDER BY id"#,
+            r#"3; 9223372036854775807"#,
+        ),
+        (
+            r#"SELECT id FROM n WHERE id >= ' 2 ' ORDER BY id"#,
+            r#"2; 3; 9223372036854775807"#,
+        ),
+        (
+            r#"SELECT id FROM n WHERE id < 'x' ORDER BY id"#,
+            r#"-9223372036854775808; -2; -1; 0; 1; 2; 3; 9223372036854775807"#,
+        ),
+        (
+            r#"SELECT id FROM n WHERE id <= 'x' ORDER BY id"#,
+            r#"-9223372036854775808; -2; -1; 0; 1; 2; 3; 9223372036854775807"#,
+        ),
+        (r#"SELECT id FROM n WHERE id > 'x' ORDER BY id"#, r#""#),
+        (r#"SELECT id FROM n WHERE id >= 'x' ORDER BY id"#, r#""#),
+        (
+            r#"SELECT id FROM n WHERE id < x'32' ORDER BY id"#,
+            r#"-9223372036854775808; -2; -1; 0; 1; 2; 3; 9223372036854775807"#,
+        ),
+        (
+            r#"SELECT id FROM n WHERE id <= x'32' ORDER BY id"#,
+            r#"-9223372036854775808; -2; -1; 0; 1; 2; 3; 9223372036854775807"#,
+        ),
+        (r#"SELECT id FROM n WHERE id > x'32' ORDER BY id"#, r#""#),
+        (r#"SELECT id FROM n WHERE id >= x'32' ORDER BY id"#, r#""#),
+        (r#"SELECT id FROM n WHERE id < NULL ORDER BY id"#, r#""#),
+        (r#"SELECT id FROM n WHERE id <= NULL ORDER BY id"#, r#""#),
+        (r#"SELECT id FROM n WHERE id > NULL ORDER BY id"#, r#""#),
+        (r#"SELECT id FROM n WHERE id >= NULL ORDER BY id"#, r#""#),
+        (
+            r#"SELECT id FROM n WHERE id < 1e300 ORDER BY id"#,
+            r#"-9223372036854775808; -2; -1; 0; 1; 2; 3; 9223372036854775807"#,
+        ),
+        (
+            r#"SELECT id FROM n WHERE id <= 1e300 ORDER BY id"#,
+            r#"-9223372036854775808; -2; -1; 0; 1; 2; 3; 9223372036854775807"#,
+        ),
+        (r#"SELECT id FROM n WHERE id > 1e300 ORDER BY id"#, r#""#),
+        (r#"SELECT id FROM n WHERE id >= 1e300 ORDER BY id"#, r#""#),
+        (r#"SELECT id FROM n WHERE id < -1e300 ORDER BY id"#, r#""#),
+        (r#"SELECT id FROM n WHERE id <= -1e300 ORDER BY id"#, r#""#),
+        (
+            r#"SELECT id FROM n WHERE id > -1e300 ORDER BY id"#,
+            r#"-9223372036854775808; -2; -1; 0; 1; 2; 3; 9223372036854775807"#,
+        ),
+        (
+            r#"SELECT id FROM n WHERE id >= -1e300 ORDER BY id"#,
+            r#"-9223372036854775808; -2; -1; 0; 1; 2; 3; 9223372036854775807"#,
+        ),
+        (
+            r#"SELECT id FROM n WHERE id < 9223372036854775808.0 ORDER BY id"#,
+            r#"-9223372036854775808; -2; -1; 0; 1; 2; 3; 9223372036854775807"#,
+        ),
+        (
+            r#"SELECT id FROM n WHERE id <= 9223372036854775808.0 ORDER BY id"#,
+            r#"-9223372036854775808; -2; -1; 0; 1; 2; 3; 9223372036854775807"#,
+        ),
+        (
+            r#"SELECT id FROM n WHERE id > 9223372036854775808.0 ORDER BY id"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT id FROM n WHERE id >= 9223372036854775808.0 ORDER BY id"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT id FROM n WHERE id < -9223372036854775808.0 ORDER BY id"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT id FROM n WHERE id <= -9223372036854775808.0 ORDER BY id"#,
+            r#"-9223372036854775808"#,
+        ),
+        (
+            r#"SELECT id FROM n WHERE id > -9223372036854775808.0 ORDER BY id"#,
+            r#"-2; -1; 0; 1; 2; 3; 9223372036854775807"#,
+        ),
+        (
+            r#"SELECT id FROM n WHERE id >= -9223372036854775808.0 ORDER BY id"#,
+            r#"-9223372036854775808; -2; -1; 0; 1; 2; 3; 9223372036854775807"#,
+        ),
+        (
+            r#"SELECT id FROM n WHERE id < 9223372036854775807 ORDER BY id"#,
+            r#"-9223372036854775808; -2; -1; 0; 1; 2; 3"#,
+        ),
+        (
+            r#"SELECT id FROM n WHERE id <= 9223372036854775807 ORDER BY id"#,
+            r#"-9223372036854775808; -2; -1; 0; 1; 2; 3; 9223372036854775807"#,
+        ),
+        (
+            r#"SELECT id FROM n WHERE id > 9223372036854775807 ORDER BY id"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT id FROM n WHERE id >= 9223372036854775807 ORDER BY id"#,
+            r#"9223372036854775807"#,
+        ),
+        (
+            r#"SELECT id FROM n WHERE id < -0.0 ORDER BY id"#,
+            r#"-9223372036854775808; -2; -1"#,
+        ),
+        (
+            r#"SELECT id FROM n WHERE id <= -0.0 ORDER BY id"#,
+            r#"-9223372036854775808; -2; -1; 0"#,
+        ),
+        (
+            r#"SELECT id FROM n WHERE id > -0.0 ORDER BY id"#,
+            r#"1; 2; 3; 9223372036854775807"#,
+        ),
+        (
+            r#"SELECT id FROM n WHERE id >= -0.0 ORDER BY id"#,
+            r#"0; 1; 2; 3; 9223372036854775807"#,
+        ),
+        (
+            r#"SELECT b.rowid, (SELECT count(*) FROM n WHERE n.id < b.v) FROM b ORDER BY 1"#,
+            r#"1,5; 2,2; 3,5; 4,5; 5,6; 6,8; 7,8; 8,0; 9,8; 10,0; 11,7; 12,8; 13,0; 14,3"#,
+        ),
+        (
+            r#"SELECT b.rowid, (SELECT n.x FROM n WHERE n.id < b.v ORDER BY n.id DESC LIMIT 1) FROM b ORDER BY 1"#,
+            r#"1,'d'; 2,'a'; 3,'d'; 4,'d'; 5,'e'; 6,'max'; 7,'max'; 8,NULL; 9,'max'; 10,NULL; 11,'f'; 12,'max'; 13,NULL; 14,'b'"#,
+        ),
+        (
+            r#"SELECT b.rowid, (SELECT count(*) FROM n WHERE n.id <= b.v) FROM b ORDER BY 1"#,
+            r#"1,5; 2,2; 3,6; 4,6; 5,6; 6,8; 7,8; 8,0; 9,8; 10,0; 11,8; 12,8; 13,1; 14,4"#,
+        ),
+        (
+            r#"SELECT b.rowid, (SELECT n.x FROM n WHERE n.id <= b.v ORDER BY n.id DESC LIMIT 1) FROM b ORDER BY 1"#,
+            r#"1,'d'; 2,'a'; 3,'e'; 4,'e'; 5,'e'; 6,'max'; 7,'max'; 8,NULL; 9,'max'; 10,NULL; 11,'max'; 12,'max'; 13,'min'; 14,'c'"#,
+        ),
+        (
+            r#"SELECT b.rowid, (SELECT count(*) FROM n WHERE n.id > b.v) FROM b ORDER BY 1"#,
+            r#"1,3; 2,6; 3,2; 4,2; 5,2; 6,0; 7,0; 8,0; 9,0; 10,8; 11,0; 12,0; 13,7; 14,4"#,
+        ),
+        (
+            r#"SELECT b.rowid, (SELECT n.x FROM n WHERE n.id > b.v ORDER BY n.id DESC LIMIT 1) FROM b ORDER BY 1"#,
+            r#"1,'max'; 2,'max'; 3,'max'; 4,'max'; 5,'max'; 6,NULL; 7,NULL; 8,NULL; 9,NULL; 10,'max'; 11,NULL; 12,NULL; 13,'max'; 14,'max'"#,
+        ),
+        (
+            r#"SELECT b.rowid, (SELECT count(*) FROM n WHERE n.id >= b.v) FROM b ORDER BY 1"#,
+            r#"1,3; 2,6; 3,3; 4,3; 5,2; 6,0; 7,0; 8,0; 9,0; 10,8; 11,1; 12,0; 13,8; 14,5"#,
+        ),
+        (
+            r#"SELECT b.rowid, (SELECT n.x FROM n WHERE n.id >= b.v ORDER BY n.id DESC LIMIT 1) FROM b ORDER BY 1"#,
+            r#"1,'max'; 2,'max'; 3,'max'; 4,'max'; 5,'max'; 6,NULL; 7,NULL; 8,NULL; 9,NULL; 10,'max'; 11,'max'; 12,NULL; 13,'max'; 14,'max'"#,
+        ),
+        (
+            r#"SELECT b.rowid, (SELECT count(*) FROM n WHERE n.id = b.v) FROM b ORDER BY 1"#,
+            r#"1,0; 2,0; 3,1; 4,1; 5,0; 6,0; 7,0; 8,0; 9,0; 10,0; 11,1; 12,0; 13,1; 14,1"#,
+        ),
+        (
+            r#"SELECT b.rowid, (SELECT n.x FROM n WHERE n.id = b.v ORDER BY n.id DESC LIMIT 1) FROM b ORDER BY 1"#,
+            r#"1,NULL; 2,NULL; 3,'e'; 4,'e'; 5,NULL; 6,NULL; 7,NULL; 8,NULL; 9,NULL; 10,NULL; 11,'max'; 12,NULL; 13,'min'; 14,'c'"#,
+        ),
+        (
+            r#"SELECT count(*), min(id), max(x) FROM n WHERE id BETWEEN -1.5 AND 2.5"#,
+            r#"4,-1,'e'"#,
+        ),
+        (
+            r#"SELECT id FROM n WHERE id > 0.5 AND id < 2.5 ORDER BY id DESC"#,
+            r#"2; 1"#,
+        ),
+        (
+            r#"SELECT id FROM n WHERE id > -1.5 ORDER BY id LIMIT 2 OFFSET 1"#,
+            r#"0; 1"#,
+        ),
+        (
+            r#"UPDATE n SET x = 'new' WHERE id > 1.5 AND id < 1e10"#,
+            r#""#,
+        ),
+        (r#"DELETE FROM n WHERE id < -1.5"#, r#""#),
+        (
+            r#"SELECT id, x FROM n ORDER BY id"#,
+            r#"-9223372036854775808,'min'; -2,'a'; -1,'b'; 0,'c'; 1,'d'; 2,'e'; 3,'f'; 9223372036854775807,'max'"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
 /// Steps charged by `sql` on a database of 2,000 users and 6,000 posts.
 fn steps_for(sql: &str) -> u64 {
     let meter = Arc::new(BudgetMeter::new(ResourceLimits::default()));
@@ -5397,6 +5660,8 @@ fn rowid_ranges_narrow_index_lookups() {
         ("SELECT count(body) FROM m WHERE room = 1 AND id > 5980", 10),
         ("SELECT sum(id > 0) FROM (SELECT id FROM m WHERE room = 1 AND id < 3000 ORDER BY id DESC LIMIT 7)", 7),
         ("SELECT sum((SELECT count(*) FROM m WHERE m.room = r.id AND m.id > r.seen)) FROM r", 15),
+        ("SELECT count(body) FROM m WHERE id > 5990.5", 10),
+        ("SELECT count(body) FROM m WHERE id > 'x'", 0),
     ] {
         let before = meter.usage().steps;
         let rows = conn.execute(sql).unwrap().rows;

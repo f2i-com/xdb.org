@@ -10,7 +10,7 @@
 
 use super::super::ordered::is_rowid;
 use super::super::planner::FixedSeek;
-use super::super::probe::{Ready, Seek};
+use super::super::probe::{all_of, Condition, Ready, Seek};
 use super::super::{CompiledRowPred, ResultColumn};
 use super::*;
 use crate::catalog::{PreparedLookup, VisitRow};
@@ -27,8 +27,6 @@ const ORDERED_BUDGET: u64 = 100;
 /// After this many runs that were not completed there are no more.
 const MAX_FAILURES: u32 = 2;
 
-type Condition<'x> = Option<CompiledRowPred<'static, 'x>>;
-
 /// The lookup in one of the tables.
 struct Level<'x> {
     leaf: usize,
@@ -39,7 +37,7 @@ struct Level<'x> {
     base: usize,
     /// Where the rowid goes in a joined row.
     rowid_places: std::ops::Range<usize>,
-    /// The `ON` of a `LEFT JOIN`.
+    /// What the lookup does not ensure of the `ON` of a `LEFT JOIN`.
     left_join: Option<Condition<'x>>,
     /// What can be checked once this table has a row.
     filter: Condition<'x>,
@@ -88,6 +86,8 @@ struct Run<'r, 'x> {
     outer_scopes: &'r [EvalScope<'r>],
     columns: &'r [ScopeColumn],
     budget: u64,
+    /// The number of rows if they are only counted.
+    count: Option<u64>,
 }
 
 impl<'x> Run<'_, 'x> {
@@ -124,6 +124,14 @@ impl<'x> Run<'_, 'x> {
         match seek.renew(self.outer_scopes, (self.columns, row), self.env) {
             Ready::Yes => {
                 let meter = self.meter;
+                let is_plain = inner.is_empty() && filter.is_none();
+                if let (Some(count), true, None | Some(None)) = (self.count, is_plain, &left_join) {
+                    if let Some(n) = lookup.count(&seek.hint, meter)? {
+                        let at_least = u64::from(left_join.is_some());
+                        self.count = Some(count + n.max(at_least));
+                        return Ok(Walk::Done);
+                    }
+                }
                 lookup.visit(&seek.hint, meter, &mut |rowid, values| {
                     if let Some(m) = meter {
                         m.charge_steps(1)?;
@@ -171,6 +179,69 @@ impl<'x> Run<'_, 'x> {
 }
 
 impl<'x> NestedLookups<'x> {
+    /// Call `f` for the joined rows until it returns false, or for some of them if it is enough to
+    /// know how many there are. The result is the number of the others. It is `None` if the rows
+    /// have to be found in another way.
+    fn run(
+        &mut self,
+        exec: &QueryExec<'_>,
+        env: &EvalEnv<'x>,
+        outer_scopes: &[EvalScope<'_>],
+        columns: &[ScopeColumn],
+        only_count: bool,
+        f: &mut VisitJoined<'_>,
+    ) -> SqlResult<Option<u64>> {
+        if self.failures >= MAX_FAILURES {
+            return Ok(None);
+        }
+        let filters = self.levels.iter_mut().flat_map(|l| {
+            let on = l.left_join.as_mut().and_then(Option::as_mut);
+            on.into_iter().chain(&mut l.filter)
+        });
+        for condition in filters.chain(&mut self.last) {
+            condition.bind(outer_scopes);
+        }
+        let last = &mut self.last;
+        let mut run = Run {
+            meter: exec.options.meter.as_deref(),
+            env,
+            outer_scopes,
+            columns,
+            budget: self.budget,
+            count: (only_count && last.is_none()).then_some(0),
+        };
+        let mut f = |rowids: &[i64], row: &[SqlValue]| {
+            if let Some(last) = last {
+                if !last.eval_correlated(row, outer_scopes, env)? {
+                    return Ok(true);
+                }
+            }
+            f(rowids, row)
+        };
+        let walk = run.descend(&mut self.levels, &mut self.row, &mut self.rowids, &mut f)?;
+        if walk == Walk::Unsuited {
+            self.failures += 1;
+            return Ok(None);
+        }
+        Ok(Some(run.count.unwrap_or(0)))
+    }
+
+    /// The number of joined rows. `None` if they have to be counted in another way.
+    pub(in crate::exec) fn count(
+        &mut self,
+        exec: &QueryExec<'_>,
+        env: &EvalEnv<'x>,
+        outer_scopes: &[EvalScope<'_>],
+        columns: &[ScopeColumn],
+    ) -> SqlResult<Option<u64>> {
+        let mut seen = 0;
+        let others = self.run(exec, env, outer_scopes, columns, true, &mut |_, _| {
+            seen += 1;
+            Ok(true)
+        })?;
+        Ok(others.map(|n| n + seen))
+    }
+
     /// Call `f` for the joined rows until it returns false. The result is false if they have to be
     /// found in another way.
     pub(in crate::exec) fn visit(
@@ -182,47 +253,18 @@ impl<'x> NestedLookups<'x> {
         ordered: bool,
         f: &mut VisitRow<'_>,
     ) -> SqlResult<bool> {
-        if self.failures >= MAX_FAILURES {
-            return Ok(false);
-        }
-        let filters = self.levels.iter_mut().flat_map(|l| {
-            let on = l.left_join.as_mut().and_then(Option::as_mut);
-            on.into_iter().chain(&mut l.filter)
-        });
-        for condition in filters.chain(&mut self.last) {
-            condition.bind(outer_scopes);
-        }
-        let mut run = Run {
-            meter: exec.options.meter.as_deref(),
-            env,
-            outer_scopes,
-            columns,
-            budget: self.budget,
-        };
         let sorts = ordered && !self.in_order;
         let mut mem = exec.make_mem_guard();
         let mut found: Vec<(Vec<i64>, Vec<SqlValue>)> = Vec::new();
-        let last = &mut self.last;
-        let walk = run.descend(
-            &mut self.levels,
-            &mut self.row,
-            &mut self.rowids,
-            &mut |rowids, row| {
-                if let Some(last) = last {
-                    if !last.eval_correlated(row, outer_scopes, env)? {
-                        return Ok(true);
-                    }
-                }
-                if !sorts {
-                    return f(None, row);
-                }
-                mem.reserve(estimate_row_bytes(row).saturating_add(rowids.len() as u64 * 8))?;
-                found.push((rowids.to_vec(), row.to_vec()));
-                Ok(true)
-            },
-        )?;
-        if walk == Walk::Unsuited {
-            self.failures += 1;
+        let done = self.run(exec, env, outer_scopes, columns, false, &mut |rowids, row| {
+            if !sorts {
+                return f(None, row);
+            }
+            mem.reserve(estimate_row_bytes(row).saturating_add(rowids.len() as u64 * 8))?;
+            found.push((rowids.to_vec(), row.to_vec()));
+            Ok(true)
+        })?;
+        if done.is_none() {
             return Ok(false);
         }
         found.sort_unstable_by(|a, b| a.0.cmp(&b.0));
@@ -233,17 +275,6 @@ impl<'x> NestedLookups<'x> {
         }
         Ok(true)
     }
-}
-
-/// `a AND b AND ...`
-fn all_of<'e>(mut parts: impl Iterator<Item = &'e Expr>) -> Option<Expr> {
-    let first = parts.next()?.clone();
-    Some(parts.fold(first, |left, right| Expr::Binary {
-        span: left.span(),
-        op: BinaryOp::And,
-        left: Box::new(left),
-        right: Box::new(right.clone()),
-    }))
 }
 
 /// A table of the join.
@@ -291,14 +322,15 @@ impl QueryExec<'_> {
         let scope = scope_of(&mut tables);
 
         // Qualify the names, so that they mean the same wherever they are looked up.
+        // The columns that conditions use are added once it is known which ones are left.
         let mut needed = vec![false; scope.width()];
         let mut outer: Vec<OuterRef> = Vec::new();
-        let mut qualify = |e: &mut Expr, upto: usize| -> SqlResult<bool> {
+        let mut qualify = |e: &mut Expr, upto: usize, is_result: bool| -> SqlResult<bool> {
             let mut all_known = true;
             rewrite_columns(e, &mut |c| {
                 match scope.resolve(c, upto) {
                     Resolved::Col(i) => {
-                        needed[i] = true;
+                        needed[i] |= is_result;
                         let mut c = c.clone();
                         c.table = Some(Name {
                             name: tables[scope.leaf_of[i]].alias.to_string(),
@@ -325,7 +357,7 @@ impl QueryExec<'_> {
             .chain(core.where_clause.iter().map(|e| (None, e)))
         {
             let mut e = clause.clone();
-            if !is_row_local(&e, self.options) || !qualify(&mut e, j.unwrap_or(n - 1))? {
+            if !is_row_local(&e, self.options) || !qualify(&mut e, j.unwrap_or(n - 1), false)? {
                 return Ok(None);
             }
             clauses.push((j, e));
@@ -333,7 +365,7 @@ impl QueryExec<'_> {
         let mut items = core.columns.clone();
         for item in &mut items {
             if let ResultColumn::Expr(re) = item {
-                if !qualify(&mut re.expr, n - 1)? {
+                if !qualify(&mut re.expr, n - 1, true)? {
                     return Ok(None);
                 }
             }
@@ -480,7 +512,8 @@ impl QueryExec<'_> {
                 }
                 let usable: Vec<_> = conjs
                     .iter()
-                    .filter(|c| {
+                    .enumerate()
+                    .filter(|(_, c)| {
                         c.pure
                             && ready(c)
                             && c.mask & bit(leaf) != 0
@@ -489,10 +522,13 @@ impl QueryExec<'_> {
                     .collect();
                 let t = &tables[leaf];
                 let look_up = |with: &dyn Fn(&Conj<'_, '_>) -> bool| {
-                    let usable = usable.iter().filter(|c| with(c));
-                    let condition = all_of(usable.filter_map(|c| c.expr))?;
-                    let seek =
+                    let usable: Vec<_> = usable.iter().filter(|(_, c)| with(c)).collect();
+                    let condition = all_of(usable.iter().filter_map(|(_, c)| c.expr))?;
+                    let mut seek =
                         self.fixed_seek(t.schema(), &t.tmeta, t.alias, &condition, &scopes, env)?;
+                    for i in &mut seek.covered {
+                        *i = usable[*i].0;
+                    }
                     Some((self.seek_rank(scope, &t.tmeta, &seek, step == 0)?, seek))
                 };
                 // An index for other conditions may stand in the way of the one for the join.
@@ -514,7 +550,14 @@ impl QueryExec<'_> {
             let t = &tables[leaf];
             let base = scope.base[leaf];
             let width = t.tmeta.columns.len();
-            let cids: Vec<usize> = (0..width).filter(|i| needed[base + i]).collect();
+            for &i in &seek.covered {
+                conjs[i].done = true;
+            }
+            let is_needed = |i: &usize| {
+                let i = base + i;
+                needed[i] || conjs.iter().any(|c| !c.done && c.refs.contains(&i))
+            };
+            let cids: Vec<usize> = (0..width).filter(is_needed).collect();
             let Some(seek) = self.seek_of(seek, &scopes, env) else {
                 return Ok(None);
             };
@@ -525,7 +568,7 @@ impl QueryExec<'_> {
                 return Ok(None);
             };
             let left_join = if parts[leaf].left_join {
-                let on = conjs.iter().filter(|c| c.on_of == Some(leaf));
+                let on = conjs.iter().filter(|c| c.on_of == Some(leaf) && !c.done);
                 let Some(on) = compile(all_of(on.filter_map(|c| c.expr)))? else {
                     return Ok(None);
                 };

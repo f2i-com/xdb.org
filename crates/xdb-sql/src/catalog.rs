@@ -156,15 +156,23 @@ pub type VisitRow<'v> = dyn FnMut(Option<i64>, &[SqlValue]) -> SqlResult<bool> +
 
 /// Lookups in one table with the same columns every time.
 pub trait PreparedLookup {
-    /// Visit the rows [`SqlCatalog::visit_table`] would for `hint`, which is the one the lookup was
-    /// prepared with except for the values in it. None of them is NULL. Rows just outside of a
-    /// range may be visited too.
+    /// Visit the rows that `hint` describes, and no others. It is the one the lookup was prepared
+    /// with except for the values in it. None of them is NULL.
     fn visit(
         &mut self,
         hint: &TableScanHint,
         meter: Option<&dyn Meter>,
         visit: &mut VisitRow<'_>,
     ) -> SqlResult<()>;
+
+    /// The number of rows [`Self::visit`] would visit. `None` if it takes a visit to know.
+    fn count(
+        &mut self,
+        _hint: &TableScanHint,
+        _meter: Option<&dyn Meter>,
+    ) -> SqlResult<Option<u64>> {
+        Ok(None)
+    }
 }
 
 /// Row order asked of [`SqlCatalog::visit_table_ordered`]. `NULL` sorts lowest.

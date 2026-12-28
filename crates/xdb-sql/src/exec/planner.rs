@@ -68,6 +68,8 @@ enum TermKind<'q> {
 struct Term<'q> {
     col: SeekCol,
     kind: TermKind<'q>,
+    /// Which of the conditions it comes from.
+    conj: usize,
 }
 
 /// A lookup that is the same for every run of a correlated subquery but for the values.
@@ -80,6 +82,25 @@ pub(super) struct FixedSeek {
     pub bounds: Vec<(BinaryOp, Expr, Affinity)>,
     /// Collation of the column with the range.
     pub collation: Option<String>,
+    /// Which of the conditions, in the order of [`collect_and_conjuncts`], all rows found meet.
+    pub covered: Vec<usize>,
+}
+
+/// The conditions that are met if all terms with `is_used` are.
+fn covered(
+    terms: &[Term<'_>],
+    conjs: &[TaggedConj<'_>],
+    is_used: impl Fn(&Term<'_>) -> bool,
+) -> Vec<usize> {
+    let is_covered = |&i: &usize| {
+        let parts = match conjs[i].0 {
+            Expr::Binary { .. } => 1,
+            Expr::Between { .. } => 2,
+            _ => return false,
+        };
+        terms.iter().filter(|t| t.conj == i && is_used(t)).count() == parts
+    };
+    (0..conjs.len()).filter(is_covered).collect()
 }
 
 /// Selectivity class of a hint: `0` point lookups, `1` ranges, `2` everything else.
@@ -399,6 +420,17 @@ impl SeekTarget<'_> {
         self.is_rowid_next(idx, kpos) && terms.iter().any(is_bound)
     }
 
+    /// Is it one of the terms [`Self::key_range`] is made from?
+    fn is_in_range(&self, idx: &IndexMeta, kpos: usize, t: &Term<'_>) -> bool {
+        match (&t.kind, idx.key_columns.get(kpos)) {
+            (TermKind::Range(_, v), Some(&Some(cid))) => {
+                t.col == SeekCol::Column(cid) && self.index_accepts(idx, kpos, cid, v).is_some()
+            }
+            (TermKind::Range(..), None) => self.is_rowid_next(idx, kpos) && self.is_rowid(t.col),
+            _ => false,
+        }
+    }
+
     /// The bounds on the rowid.
     fn bounds_of_rowid(&self, terms: &[Term<'_>]) -> Vec<(BinaryOp, Expr, Affinity)> {
         let bound = |t: &Term<'_>| match &t.kind {
@@ -664,15 +696,7 @@ impl QueryExec<'_> {
                 let accepts = |idx: &&IndexMeta| target.bounds_key(idx, 0, &terms);
                 target.indexes().find(accepts)?
             };
-            let in_range = |t: &Term<'_>| match (&t.kind, idx.key_columns.get(n)) {
-                (TermKind::Eq(_), _) => true,
-                (TermKind::Range(_, v), Some(&Some(cid))) => {
-                    t.col == SeekCol::Column(cid) && target.index_accepts(idx, n, cid, v).is_some()
-                }
-                (TermKind::Range(..), None) => target.is_rowid_next(idx, n) && target.is_rowid(t.col),
-                _ => false,
-            };
-            if !terms.iter().all(in_range) {
+            if !terms.iter().all(|t| is_eq(&t) || target.is_in_range(idx, n, t)) {
                 return None;
             }
             if n > 0 {
@@ -721,6 +745,9 @@ impl QueryExec<'_> {
                         keys: vec![(0, v.expr.clone(), Affinity::Integer)],
                         bounds: Vec::new(),
                         collation: None,
+                        covered: covered(&terms, conjs, |t| {
+                            matches!(&t.kind, TermKind::Eq(used) if std::ptr::eq(used, v))
+                        }),
                     });
                 }
                 if terms
@@ -745,6 +772,10 @@ impl QueryExec<'_> {
                         keys,
                         bounds: target.bounds_of_key(idx, prefix.len(), &terms),
                         collation: idx.key_collations.get(prefix.len()).cloned(),
+                        covered: covered(&terms, conjs, |t| match &t.kind {
+                            TermKind::Eq(v) => prefix.iter().any(|(used, _)| std::ptr::eq(*used, v)),
+                            _ => target.is_in_range(idx, prefix.len(), t),
+                        }),
                     });
                 }
                 // Other conditions may have a better use.
@@ -762,6 +793,9 @@ impl QueryExec<'_> {
                         keys: Vec::new(),
                         bounds: target.bounds_of_rowid(&terms),
                         collation: None,
+                        covered: covered(&terms, conjs, |t| {
+                            matches!(t.kind, TermKind::Range(..)) && target.is_rowid(t.col)
+                        }),
                     });
                 }
                 let hint = target.index_range_hint(&terms, env)?;
@@ -773,6 +807,7 @@ impl QueryExec<'_> {
                     keys: Vec::new(),
                     bounds: target.bounds_of_key(idx, 0, &terms),
                     collation: idx.key_collations.first().cloned(),
+                    covered: covered(&terms, conjs, |t| target.is_in_range(idx, 0, t)),
                     hint,
                 })
             },
@@ -940,7 +975,7 @@ impl QueryExec<'_> {
         };
 
         let mut terms = Vec::new();
-        for &(conj, tag) in conjs {
+        for (i, &(conj, tag)) in conjs.iter().enumerate() {
             match conj {
                 Expr::Binary {
                     op, left, right, ..
@@ -979,7 +1014,7 @@ impl QueryExec<'_> {
                     } else {
                         TermKind::Range(op, val)
                     };
-                    terms.push(Term { col, kind });
+                    terms.push(Term { col, kind, conj: i });
                 }
                 Expr::Between {
                     not: false,
@@ -999,6 +1034,7 @@ impl QueryExec<'_> {
                             terms.push(Term {
                                 col,
                                 kind: TermKind::Range(op, val),
+                                conj: i,
                             });
                         }
                     }
@@ -1028,6 +1064,7 @@ impl QueryExec<'_> {
                         terms.push(Term {
                             col,
                             kind: TermKind::In(vals),
+                            conj: i,
                         });
                     }
                 }

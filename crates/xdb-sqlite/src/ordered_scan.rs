@@ -12,31 +12,61 @@ use crate::database::{IndexEntryCursor, TableReader};
 use crate::errors::SqliteError;
 use crate::index_rows::{IndexedRows, StoredRow};
 use crate::schema::{IndexInfo, TableInfo};
-use crate::sql::{bound_to_int, map_sqlite_err, SqliteSqlCatalog};
+use crate::sql::{map_sqlite_err, SqliteSqlCatalog};
 
 /// Called with each row and its rowid; `false` ends the scan.
 type OnRow<'a> = dyn FnMut(i64, &mut dyn StoredRow) -> SqlResult<bool> + 'a;
 
-/// Inclusive integer range equivalent to the bounds, or `None` if one is not an integer.
-pub(crate) fn rowid_span(low: &Bound, high: &Bound) -> Option<(i64, i64)> {
-    const EMPTY: (i64, i64) = (1, 0);
-    let lo = match low {
-        Bound::Unbounded => i64::MIN,
-        Bound::Included(v) => bound_to_int(v)?,
-        Bound::Excluded(v) => match bound_to_int(v)?.checked_add(1) {
-            Some(n) => n,
-            None => return Some(EMPTY),
-        },
+const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+
+/// The smallest rowid that is greater than `v`, or equal to it if `or_equal`.
+fn first_rowid(v: &SqlValue, or_equal: bool) -> Option<i64> {
+    match v {
+        SqlValue::Null => Some(i64::MIN),
+        SqlValue::Int(i) if or_equal => Some(*i),
+        SqlValue::Int(i) => i.checked_add(1),
+        SqlValue::Real(r) if *r >= TWO_POW_63 => None,
+        SqlValue::Real(r) if *r < -TWO_POW_63 => Some(i64::MIN),
+        SqlValue::Real(r) => {
+            let above = r.ceil();
+            let past = i64::from(above == *r && !or_equal);
+            (above as i64).checked_add(past)
+        }
+        // Numbers sort below these.
+        SqlValue::Text(_) | SqlValue::Blob(_) => None,
+    }
+}
+
+/// The largest rowid that is less than `v`, or equal to it if `or_equal`.
+fn last_rowid(v: &SqlValue, or_equal: bool) -> Option<i64> {
+    match v {
+        SqlValue::Null => None,
+        SqlValue::Int(i) if or_equal => Some(*i),
+        SqlValue::Int(i) => i.checked_sub(1),
+        SqlValue::Real(r) if *r >= TWO_POW_63 => Some(i64::MAX),
+        SqlValue::Real(r) if *r < -TWO_POW_63 => None,
+        SqlValue::Real(r) => {
+            let below = r.floor();
+            let past = i64::from(below == *r && !or_equal);
+            (below as i64).checked_sub(past)
+        }
+        SqlValue::Text(_) | SqlValue::Blob(_) => Some(i64::MAX),
+    }
+}
+
+/// The first and the last rowid within the bounds. The first is greater if there is none.
+pub(crate) fn rowid_span(low: &Bound, high: &Bound) -> (i64, i64) {
+    let first = match low {
+        Bound::Unbounded => Some(i64::MIN),
+        Bound::Included(v) => first_rowid(v, true),
+        Bound::Excluded(v) => first_rowid(v, false),
     };
-    let hi = match high {
-        Bound::Unbounded => i64::MAX,
-        Bound::Included(v) => bound_to_int(v)?,
-        Bound::Excluded(v) => match bound_to_int(v)?.checked_sub(1) {
-            Some(n) => n,
-            None => return Some(EMPTY),
-        },
+    let last = match high {
+        Bound::Unbounded => Some(i64::MAX),
+        Bound::Included(v) => last_rowid(v, true),
+        Bound::Excluded(v) => last_rowid(v, false),
     };
-    Some((lo, hi))
+    first.zip(last).unwrap_or((1, 0))
 }
 
 /// Whether the entries of `index` that agree on its first `n` columns are in descending order, if
@@ -92,9 +122,7 @@ impl SqliteSqlCatalog<'_> {
                 return Ok(true);
             }
             TableScanHint::RowidRange { low, high } if by_rowid => {
-                let Some(span) = rowid_span(low, high) else {
-                    return Ok(false);
-                };
+                let span = rowid_span(low, high);
                 self.walk_rowids(reader, span, order.desc, skip, stored_cids, meter, on_row)?;
                 return Ok(true);
             }
