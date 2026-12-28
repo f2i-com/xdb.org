@@ -215,7 +215,7 @@ impl<'a> CatalogSubqueryRunner<'a> {
     ) -> SqlResult<Self> {
         let base = QueryExec::new(catalog, options, params);
         let exec = match with {
-            Some(w) => base.materialize_with(w, &[])?,
+            Some(w) => base.materialize_with(w, None, &[])?,
             None => base,
         };
         Ok(Self { exec })
@@ -501,7 +501,7 @@ impl<'a> QueryExec<'a> {
             return Ok((cols, collations, Vec::new()));
         }
         if let Some(ref with) = stmt.with {
-            let child = self.materialize_with(with, outer_scopes)?;
+            let child = self.materialize_with(with, Some(stmt), outer_scopes)?;
             return child.execute_select_no_with(stmt, outer_scopes, reader_cap);
         }
         self.execute_select_no_with(stmt, outer_scopes, reader_cap)
@@ -544,14 +544,20 @@ impl<'a> QueryExec<'a> {
         }
     }
 
+    /// `stmt`: the statement that begins with `with`, if all that can read its tables is in there.
     fn materialize_with(
         &self,
         with: &WithClause,
+        stmt: Option<&SelectStmt>,
         outer_scopes: &[EvalScope<'_>],
     ) -> SqlResult<QueryExec<'a>> {
         let mut map = self.ctes.clone();
         let mut seen_in_clause: HashSet<String> = HashSet::with_capacity(with.ctes.len());
-        for cte in &with.ctes {
+        let read_once = match stmt {
+            Some(stmt) if !self.validate_only => cte::read_once(with, stmt),
+            _ => Vec::new(),
+        };
+        for (i, cte) in with.ctes.iter().enumerate() {
             let lower = cte.name.name.to_ascii_lowercase();
             if !seen_in_clause.insert(lower.clone()) {
                 return Err(SqlError::runtime(format!(
@@ -561,7 +567,8 @@ impl<'a> QueryExec<'a> {
             }
             // SQLite treats `WITH` and `WITH RECURSIVE` identically: any CTE whose UNION / UNION ALL
             // branch references itself is evaluated recursively, while invalid self-references error.
-            let cte_table = self.eval_cte(cte, &map, outer_scopes)?;
+            let read_once = read_once.get(i) == Some(&true);
+            let cte_table = self.eval_cte(cte, &map, outer_scopes, read_once)?;
             map.insert(lower, Rc::new(cte_table));
         }
         Ok(self.child_with_ctes(map))
@@ -1684,8 +1691,15 @@ impl<'a> QueryExec<'a> {
                 }
             }
         } else if can_move_direct {
+            let is_whole_row = expanded.iter().enumerate().all(|(i, p)| p.direct_col == Some(i));
             for mut row in work_rows {
                 self.charge_steps(1)?;
+                if is_whole_row {
+                    row.truncate(expanded.len());
+                    mem.reserve(estimate_row_bytes(&row))?;
+                    projected_rows.push(row);
+                    continue;
+                }
                 let mut out_row = Vec::with_capacity(expanded.len());
                 for p in &expanded {
                     let didx = p.direct_col.expect("direct_col");
@@ -10190,7 +10204,7 @@ pub fn execute_select_stmt_with_outer_with(
 ) -> SqlResult<(Vec<ScopeColumn>, Vec<Vec<SqlValue>>)> {
     let base = QueryExec::new(catalog, options, params);
     let exec = match outer_with {
-        Some(w) => base.materialize_with(w, outer_scopes)?,
+        Some(w) => base.materialize_with(w, None, outer_scopes)?,
         None => base,
     };
     exec.execute_select_stmt(stmt, outer_scopes)
@@ -10209,7 +10223,7 @@ pub fn validate_select_stmt_schema(
     let params = QueryParams::default();
     let base = QueryExec::new(catalog, options, &params).with_validate_only();
     let exec = match outer_with {
-        Some(w) => base.materialize_with(w, outer_scopes)?,
+        Some(w) => base.materialize_with(w, None, outer_scopes)?,
         None => base,
     };
     let (cols, _rows) = exec.execute_select_stmt(stmt, outer_scopes)?;
@@ -10241,7 +10255,7 @@ pub fn validate_expr_schema(
     let params = QueryParams::default();
     let base = QueryExec::new(catalog, options, &params).with_validate_only();
     let exec = match outer_with {
-        Some(w) => base.materialize_with(w, outer_scopes)?,
+        Some(w) => base.materialize_with(w, None, outer_scopes)?,
         None => base,
     };
     exec.validate_expr_and_subqueries(expr, outer_scopes)
@@ -10259,7 +10273,7 @@ pub fn validate_assignment(
     let params = QueryParams::default();
     let base = QueryExec::new(catalog, options, &params).with_validate_only();
     let exec = match outer_with {
-        Some(w) => base.materialize_with(w, outer_scopes)?,
+        Some(w) => base.materialize_with(w, None, outer_scopes)?,
         None => base,
     };
     let values = match &set.expr {

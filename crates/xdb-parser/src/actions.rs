@@ -3,6 +3,7 @@
 
 use crate::row_values;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::ast::*;
 use crate::errors::SqlParseErrorKind;
@@ -4400,7 +4401,7 @@ fn run_action_cold(action: ActionId, p: &mut Parser<'_>, b: usize) -> SemVal {
                 name: take_name(p, b),
                 columns: take_opt_id_list_items(p, b + 1),
                 materialized: take_opt_bool(p, b + 2),
-                select: take_select(p, b + 4),
+                select: Arc::new(take_select(p, b + 4)),
             }))
         }
         ActionId::WithNm => {

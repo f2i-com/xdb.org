@@ -4,6 +4,8 @@
 //! Every node carries its UTF-8 byte [`Span`] (`[start, end)`), so
 //! `&sql[span.start..span.end]` is the node's exact source text.
 
+use std::sync::Arc;
+
 /// Source byte span `[start, end)` in UTF-8 bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Span {
@@ -524,7 +526,8 @@ pub struct CommonTableExpr {
     pub name: Name,
     pub columns: Option<Vec<IdListItem>>,
     pub materialized: Option<bool>,
-    pub select: SelectStmt,
+    /// Shared, as it is kept for as long as the table is in use.
+    pub select: Arc<SelectStmt>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

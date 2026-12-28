@@ -211,7 +211,7 @@ impl SetSubqueries<'_> {
                         if cte.materialized.unwrap_or_else(is_shared) {
                             return !self.reads_beside_from(select, core);
                         }
-                        &cte.select
+                        &*cte.select
                     }
                     None => {
                         let view = self.schema.view(name);

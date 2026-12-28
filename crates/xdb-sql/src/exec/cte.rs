@@ -14,7 +14,8 @@
 //! position in the queue ([`QUEUE_COLUMN`]) through the join, and the results are put back in that
 //! order.
 
-use std::cell::{OnceCell, Ref, RefCell};
+use std::borrow::Cow;
+use std::cell::{Cell, OnceCell, Ref, RefCell};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use std::rc::Rc;
@@ -23,13 +24,13 @@ use super::pushdown::Reader;
 use super::{
     apply_cte_column_names, compare_ordered_val, estimate_row_bytes,
     eval_limit_int, expand_result_columns, expr_contains_aggregate,
-    expr_contains_window, flatten_compound_branches,
+    expr_contains_window, expr_references_table, flatten_compound_branches,
     integer_ordinal_with_collation, join_flag, ordinal_label,
     select_body_count_direct_table_refs, select_body_references_table,
     select_body_references_table_in_subquery, select_stmt_references_table, Affinity, CommonTableExpr,
     CompiledRowPred, CompoundBranch, CompoundOperator, EvalEnv, EvalScope, Expr, FromSource,
     ProjectedItem, QueryExec, Relation, ResultColumn, RowDedup, ScopeColumn,
-    SelectBody, SelectCore, SelectStmt, SortOrder,
+    SelectBody, SelectCore, SelectStmt, SortOrder, WithClause,
 };
 use crate::errors::{SqlError, SqlResult};
 use crate::eval::RowExpr;
@@ -62,10 +63,16 @@ struct Deferred<'a> {
     cte: CommonTableExpr,
     /// A reader has already been given a selection of the rows.
     narrowed: bool,
+    is_recursive: bool,
 }
 
 impl Deferred<'_> {
     fn run(&self) -> SqlResult<(Vec<ScopeColumn>, Vec<Row>)> {
+        if self.is_recursive {
+            let table = self.exec.eval_cte(&self.cte, &self.exec.ctes, &[], false)?;
+            table.fill(usize::MAX, usize::MAX, &[])?;
+            return Ok((table.columns()?.to_vec(), table.rows.take()));
+        }
         let (cols, rows) = self.exec.execute_select_stmt(&self.cte.select, &[])?;
         Ok((apply_cte_column_names(&self.cte, &cols)?, rows))
     }
@@ -76,6 +83,11 @@ pub(super) struct CteTable<'a> {
     rows: RefCell<Vec<Row>>,
     rest: RefCell<Rest<'a>>,
     mem: RefCell<MemoryGuard<'a>>,
+    /// The next reader is expected to be the only one.
+    read_once: Cell<bool>,
+    /// How to make the rows again if there is another reader after all. Only for recursive tables:
+    /// what others are made from is in `rest`.
+    again: Cell<Option<Box<Deferred<'a>>>>,
 }
 
 impl<'a> CteTable<'a> {
@@ -85,6 +97,8 @@ impl<'a> CteTable<'a> {
             rows: RefCell::new(rows),
             rest: RefCell::new(rest),
             mem: RefCell::new(mem),
+            read_once: Cell::new(false),
+            again: Cell::new(None),
         }
     }
 
@@ -102,13 +116,15 @@ impl<'a> CteTable<'a> {
         Self::new(columns, Vec::new(), Rest::Done, MemoryGuard::new(None))
     }
 
-    fn deferred(query: Deferred<'a>) -> Self {
+    fn deferred(query: Deferred<'a>, read_once: bool) -> Self {
         let mem = MemoryGuard::new(query.exec.options.meter.as_deref());
         Self {
             columns: OnceCell::new(),
             rows: RefCell::default(),
             rest: RefCell::new(Rest::Query(Box::new(query))),
             mem: RefCell::new(mem),
+            read_once: Cell::new(read_once),
+            again: Cell::new(None),
         }
     }
 
@@ -132,7 +148,7 @@ impl<'a> CteTable<'a> {
         if std::mem::replace(&mut q.narrowed, true) || q.cte.materialized == Some(true) {
             return Ok(None);
         }
-        let select = &q.cte.select;
+        let select: &SelectStmt = &q.cte.select;
         let names: Option<Vec<String>> = q
             .cte
             .columns
@@ -153,6 +169,7 @@ impl<'a> CteTable<'a> {
         let (cols, _, rows) = q.exec.execute_select_stmt_capped(select, &[], cap)?;
         let _ = self.columns.set(apply_cte_column_names(&q.cte, &cols)?);
         drop(rest);
+        self.read_once.set(false);
         let mut rel = self.relation(reader.alias.unwrap_or_default())?;
         rel.rows = rows;
         Ok(Some(rel))
@@ -194,6 +211,25 @@ impl<'a> CteTable<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Every row, without keeping them, for a reader that is expected to be the only one. `None` for
+    /// any other.
+    fn hand_over(&self) -> SqlResult<Option<Vec<Row>>> {
+        if !self.read_once.take() {
+            return Ok(None);
+        }
+        if let Rest::Query(q) = &*self.rest.borrow() {
+            let (columns, rows) = q.run()?;
+            let _ = self.columns.set(columns);
+            return Ok(Some(rows));
+        }
+        let Some(again) = self.again.take() else {
+            return Ok(None);
+        };
+        self.fill(usize::MAX, usize::MAX, &[])?;
+        self.rest.replace(Rest::Query(again));
+        Ok(Some(self.rows.take()))
     }
 
     /// Every row.
@@ -615,6 +651,45 @@ fn with_queue_column(core: &SelectCore) -> SelectCore {
     core
 }
 
+/// [`Term::tagged`] for `stmt`, which reads the recursive table `key`.
+fn tagged(stmt: &SelectStmt, key: &str) -> Option<SelectStmt> {
+    let SelectBody::Core(core) = &stmt.body else {
+        return None;
+    };
+    let from = core.from.as_ref()?;
+    let core = (!may_be_null_extended(from, key)).then(|| with_queue_column(core))?;
+    Some(bare_select(SelectBody::Core(Box::new(core))))
+}
+
+/// Which tables of `with` are named in only one place, a `FROM` clause that is evaluated once each
+/// time `stmt` is.
+pub(super) fn read_once(with: &WithClause, stmt: &SelectStmt) -> Vec<bool> {
+    let in_expression = |stmt: &SelectStmt, name: &str| {
+        let mut others = stmt.order_by.iter().flatten().map(|term| &term.expr);
+        select_body_references_table_in_subquery(&stmt.body, name)
+            || others.any(|e| expr_references_table(e, name))
+            || stmt.limit.is_some()
+    };
+    let mut once = vec![false; with.ctes.len()];
+    for (i, cte) in with.ctes.iter().enumerate().rev() {
+        let name = &cte.name.name;
+        let mut places = select_body_count_direct_table_refs(&stmt.body, name);
+        let mut fits = !in_expression(stmt, name);
+        for (later, once) in with.ctes.iter().zip(&once).skip(i + 1) {
+            let select = &later.select;
+            if fits && select_stmt_references_table(select, name) {
+                places += select_body_count_direct_table_refs(&select.body, name);
+                fits = *once
+                    && select.with.is_none()
+                    && !in_expression(select, name)
+                    && !select_stmt_references_table(select, &later.name.name);
+            }
+        }
+        once[i] = fits && places == 1;
+    }
+    once
+}
+
 fn bare_select(body: SelectBody) -> SelectStmt {
     SelectStmt {
         span: body.span(),
@@ -634,12 +709,13 @@ impl<'a> QueryExec<'a> {
             .ok_or_else(|| SqlError::runtime(format!("no such collation sequence: {name}")))
     }
 
-    /// Evaluate one `WITH` entry; `existing` holds those before it.
+    /// Evaluate one `WITH` entry; `existing` holds those before it. `read_once`: see [`read_once`].
     pub(super) fn eval_cte(
         &self,
         cte: &CommonTableExpr,
         existing: &CteMap<'a>,
         outer_scopes: &[EvalScope<'_>],
+        read_once: bool,
     ) -> SqlResult<CteTable<'a>> {
         // If an inner `WITH` inside `cte.select` defines the same CTE name, it shadows the outer
         // CTE name so `cte` is non-recursive and evaluates normally.
@@ -649,7 +725,7 @@ impl<'a> QueryExec<'a> {
                 .any(|ic| ic.name.name.eq_ignore_ascii_case(&cte.name.name))
         });
         if !shadowed_by_inner_with {
-            if let Some(table) = self.eval_recursive_cte(cte, existing, outer_scopes)? {
+            if let Some(table) = self.eval_recursive_cte(cte, existing, outer_scopes, read_once)? {
                 return Ok(table);
             }
             // Non-recursive CTE: reject any self-reference as a circular reference.
@@ -662,11 +738,15 @@ impl<'a> QueryExec<'a> {
         }
         let runner = self.child_with_ctes(existing.clone());
         if !runner.is_correlated(&cte.select, outer_scopes) {
-            return Ok(CteTable::deferred(Deferred {
+            // If it is read again after all, the rows must be the same.
+            let read_once = read_once && runner.is_deterministic(&cte.select);
+            let query = Deferred {
                 exec: runner,
                 cte: cte.clone(),
                 narrowed: false,
-            }));
+                is_recursive: false,
+            };
+            return Ok(CteTable::deferred(query, read_once));
         }
         let (cols, rows) = runner.execute_select_stmt(&cte.select, outer_scopes)?;
         let mut mem = MemoryGuard::new(self.options.meter.as_deref());
@@ -681,6 +761,7 @@ impl<'a> QueryExec<'a> {
         cte: &CommonTableExpr,
         existing: &CteMap<'a>,
         outer_scopes: &[EvalScope<'_>],
+        read_once: bool,
     ) -> SqlResult<Option<CteTable<'a>>> {
         // Flatten left-associative compound branches so we handle BOTH single and multiple
         // recursive terms (`base UNION ALL rec1 UNION ALL rec2`), while treating non-self-referencing
@@ -808,38 +889,28 @@ impl<'a> QueryExec<'a> {
             }
             let inner_runner = self
                 .child_with_ctes(existing.clone())
-                .materialize_with(inner_with, outer_scopes)?;
+                .materialize_with(inner_with, None, outer_scopes)?;
             inner_runner.ctes
         } else {
             existing.clone()
         };
 
-        let mut base_body = flat[0].1.clone();
+        let mut base_body = Cow::Borrowed(flat[0].1);
         for (op, b) in &flat[1..rec_start] {
-            base_body = SelectBody::Compound {
+            base_body = Cow::Owned(SelectBody::Compound {
                 span: base_body.span(),
                 op: op.unwrap(),
-                left: Box::new(base_body),
+                left: Box::new(base_body.into_owned()),
                 right: Box::new((*b).clone()),
-            };
+            });
         }
         let key = cte.name.name.to_ascii_lowercase();
-        let terms: Vec<Term> = flat[rec_start..]
+        let mut terms: Vec<Term> = flat[rec_start..]
             .iter()
             .map(|(op, b)| Term {
                 distinct: *op == Some(CompoundOperator::Union),
                 stmt: bare_select((*b).clone()),
-                tagged: match b {
-                    SelectBody::Core(core)
-                        if core
-                            .from
-                            .as_ref()
-                            .is_some_and(|f| !may_be_null_extended(f, &key)) =>
-                    {
-                        Some(bare_select(SelectBody::Core(Box::new(with_queue_column(core)))))
-                    }
-                    _ => None,
-                },
+                tagged: None,
             })
             .collect();
         let any_distinct = terms.iter().any(|t| t.distinct);
@@ -950,6 +1021,11 @@ impl<'a> QueryExec<'a> {
             .iter()
             .map(|t| self.simple_term(t, &key, &columns, &checker, outer_scopes))
             .collect::<SqlResult<Option<Vec<_>>>>()?;
+        if simple.is_none() {
+            for term in &mut terms {
+                term.tagged = tagged(&term.stmt, &key);
+            }
+        }
 
         let mut recursion = Recursion {
             exec: self.child_with_ctes(visible),
@@ -975,8 +1051,18 @@ impl<'a> QueryExec<'a> {
         let on_demand = offset == 0
             && cte.select.order_by_all.is_none()
             && !recursion.exec.is_correlated(&cte.select, outer_scopes);
+        let read_once = read_once && on_demand && recursion.exec.is_deterministic(&cte.select);
         let table = CteTable::new(columns, rows, Rest::Recursion(Box::new(recursion)), mem);
         if on_demand {
+            if read_once {
+                table.read_once.set(true);
+                table.again.set(Some(Box::new(Deferred {
+                    exec: self.child_with_ctes(existing.clone()),
+                    cte: cte.clone(),
+                    narrowed: true,
+                    is_recursive: true,
+                })));
+            }
             return Ok(Some(table));
         }
         table.fill(usize::MAX, usize::MAX, outer_scopes)?;
@@ -1088,22 +1174,31 @@ impl<'a> QueryExec<'a> {
             return Ok(rel);
         }
         let row_cap = reader.cap.filter(|_| reader.filter.is_none());
-        {
-            let rows = match row_cap {
-                Some(cap) => {
-                    cte.fill(cap, cap, &[])?;
-                    cte.rows.borrow()
-                }
-                None => cte.all()?,
-            };
-            let rows = &rows[..rows.len().min(row_cap.unwrap_or(usize::MAX))];
+        let charge = |rows: &[Row]| {
             self.charge_steps((rows.len() as u64).max(1))?;
             let bytes = rows.iter().map(|r| estimate_row_bytes(r)).sum();
-            MemoryGuard::new(self.options.meter.as_deref()).reserve(bytes)?;
-            let mut rel = cte.relation(alias)?;
-            rel.rows = rows.to_vec();
-            Ok(rel)
+            MemoryGuard::new(self.options.meter.as_deref()).reserve(bytes)
+        };
+        if row_cap.is_none() {
+            if let Some(rows) = cte.hand_over()? {
+                charge(&rows)?;
+                let mut rel = cte.relation(alias)?;
+                rel.rows = rows;
+                return Ok(rel);
+            }
         }
+        let rows = match row_cap {
+            Some(cap) => {
+                cte.fill(cap, cap, &[])?;
+                cte.rows.borrow()
+            }
+            None => cte.all()?,
+        };
+        let rows = &rows[..rows.len().min(row_cap.unwrap_or(usize::MAX))];
+        charge(rows)?;
+        let mut rel = cte.relation(alias)?;
+        rel.rows = rows.to_vec();
+        Ok(rel)
     }
 
     /// `FROM cte WHERE ...` with nothing else in `FROM`: only matching rows are copied, and rows

@@ -5,6 +5,8 @@
 //! u GROUP BY org` there is one maximum for each `org`. Such calls are moved to where they belong
 //! before the query runs, see [`crate::eval::with_lifted`].
 
+use std::sync::Arc;
+
 use xdb_parser::{
     ColumnRef, Expr, FromSource, FunctionExpr, OrderingTerm, ResultColumn, SelectBody, SelectCore,
     SelectStmt, Span, WindowRef,
@@ -37,7 +39,7 @@ fn rewrite_all(expr: &mut Expr, f: RewritePart<'_>) -> SqlResult<()> {
 
 fn rewrite_select(select: &mut SelectStmt, f: RewritePart<'_>) -> SqlResult<()> {
     for cte in select.with.iter_mut().flat_map(|with| &mut with.ctes) {
-        rewrite_select(&mut cte.select, f)?;
+        rewrite_select(Arc::make_mut(&mut cte.select), f)?;
     }
     rewrite_body(&mut select.body, f)?;
     for term in select.order_by.iter_mut().flatten() {

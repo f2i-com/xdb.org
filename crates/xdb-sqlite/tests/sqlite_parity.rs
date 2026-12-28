@@ -14454,3 +14454,35 @@ fn a_query_with_its_own_collations_does_not_affect_others() {
         }
     }
 }
+
+/// The rows of a `WITH` table named in one place are handed to their reader instead of copied. Any
+/// other table must still have its rows for the next reader, and `MATERIALIZED` ones the same.
+#[test]
+fn with_tables_can_be_read_once_or_more() {
+    let mut conn = SqliteConnection::open_in_memory(ConnectionOptions::default()).unwrap();
+    conn.execute("CREATE TABLE t(a INT); INSERT INTO t VALUES (1), (3)")
+        .unwrap();
+    let with = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5), \
+                d AS (SELECT i * 2 AS x FROM n), \
+                r AS MATERIALIZED (SELECT i, random() AS v FROM n)";
+    for (query, expected) in [
+        ("SELECT sum(x) FROM d", 30),
+        ("SELECT count(*) FROM (SELECT * FROM d)", 5),
+        ("SELECT sum(i) FROM n JOIN t ON t.a = n.i", 4),
+        ("SELECT count(*) FROM d a JOIN d b ON a.x = b.x", 5),
+        ("SELECT count(*) FROM d FULL JOIN n ON d.x = n.i", 8),
+        ("SELECT sum(x) FROM d WHERE x IN (SELECT i FROM n)", 6),
+        ("SELECT sum((SELECT count(*) FROM d WHERE x > a)) FROM t", 9),
+        (
+            "SELECT count(*) FROM (SELECT x FROM d UNION SELECT i FROM n)",
+            8,
+        ),
+        (
+            "SELECT count(*) FROM r a JOIN r b ON a.i = b.i AND a.v = b.v",
+            5,
+        ),
+    ] {
+        let got = conn.execute(&format!("{with} {query}")).unwrap();
+        assert_eq!(got.rows[0][0].as_i64(), Some(expected), "{query}");
+    }
+}
