@@ -18804,21 +18804,10 @@ fn eval_virtual_columns_with_plan(
     Ok(())
 }
 
+/// A column is in the record twice if the primary key has it with two collations.
 fn build_without_rowid_record_values(table: &TableInfo, row: &[SqlValue]) -> Vec<SqlValue> {
-    let n_stored = table
-        .columns
-        .iter()
-        .filter(|c| c.storage_index.is_some())
-        .count();
-    let mut out = vec![SqlValue::Null; n_stored];
-    for (cid, col) in table.columns.iter().enumerate() {
-        if let Some(si) = col.storage_index {
-            if si < out.len() {
-                out[si] = row[cid].clone();
-            }
-        }
-    }
-    out
+    let columns = table.definition.record_columns.iter();
+    columns.map(|&cid| row[cid].clone()).collect()
 }
 
 fn decode_without_rowid_full_row(

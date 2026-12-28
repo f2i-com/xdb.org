@@ -12085,3 +12085,35 @@ fn conditions_do_not_fail_for_rows_that_are_not_joined() {
         JOIN kinds ON json_extract(a.j, '$.k') = 3";
     assert_eq!(run(&mut conn, on), "3,3; 3,3");
 }
+
+/// The primary key has a column twice, so a row stores it twice.
+#[test]
+fn a_key_with_a_repeated_column_matches_sqlite() {
+    let setup = [
+        r#"CREATE TABLE d(a INT, e TEXT, z INT, v AS (a + 1) STORED, PRIMARY KEY(e COLLATE NOCASE, e COLLATE BINARY)) WITHOUT ROWID"#,
+        r#"INSERT INTO d(a, e, z) VALUES(1, 'x', 5), (2, 'X', 6), (3, 'b', 7)"#,
+    ];
+    let cases = [
+        (
+            r#"UPDATE d SET z = 0 WHERE a = 0"#,
+            r#"-> 1,'x',5,2; 2,'X',6,3; 3,'b',7,4"#,
+        ),
+        (
+            r#"UPDATE d SET a = a + 10 WHERE e = 'x'"#,
+            r#"-> 2,'X',6,3; 3,'b',7,4; 11,'x',5,12"#,
+        ),
+        (
+            r#"UPDATE d SET e = 'B' WHERE e = 'x'"#,
+            r#"-> 1,'B',5,2; 2,'X',6,3; 3,'b',7,4"#,
+        ),
+        (
+            r#"DELETE FROM d WHERE e = 'X'"#,
+            r#"-> 1,'x',5,2; 3,'b',7,4"#,
+        ),
+        (
+            r#"REPLACE INTO d(a, e, z) VALUES(4, 'b', 8)"#,
+            r#"-> 1,'x',5,2; 2,'X',6,3; 4,'b',8,5"#,
+        ),
+    ];
+    check(&setup, &cases, Some(r#"SELECT * FROM d ORDER BY a"#));
+}
