@@ -3517,3 +3517,45 @@ fn pass10_audit_seed_utf8_vacuum_pragmas_deferred_seq_metering_and_c_sqlite_pari
         Some("SELECT (SELECT count(*) FROM main_t) AS mc, (SELECT min(id) FROM main_t) AS mn, (SELECT count(*) FROM wr_t) AS wc, (SELECT seq FROM sqlite_sequence WHERE name='main_t') AS sq"),
     );
 }
+
+/// Keys that grow, like times and most ids, fill the pages of an index. Keys in any other order
+/// still split them into halves.
+#[test]
+fn index_pages_stay_full_when_keys_grow() {
+    let pages = |key: &str, page_size: u32| {
+        let mut conn = SqliteConnection::open_in_memory(ConnectionOptions::default()).unwrap();
+        conn.execute(&format!(
+            "PRAGMA page_size = {page_size};
+             CREATE TABLE t(k TEXT PRIMARY KEY, v INT) WITHOUT ROWID;
+             CREATE TABLE u(id INTEGER PRIMARY KEY, k TEXT, v INT);
+             CREATE INDEX u_k ON u(k);
+             CREATE INDEX u_v ON u(v);"
+        ))
+        .unwrap();
+        for from in (0..6000).step_by(100) {
+            conn.execute(&format!(
+                "WITH RECURSIVE s(i) AS (SELECT {from} UNION ALL SELECT i + 1 FROM s WHERE i < {from} + 99)
+                 INSERT INTO t SELECT printf('key-%06d', {key}), i FROM s;
+                 INSERT INTO u(k, v) SELECT k, v FROM t WHERE v >= {from};"
+            ))
+            .unwrap();
+        }
+        assert_integrity_ok(&mut conn);
+        let one = |sql: &str| conn.query(sql).unwrap().rows[0][0].clone();
+        for sql in [
+            "SELECT count(*) FROM t",
+            "SELECT count(*) FROM u INDEXED BY u_k WHERE k > ''",
+            "SELECT count(*) FROM u INDEXED BY u_v WHERE v >= 0",
+        ] {
+            assert_eq!(one(sql).as_i64(), Some(6000), "{key} {page_size}: {sql}");
+        }
+        conn.page_count()
+    };
+    for page_size in [512, 4096] {
+        let growing = pages("i", page_size);
+        let jumping = pages("i * 7919 % 6007", page_size);
+        let falling = pages("9000 - i", page_size);
+        assert!(growing * 10 < jumping * 9, "{growing} {jumping}");
+        assert!(growing * 10 < falling * 9, "{growing} {falling}");
+    }
+}

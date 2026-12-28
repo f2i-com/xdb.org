@@ -251,26 +251,33 @@ fn read_full_payload(
 
 // ───────────────────────────── Raw page packing ─────────────────────────────
 
+const NO_CELLS: &[&[u8]] = &[];
+
 #[inline]
 fn cell_storage_len(cell_bytes: &[u8]) -> usize {
     cell_bytes.len().max(4)
 }
 
-fn cells_fit(pgno: u32, is_leaf: bool, usable_size: usize, cells: &[Vec<u8>]) -> bool {
+fn cells_fit<C: AsRef<[u8]>>(
+    pgno: u32,
+    is_leaf: bool,
+    usable_size: usize,
+    cells: &[C],
+) -> bool {
     let hdr = if pgno == 1 { HEADER_SIZE } else { 0 };
     let hdr_bytes = hdr + if is_leaf { 8 } else { 12 };
     let ptr_bytes = cells.len() * 2;
-    let body_bytes: usize = cells.iter().map(|c| cell_storage_len(c)).sum();
+    let body_bytes: usize = cells.iter().map(|c| cell_storage_len(c.as_ref())).sum();
     hdr_bytes + ptr_bytes + body_bytes <= usable_size
 }
 
 /// Write a cleanly defragmented B-tree page with `cells` in exact order.
-fn pack_btree_page(
+fn pack_btree_page<C: AsRef<[u8]>>(
     pager: &mut WritePager,
     pgno: u32,
     kind: BtreePageType,
     right_child: u32,
-    cells: &[Vec<u8>],
+    cells: &[C],
 ) -> SqliteResult<()> {
     let usable = pager.usable_size() as usize;
     let is_leaf = kind.is_leaf();
@@ -278,7 +285,7 @@ fn pack_btree_page(
     let ptr_off = hdr + if is_leaf { 8 } else { 12 };
 
     let ptr_end = ptr_off + cells.len() * 2;
-    let total_body: usize = cells.iter().map(|c| cell_storage_len(c)).sum();
+    let total_body: usize = cells.iter().map(|c| cell_storage_len(c.as_ref())).sum();
     if ptr_end.saturating_add(total_body) > usable {
         return Err(SqliteError::corrupt(format!(
             "pack_btree_page overflow on page {pgno}"
@@ -299,6 +306,7 @@ fn pack_btree_page(
 
     let mut content_pos = usable;
     for (i, cell) in cells.iter().enumerate() {
+        let cell = cell.as_ref();
         let alloc = cell_storage_len(cell);
         content_pos -= alloc;
         buf[content_pos..content_pos + cell.len()].copy_from_slice(cell);
@@ -2077,7 +2085,7 @@ fn table_split_leaf(
         }
         let child_pg = pager.allocate_page()?;
         pack_btree_page(pager, child_pg, BtreePageType::TableLeaf, 0, raw_cells)?;
-        pack_btree_page(pager, root_pgno, BtreePageType::TableInterior, child_pg, &[])?;
+        pack_btree_page(pager, root_pgno, BtreePageType::TableInterior, child_pg, NO_CELLS)?;
         return Ok(replaced);
     }
 
@@ -2126,17 +2134,17 @@ fn table_split_leaf(
     Ok(replaced)
 }
 
-/// Add `cell` at `slot` of an interior page, with `new_pg` as the child to its right, without
+/// Add `cell` at `slot` of an interior page of this `kind`, with `new_pg` as the child to its right, without
 /// rebuilding the page. `false`, with nothing changed, if the gap between the cell pointers and
 /// the cells is too small.
-fn table_insert_interior_cell(
+fn insert_interior_cell(
     pager: &mut WritePager,
+    kind: BtreePageType,
     pgno: u32,
     slot: usize,
-    cell: &TableInteriorCell,
+    cell: &[u8],
     new_pg: u32,
 ) -> SqliteResult<bool> {
-    let raw = cell.encode();
     let usable = pager.usable_size() as usize;
     let hdr = if pgno == 1 { HEADER_SIZE } else { 0 };
     let ptrs = hdr + 12;
@@ -2146,10 +2154,10 @@ fn table_insert_interior_cell(
         0 => 65536,
         at => at,
     };
-    if data[hdr] != BtreePageType::TableInterior as u8
+    if data[hdr] != kind as u8
         || slot > n
         || content > usable
-        || ptrs + 2 * (n + 1) + raw.len() > content
+        || ptrs + 2 * (n + 1) + cell.len() > content
     {
         return Ok(false);
     }
@@ -2163,8 +2171,8 @@ fn table_insert_interior_cell(
     }
     let buf = pager.write_page_mut(pgno)?;
     buf[after..after + 4].copy_from_slice(&new_pg.to_be_bytes());
-    let pos = content - raw.len();
-    buf[pos..content].copy_from_slice(&raw);
+    let pos = content - cell.len();
+    buf[pos..content].copy_from_slice(cell);
     buf.copy_within(ptrs + 2 * slot..ptrs + 2 * n, ptrs + 2 * slot + 2);
     buf[ptrs + 2 * slot..ptrs + 2 * slot + 2].copy_from_slice(&(pos as u16).to_be_bytes());
     buf[hdr + 3..hdr + 5].copy_from_slice(&(n as u16 + 1).to_be_bytes());
@@ -2185,7 +2193,8 @@ fn table_insert_siblings_into_parent(
             left_child: left_pg,
             key,
         };
-        if table_insert_interior_cell(pager, parent_pg, child_slot, &cell, new_pg)? {
+        let kind = BtreePageType::TableInterior;
+        if insert_interior_cell(pager, kind, parent_pg, child_slot, &cell.encode(), new_pg)? {
             return Ok(());
         }
     }
@@ -3636,7 +3645,7 @@ fn split_child_into_page1_table(
                 } else {
                     // Single large cell cannot fit after page 1's 100-byte DB header;
                     // keep valid 0-cell TableInterior on page 1 pointing to `child_pg`.
-                    pack_btree_page(pager, root_pgno, BtreePageType::TableInterior, child_pg, &[])?;
+                    pack_btree_page(pager, root_pgno, BtreePageType::TableInterior, child_pg, NO_CELLS)?;
                 }
                 return Ok(());
             }
@@ -4705,17 +4714,7 @@ pub fn index_insert_two_int_asc(
             if try_insert_leaf_cell_in_place(pager, leaf_pgno, ins_idx, &stack_cell[..clen])? {
                 return Ok(false);
             }
-            let (cells, _) = {
-                let data = pager.read_page(leaf_pgno)?;
-                parse_index_cells(data, leaf_pgno, usable)?
-            };
-            let mut raw_cells: Vec<Vec<u8>> = cells.into_iter().map(|c| c.raw).collect();
-            raw_cells.insert(ins_idx, stack_cell[..clen].to_vec());
-            if cells_fit(leaf_pgno, true, usable as usize, &raw_cells) {
-                pack_btree_page(pager, leaf_pgno, BtreePageType::IndexLeaf, 0, &raw_cells)?;
-                return Ok(false);
-            }
-            index_split_leaf(pager, root_pgno, leaf_pgno, &path, raw_cells)?;
+            index_rebuild_leaf_with(pager, root_pgno, leaf_pgno, &path, ins_idx, &stack_cell[..clen])?;
             Ok(false)
         }
     }
@@ -4780,39 +4779,58 @@ pub fn index_insert_with_values(
                 if try_insert_leaf_cell_in_place(pager, leaf_pgno, ins_idx, &stack_cell[..clen])? {
                     return Ok(false);
                 }
-                let (cells, _) = {
-                    let data = pager.read_page(leaf_pgno)?;
-                    parse_index_cells(data, leaf_pgno, usable)?
-                };
-                let mut raw_cells: Vec<Vec<u8>> = cells.into_iter().map(|c| c.raw).collect();
-                raw_cells.insert(ins_idx, stack_cell[..clen].to_vec());
-
-                if cells_fit(leaf_pgno, true, usable as usize, &raw_cells) {
-                    pack_btree_page(pager, leaf_pgno, BtreePageType::IndexLeaf, 0, &raw_cells)?;
-                    return Ok(false);
-                }
-                index_split_leaf(pager, root_pgno, leaf_pgno, &path, raw_cells)?;
+                let cell = &stack_cell[..clen];
+                index_rebuild_leaf_with(pager, root_pgno, leaf_pgno, &path, ins_idx, cell)?;
                 return Ok(false);
             }
             let new_body = build_index_cell_body(pager, payload)?;
             if try_insert_leaf_cell_in_place(pager, leaf_pgno, ins_idx, &new_body)? {
                 return Ok(false);
             }
-            let (cells, _) = {
-                let data = pager.read_page(leaf_pgno)?;
-                parse_index_cells(data, leaf_pgno, usable)?
-            };
-            let mut raw_cells: Vec<Vec<u8>> = cells.into_iter().map(|c| c.raw).collect();
-            raw_cells.insert(ins_idx, new_body);
-
-            if cells_fit(leaf_pgno, true, usable as usize, &raw_cells) {
-                pack_btree_page(pager, leaf_pgno, BtreePageType::IndexLeaf, 0, &raw_cells)?;
-                return Ok(false);
-            }
-            index_split_leaf(pager, root_pgno, leaf_pgno, &path, raw_cells)?;
+            index_rebuild_leaf_with(pager, root_pgno, leaf_pgno, &path, ins_idx, &new_body)?;
             Ok(false)
         }
     }
+}
+
+/// Add `new_cell` as number `ins_idx` to an index leaf page that has no room for it, by splitting
+/// the page, or by rebuilding it if that is enough.
+fn index_rebuild_leaf_with(
+    pager: &mut WritePager,
+    root_pgno: u32,
+    leaf_pgno: u32,
+    path: &[(u32, usize)],
+    ins_idx: usize,
+    new_cell: &[u8],
+) -> SqliteResult<()> {
+    let usable = pager.usable_size();
+    let limits = pager.payload_limits();
+    let page = pager.read_page(leaf_pgno)?.to_vec();
+    let hdr = if leaf_pgno == 1 { HEADER_SIZE } else { 0 };
+    let n_cell = usize::from(read_u16_be(&page, hdr + 3));
+    if page[hdr] != BtreePageType::IndexLeaf as u8
+        || hdr + 8 + 2 * n_cell > page.len()
+        || ins_idx > n_cell
+    {
+        return Err(SqliteError::corrupt(format!(
+            "page {leaf_pgno}: invalid index leaf header"
+        )));
+    }
+    let mut cells = Vec::with_capacity(n_cell + 1);
+    for i in 0..n_cell {
+        let (at, len, _) = inspect_index_leaf_cell(&page, leaf_pgno, usable, limits, i)?;
+        cells.push(&page[at..at + len]);
+    }
+    cells.insert(ins_idx, new_cell);
+    if cells_fit(leaf_pgno, true, usable as usize, &cells) {
+        return pack_btree_page(pager, leaf_pgno, BtreePageType::IndexLeaf, 0, &cells);
+    }
+    if ins_idx == n_cell && n_cell >= 2 {
+        // Keys that grow all go to the end: leave the page full, or it stays half empty.
+        return index_split_leaf_at(pager, root_pgno, leaf_pgno, path, &cells, n_cell - 1);
+    }
+    let mid = choose_index_split_mid(&cells)?;
+    index_split_leaf_at(pager, root_pgno, leaf_pgno, path, &cells, mid)
 }
 
 fn index_split_leaf(
@@ -4822,13 +4840,26 @@ fn index_split_leaf(
     path: &[(u32, usize)],
     raw_cells: Vec<Vec<u8>>,
 ) -> SqliteResult<()> {
+    let cells: Vec<&[u8]> = raw_cells.iter().map(Vec::as_slice).collect();
+    let mid = choose_index_split_mid(&cells)?;
+    index_split_leaf_at(pager, root_pgno, leaf_pgno, path, &cells, mid)
+}
+
+/// Split a leaf page into the cells before number `mid` and those after it.
+fn index_split_leaf_at(
+    pager: &mut WritePager,
+    root_pgno: u32,
+    leaf_pgno: u32,
+    path: &[(u32, usize)],
+    raw_cells: &[&[u8]],
+    mid: usize,
+) -> SqliteResult<()> {
     // Index leaf split promotes middle cell `mid` into parent interior page!
     // Must have >= 3 cells to have non-empty left & right + promoted mid; with 2 cells,
     // left gets 1, mid gets 1, right gets 0 —Wait: SQLite forbids 0-cell non-root leaf!
     // With SQLite's max_local <= ~25% of usable_size, a page overflowing ALWAYS has >= 3 cells!
-    let mid = choose_index_split_mid(&raw_cells)?;
     let left_raw = &raw_cells[..mid];
-    let mid_body = raw_cells[mid].clone();
+    let mid_body = raw_cells[mid];
     let right_raw = &raw_cells[mid + 1..];
 
     if path.is_empty() {
@@ -4838,7 +4869,7 @@ fn index_split_leaf(
         pack_btree_page(pager, right_pg, BtreePageType::IndexLeaf, 0, right_raw)?;
         let mut div = Vec::with_capacity(4 + mid_body.len());
         div.extend_from_slice(&left_pg.to_be_bytes());
-        div.extend_from_slice(&mid_body);
+        div.extend_from_slice(mid_body);
         pack_btree_page(
             pager,
             root_pgno,
@@ -4859,20 +4890,23 @@ fn index_insert_into_parent(
     root_pgno: u32,
     path: &[(u32, usize)],
     left_pg: u32,
-    sep_body: Vec<u8>,
+    sep_body: &[u8],
     right_pg: u32,
 ) -> SqliteResult<()> {
     let (parent_pg, child_slot) = *path.last().expect("path non-empty");
+    let mut new_int_cell = Vec::with_capacity(4 + sep_body.len());
+    new_int_cell.extend_from_slice(&left_pg.to_be_bytes());
+    new_int_cell.extend_from_slice(sep_body);
+    let kind = BtreePageType::IndexInterior;
+    if insert_interior_cell(pager, kind, parent_pg, child_slot, &new_int_cell, right_pg)? {
+        return Ok(());
+    }
     let usable = pager.usable_size();
     let (cells, mut right_child) = {
         let data = pager.read_page(parent_pg)?;
         parse_index_cells(data, parent_pg, usable)?
     };
     let mut raw_cells: Vec<Vec<u8>> = cells.into_iter().map(|c| c.raw).collect();
-
-    let mut new_int_cell = Vec::with_capacity(4 + sep_body.len());
-    new_int_cell.extend_from_slice(&left_pg.to_be_bytes());
-    new_int_cell.extend_from_slice(&sep_body);
 
     if child_slot < raw_cells.len() {
         raw_cells[child_slot][0..4].copy_from_slice(&right_pg.to_be_bytes());
@@ -4965,7 +4999,7 @@ fn index_split_interior(
             root_pgno,
             parent_path,
             pgno,
-            promoted_body,
+            &promoted_body,
             new_right,
         )
     }
@@ -5754,7 +5788,7 @@ fn index_delete_at(
                 hit_pgno,
                 BtreePageType::IndexInterior,
                 right_child,
-                &[],
+                NO_CELLS,
             )?;
             if path.is_empty() {
                 let _ = try_collapse_child_into_root(pager, root_pgno, right_child)?;
@@ -5887,7 +5921,7 @@ fn index_remove_empty_child(
             parent_pg,
             BtreePageType::IndexInterior,
             sibling_pg,
-            &[],
+            NO_CELLS,
         )?;
         let mut sib_path = path.to_vec();
         sib_path.last_mut().unwrap().1 = 0;
@@ -6240,18 +6274,18 @@ fn partition_table_leaf_cells(
 
 /// Choose a balanced split middle index `1..len-1` for IndexLeaf / IndexInterior
 /// (where `cells[mid]` is promoted to parent, leaving non-empty `..mid` and `mid+1..`).
-fn choose_index_split_mid(cells: &[Vec<u8>]) -> SqliteResult<usize> {
+fn choose_index_split_mid<C: AsRef<[u8]>>(cells: &[C]) -> SqliteResult<usize> {
     if cells.len() < 3 {
         return Err(SqliteError::corrupt(format!(
             "cannot split index page with fewer than 3 cells (got {})",
             cells.len()
         )));
     }
-    let total: usize = cells.iter().map(|c| cell_storage_len(c) + 2).sum();
+    let total: usize = cells.iter().map(|c| cell_storage_len(c.as_ref()) + 2).sum();
     let half = total / 2;
     let mut acc = 0usize;
     for (i, c) in cells.iter().enumerate() {
-        acc += cell_storage_len(c) + 2;
+        acc += cell_storage_len(c.as_ref()) + 2;
         if acc >= half && i >= 1 && i + 1 < cells.len() {
             return Ok(i);
         }
