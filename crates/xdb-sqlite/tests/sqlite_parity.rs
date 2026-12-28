@@ -13877,3 +13877,354 @@ fn changes_of_many_keyed_rows_match_sqlite() {
         ),
     );
 }
+
+/// Aggregates and DISTINCT over the rows that a lookup in an index finds, by all kinds of keys and with
+/// conditions that the lookup ensures, or not.
+#[test]
+fn rows_found_through_an_index_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b INT, c REAL, d, e TEXT COLLATE NOCASE)"#,
+        r#"CREATE INDEX t_ab ON t(a, b)"#,
+        r#"CREATE INDEX t_cb ON t(c DESC, b)"#,
+        r#"CREATE INDEX t_db ON t(d, b, a)"#,
+        r#"CREATE INDEX t_e ON t(e, b DESC)"#,
+        r#"INSERT INTO t WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000) SELECT CASE WHEN i % 50 = 0 THEN i * 4000000007 WHEN i % 51 = 0 THEN -i ELSE i * 7 % 6007 END, CASE i % 9 WHEN 8 THEN NULL ELSE char(65 + i % 9) || printf('%.*c', i % 3, 'x') END, CASE i % 11 WHEN 10 THEN NULL ELSE i % 11 END, (i % 40) / 4.0, CASE i % 7 WHEN 0 THEN 1 WHEN 1 THEN 1.5 WHEN 2 THEN '1' WHEN 3 THEN x'31' WHEN 4 THEN NULL ELSE i % 90 END, CASE i % 6 WHEN 0 THEN 'ab' WHEN 1 THEN 'AB' WHEN 2 THEN 'aB ' WHEN 3 THEN NULL ELSE 'b' || i % 20 END FROM n"#,
+        r#"INSERT INTO t VALUES(99999, printf('%.900c', 'L'), 3, 2.5, printf('%.700c', 'L'), 'ab')"#,
+        r#"CREATE TABLE w(p TEXT, n INT, v, x REAL, PRIMARY KEY(p, n DESC)) WITHOUT ROWID"#,
+        r#"CREATE INDEX w_v ON w(v, x)"#,
+        r#"INSERT INTO w SELECT substr(a, 1, 1), id, b, c FROM t WHERE a IS NOT NULL"#,
+        r#"CREATE TABLE s(k INTEGER PRIMARY KEY, x TEXT, y INT)"#,
+        r#"INSERT INTO s VALUES(1, 'A', 1), (2, 'Bx', 1), (3, 'Cxx', NULL), (4, NULL, 2), (5, 'D', 3), (6, 'A', 1)"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT count(*), sum(id), sum(b) FROM t WHERE a = 'A'"#,
+            r#"0,NULL,NULL"#,
+        ),
+        (
+            r#"SELECT count(*), min(id), max(b), avg(c) FROM t WHERE a = 'A' AND b = 9"#,
+            r#"0,NULL,NULL,NULL"#,
+        ),
+        (
+            r#"SELECT count(*), sum(length(d)), total(id), count(a) FROM t WHERE a = 'A' AND b > 3"#,
+            r#"0,NULL,0.0,0"#,
+        ),
+        (
+            r#"SELECT count(*), sum(id), sum(b) FROM t WHERE a = 'A' AND b BETWEEN 2 AND 8 AND a >= 'A'"#,
+            r#"0,NULL,NULL"#,
+        ),
+        (
+            r#"SELECT count(*), min(id), max(b), avg(c) FROM t WHERE a = 'A' AND b IS NULL"#,
+            r#"0,NULL,NULL,NULL"#,
+        ),
+        (
+            r#"SELECT count(*), sum(length(d)), total(id), count(a) FROM t WHERE a IS NULL"#,
+            r#"222,312,16400000614786.0,0"#,
+        ),
+        (
+            r#"SELECT count(*), sum(id), sum(b) FROM t WHERE a > 'F'"#,
+            r#"667,54800001924362,2733"#,
+        ),
+        (
+            r#"SELECT count(*), min(id), max(b), avg(c) FROM t WHERE a >= 'Bx' AND a < 'D' AND b <> 4"#,
+            r#"365,7,9,4.89931506849315"#,
+        ),
+        (
+            r#"SELECT count(*), sum(length(d)), total(id), count(a) FROM t WHERE a BETWEEN 'B' AND 'C' AND c > 5"#,
+            r#"106,150,2200000290297.0,106"#,
+        ),
+        (
+            r#"SELECT count(*), sum(id), sum(b) FROM t WHERE a = 1"#,
+            r#"0,NULL,NULL"#,
+        ),
+        (
+            r#"SELECT count(*), min(id), max(b), avg(c) FROM t WHERE a = 'A' AND a = 'B'"#,
+            r#"0,NULL,NULL,NULL"#,
+        ),
+        (
+            r#"SELECT count(*), sum(length(d)), total(id), count(a) FROM t WHERE b = 3 AND a = 'Dx' AND id > 500"#,
+            r#"17,25,1200000054399.0,17"#,
+        ),
+        (
+            r#"SELECT count(*), sum(id), sum(b) FROM t WHERE c = 2.5"#,
+            r#"51,38000000266063,206"#,
+        ),
+        (
+            r#"SELECT count(*), min(id), max(b), avg(c) FROM t WHERE c = 2.5 AND b < 4"#,
+            r#"19,-1530,3,2.5"#,
+        ),
+        (
+            r#"SELECT count(*), sum(length(d)), total(id), count(a) FROM t WHERE c > 9 AND c <= 9.5"#,
+            r#"100,140,263539.0,89"#,
+        ),
+        (
+            r#"SELECT count(*), sum(id), sum(b) FROM t WHERE c < 1 AND id % 2"#,
+            r#"96,246226,401"#,
+        ),
+        (
+            r#"SELECT count(*), min(id), max(b), avg(c) FROM t WHERE c = '2.5'"#,
+            r#"51,-1530,9,2.5"#,
+        ),
+        (
+            r#"SELECT count(*), sum(length(d)), total(id), count(a) FROM t WHERE d = 1"#,
+            r#"291,291,21000000800721.0,259"#,
+        ),
+        (
+            r#"SELECT count(*), sum(id), sum(b) FROM t WHERE d = '1'"#,
+            r#"286,23400000778339,1170"#,
+        ),
+        (
+            r#"SELECT count(*), min(id), max(b), avg(c) FROM t WHERE d = x'31'"#,
+            r#"286,-1683,9,4.880244755244755"#,
+        ),
+        (
+            r#"SELECT count(*), sum(length(d)), total(id), count(a) FROM t WHERE d > 80"#,
+            r#"630,1386,48000001818140.0,559"#,
+        ),
+        (
+            r#"SELECT count(*), sum(id), sum(b) FROM t WHERE d >= '1' AND d < x'32'"#,
+            r#"573,48000001659200,2343"#,
+        ),
+        (
+            r#"SELECT count(*), min(id), max(b), avg(c) FROM t WHERE d = 1.5 AND b = 7 AND a = 'Bx'"#,
+            r#"3,1664,7,5.25"#,
+        ),
+        (
+            r#"SELECT count(*), sum(length(d)), total(id), count(a) FROM t WHERE d IS NULL AND b = 5"#,
+            r#"26,NULL,6400000077969.0,23"#,
+        ),
+        (
+            r#"SELECT count(*), sum(id), sum(b) FROM t WHERE e = 'AB'"#,
+            r#"668,54600001903457,2735"#,
+        ),
+        (
+            r#"SELECT count(*), min(id), max(b), avg(c) FROM t WHERE e = 'ab' AND b > 5"#,
+            r#"244,-1734,9,4.743852459016393"#,
+        ),
+        (
+            r#"SELECT count(*), sum(length(d)), total(id), count(a) FROM t WHERE e = 'ab' COLLATE BINARY"#,
+            r#"334,1160,54600001001130.0,334"#,
+        ),
+        (
+            r#"SELECT count(*), sum(id), sum(b) FROM t WHERE e COLLATE BINARY = 'AB'"#,
+            r#"334,902327,1368"#,
+        ),
+        (
+            r#"SELECT count(*), min(id), max(b), avg(c) FROM t WHERE e > 'b1' AND b = 4"#,
+            r#"0,NULL,NULL,NULL"#,
+        ),
+        (
+            r#"SELECT count(*), sum(length(d)), total(id), count(a) FROM t WHERE e IN ('Ab', 'B7', 'ab ')"#,
+            r#"1002,2092,112000002868192.0,891"#,
+        ),
+        (
+            r#"SELECT count(*), sum(id), sum(b) FROM t WHERE e = 'ab' AND e COLLATE BINARY <> 'AB'"#,
+            r#"334,54600001001130,1367"#,
+        ),
+        (
+            r#"SELECT count(*), min(id), max(b), avg(c) FROM t WHERE a IN ('A', 'Dx', 'A', NULL, 'nosuch')"#,
+            r#"222,-1938,9,4.870495495495495"#,
+        ),
+        (
+            r#"SELECT count(*), sum(length(d)), total(id), count(a) FROM t WHERE a IN ('A', 'Dx') AND b IN (1, 2, 9)"#,
+            r#"61,88,7800000161090.0,61"#,
+        ),
+        (
+            r#"SELECT count(*), sum(id), sum(b) FROM t WHERE a IN (SELECT x FROM s)"#,
+            r#"446,42000001261391,1820"#,
+        ),
+        (
+            r#"SELECT count(*), min(id), max(b), avg(c) FROM t WHERE a IN (SELECT x FROM s WHERE y = 1) AND b = 1"#,
+            r#"21,7,1,4.892857142857143"#,
+        ),
+        (
+            r#"SELECT count(*), sum(length(d)), total(id), count(a) FROM t WHERE b IN (1, 2) AND a = 'B' || 'x'"#,
+            r#"41,58,400000109584.0,41"#,
+        ),
+        (
+            r#"SELECT count(*), sum(id), sum(b) FROM t WHERE d IN (1, '1', 80, 1.5)"#,
+            r#"869,73400002382869,3556"#,
+        ),
+        (
+            r#"SELECT count(*), min(id), max(b), avg(c) FROM t WHERE c IN (0, 0.25, 9.75, '1')"#,
+            r#"200,-1479,9,2.75"#,
+        ),
+        (
+            r#"SELECT count(*), sum(length(d)), total(id), count(a) FROM t WHERE (a, b) IN (VALUES ('A', 9), ('Dx', 3), ('A', 9), ('Bx', NULL), (NULL, 1))"#,
+            r#"21,29,1200000052784.0,21"#,
+        ),
+        (
+            r#"SELECT count(*), sum(id), sum(b) FROM t WHERE (b, a) IN (VALUES (9, 'A'), (3, 'Dx'))"#,
+            r#"21,1200000052784,63"#,
+        ),
+        (
+            r#"SELECT count(*), min(id), max(b), avg(c) FROM t WHERE (a, b) IN (SELECT x, y FROM s)"#,
+            r#"21,7,1,4.892857142857143"#,
+        ),
+        (
+            r#"SELECT count(*), sum(length(d)), total(id), count(a) FROM t WHERE (a, a) IN (VALUES ('A', 'A'), ('A', 'B'))"#,
+            r#"0,NULL,0.0,0"#,
+        ),
+        (
+            r#"SELECT count(*), sum(id), sum(b) FROM t WHERE (a, id) IN (VALUES ('A', 63), ('Bx', 7))"#,
+            r#"1,7,1"#,
+        ),
+        (
+            r#"SELECT count(*), min(id), max(b), avg(c) FROM t WHERE (a, b, id) IN (VALUES ('Bx', 1, 7), ('Bx', 1, 8))"#,
+            r#"1,7,1,0.25"#,
+        ),
+        (
+            r#"SELECT count(*), sum(length(d)), total(id), count(a) FROM t WHERE (a, b) IN (VALUES ('A', '9'), ('Dx', 3.0), ('Bx', 1.5))"#,
+            r#"21,29,1200000052784.0,21"#,
+        ),
+        (
+            r#"SELECT count(*), sum(id), sum(b) FROM t WHERE (e, b) IN (VALUES ('AB', 1), ('b4', 5))"#,
+            r#"62,4800000152669,62"#,
+        ),
+        (
+            r#"SELECT count(*), min(id), max(b), avg(c) FROM t WHERE (e COLLATE BINARY, b) IN (VALUES ('AB', 1), ('b4', 5))"#,
+            r#"31,5,1,5.169354838709677"#,
+        ),
+        (
+            r#"SELECT count(*), sum(length(d)), total(id), count(a) FROM t WHERE (d, b) IN (VALUES (1, 3), ('1', 2), (x'31', 4))"#,
+            r#"78,78,13000000230552.0,69"#,
+        ),
+        (
+            r#"SELECT count(*), sum(id), sum(b) FROM t WHERE (a, b) = ('A', 9)"#,
+            r#"0,NULL,NULL"#,
+        ),
+        (
+            r#"SELECT count(*), min(id), max(b), avg(c) FROM t WHERE (a, b) > ('F', 5) AND a < 'G'"#,
+            r#"222,13,9,4.875"#,
+        ),
+        (
+            r#"SELECT count(*), sum(length(d)), total(id), count(a) FROM t WHERE a = 'A' AND (b = 1 OR b = 9)"#,
+            r#"0,NULL,0.0,0"#,
+        ),
+        (
+            r#"SELECT count(*), sum(id), sum(b) FROM t WHERE a = 'A' AND b = (SELECT max(y) FROM s) + 6"#,
+            r#"0,NULL,NULL"#,
+        ),
+        (
+            r#"SELECT count(*), min(id), max(b), avg(c) FROM t WHERE a = 'A' AND EXISTS (SELECT 1 FROM s WHERE s.y = t.b)"#,
+            r#"0,NULL,NULL,NULL"#,
+        ),
+        (
+            r#"SELECT count(*), sum(length(d)), total(id), count(a) FROM t WHERE a = 'A' AND NOT b"#,
+            r#"0,NULL,0.0,0"#,
+        ),
+        (
+            r#"SELECT count(*), sum(id), sum(b) FROM t WHERE a = 'A' AND id = 63"#,
+            r#"0,NULL,NULL"#,
+        ),
+        (
+            r#"SELECT count(*), min(id), max(b), avg(c) FROM t WHERE a = 'A' AND rowid > 3000"#,
+            r#"0,NULL,NULL,NULL"#,
+        ),
+        (
+            r#"SELECT count(*), sum(length(d)), total(id), count(a) FROM t WHERE a LIKE 'A%'"#,
+            r#"222,304,18000000577040.0,222"#,
+        ),
+        (
+            r#"SELECT count(*), sum(id), sum(b) FROM t WHERE a = printf('%.900c', 'L')"#,
+            r#"1,99999,3"#,
+        ),
+        (
+            r#"SELECT count(*), min(id), max(b), avg(c) FROM t WHERE a LIKE 'L%' AND b = 3"#,
+            r#"1,99999,3,2.5"#,
+        ),
+        (
+            r#"SELECT count(*), sum(length(d)), total(id), count(a) FROM t WHERE d > 'K' AND d < 'M'"#,
+            r#"1,700,99999.0,1"#,
+        ),
+        (
+            r#"SELECT count(*), sum(id), sum(b) FROM t WHERE a = 'A' AND nosuch = 1"#,
+            r#"error: no such column: nosuch"#,
+        ),
+        (
+            r#"SELECT count(*), min(id), max(b), avg(c) FROM t WHERE a = 'A' AND abs(b, 1)"#,
+            r#"error: wrong number of arguments to function abs()"#,
+        ),
+        (
+            r#"SELECT count(*), sum(length(d)), total(id), count(a) FROM t WHERE a IN ()"#,
+            r#"0,NULL,0.0,0"#,
+        ),
+        (r#"SELECT count(*) FROM t WHERE a = 'A'"#, r#"0"#),
+        (r#"SELECT count(b) FROM t WHERE a = 'A' AND b >= 0"#, r#"0"#),
+        (r#"SELECT sum(c) FROM t WHERE a >= 'G'"#, r#"2173.5"#),
+        (
+            r#"SELECT b, count(*), sum(id) FROM t WHERE a = 'A' GROUP BY b"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT a, count(*), sum(b) FROM t WHERE a > 'D' AND b < 3 GROUP BY a"#,
+            r#"'Dx',61,61; 'Ex',61,62; 'Fxx',60,60; 'Gx',60,60; 'Hx',60,60"#,
+        ),
+        (
+            r#"SELECT e, count(*) FROM t WHERE e >= 'b1' GROUP BY e"#,
+            r#""#,
+        ),
+        (r#"SELECT DISTINCT b FROM t WHERE a = 'A'"#, r#""#),
+        (
+            r#"SELECT DISTINCT a FROM t WHERE a > 'F' AND b = 2"#,
+            r#"'Fxx'; 'Gx'; 'Hx'"#,
+        ),
+        (
+            r#"SELECT DISTINCT b, c FROM t WHERE c > 9.25 AND b < 2"#,
+            r#"0,9.5; 0,9.75; 1,9.5; 1,9.75"#,
+        ),
+        (
+            r#"SELECT count(DISTINCT b), count(DISTINCT id % 10) FROM t WHERE a IN ('A', 'Bx')"#,
+            r#"10,10"#,
+        ),
+        (
+            r#"SELECT group_concat(id) FROM (SELECT id FROM t WHERE a = 'Bx' AND b = 1 ORDER BY id)"#,
+            r#"'7,237,467,930,1160,1393,1623,1853,2086,2316,2779,3009,3472,3702,4165,4395,4858,5088,5551,5781,400000000700'"#,
+        ),
+        (
+            r#"SELECT count(*) FILTER (WHERE b > 5), sum(b) FILTER (WHERE id > 100) FROM t WHERE a = 'A'"#,
+            r#"0,NULL"#,
+        ),
+        (
+            r#"SELECT sum(id) FROM t WHERE c = 2.5 AND d IS NOT NULL HAVING count(*) > 3"#,
+            r#"33000000248794"#,
+        ),
+        (
+            r#"SELECT count(*), sum(n), sum(v), sum(x) FROM w WHERE p = 'A'"#,
+            r#"222,18000000577040,916,1084.25"#,
+        ),
+        (
+            r#"SELECT count(*), sum(n) FROM w WHERE p = 'A' AND n > 1000"#,
+            r#"166,18000000569459"#,
+        ),
+        (
+            r#"SELECT count(*), sum(n) FROM w WHERE p IN ('A', 'C', 'c') AND n < 0"#,
+            r#"13,-13923"#,
+        ),
+        (
+            r#"SELECT count(*), sum(n) FROM w WHERE v = 5"#,
+            r#"162,12600000444218"#,
+        ),
+        (
+            r#"SELECT count(*), sum(n), min(p) FROM w WHERE v = 5 AND x BETWEEN 1 AND 7"#,
+            r#"102,6200000275538,'A'"#,
+        ),
+        (
+            r#"SELECT count(*), sum(n) FROM w WHERE (p, n) IN (VALUES ('A', 63), ('B', 7), ('B', 8))"#,
+            r#"2,70"#,
+        ),
+        (
+            r#"SELECT count(*), sum(n) FROM w WHERE (v, x) IN (VALUES (5, 1.25), (5, 4), (6, 1.5))"#,
+            r#"15,16660"#,
+        ),
+        (
+            r#"SELECT DISTINCT v FROM w WHERE p = 'B'"#,
+            r#"0; 1; 2; 3; 4; 5; 6; 7; 8; 9; NULL"#,
+        ),
+        (
+            r#"SELECT count(*), sum(rowid) FROM w WHERE p = 'A'"#,
+            r#"error: no such column: rowid"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
