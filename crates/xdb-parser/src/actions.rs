@@ -1,6 +1,7 @@
 //! Grammar rule actions for SQLite 3.54.1 (`src/parse.y`) and XDB dialect
 //! additions, dispatched by [`ActionId`].
 
+use crate::row_values;
 use std::collections::HashMap;
 
 use crate::ast::*;
@@ -1576,6 +1577,13 @@ fn is_node(p: &mut Parser<'_>, b: usize, right_slot: usize, op: BinaryOp) -> Sem
     let h = p.h[b].max(p.h[right_slot]) + 1;
     let f = p.f[b] | p.f[right_slot];
     set_pexpr(p, b, h, f);
+    comparison(p, h, op, left, right)
+}
+
+fn comparison(p: &Parser<'_>, height: u32, op: BinaryOp, left: Expr, right: Expr) -> SemVal {
+    if p.spell_out_row_values && height <= row_values::MAX_HEIGHT {
+        return SemVal::Expr(row_values::compare(p.rule_span(), op, left, right));
+    }
     SemVal::Expr(Expr::Binary {
         span: p.rule_span(),
         op,
@@ -1596,13 +1604,9 @@ fn binary_expr(p: &mut Parser<'_>, b: usize, op: BinaryOp) -> SemVal {
     } else {
         fl | fr
     };
-    set_pexpr(p, b, hl.max(hr) + 1, f);
-    SemVal::Expr(Expr::Binary {
-        span: p.rule_span(),
-        op,
-        left: Box::new(left),
-        right: Box::new(right),
-    })
+    let h = hl.max(hr) + 1;
+    set_pexpr(p, b, h, f);
+    comparison(p, h, op, left, right)
 }
 
 fn in_list_action(p: &mut Parser<'_>, b: usize) -> SemVal {
@@ -3667,12 +3671,21 @@ fn run_action_cold(action: ActionId, p: &mut Parser<'_>, b: usize) -> SemVal {
             let f = (p.f[b] | p.f[b + 2] | p.f[b + 4]) & FUNC;
             p.h[b] = h;
             p.f[b] = f;
+            let span = p.rule_span();
+            let operand = take_expr(p, b);
+            let low = take_expr(p, b + 2);
+            let high = take_expr(p, b + 4);
+            if p.spell_out_row_values && !not && h <= row_values::MAX_HEIGHT {
+                if let Some(e) = row_values::between(span, &operand, &low, &high) {
+                    return SemVal::Expr(e);
+                }
+            }
             SemVal::Expr(Expr::Between {
-                span: p.rule_span(),
+                span,
                 not,
-                operand: Box::new(take_expr(p, b)),
-                low: Box::new(take_expr(p, b + 2)),
-                high: Box::new(take_expr(p, b + 4)),
+                operand: Box::new(operand),
+                low: Box::new(low),
+                high: Box::new(high),
             })
         }
         ActionId::ExprInList => in_list_action(p, b),

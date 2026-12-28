@@ -10802,6 +10802,7 @@ pub fn execute_query(
 ) -> SqlResult<QueryResult> {
     let parse_opts = ParseOptions {
         dialect: options.dialect,
+        spell_out_row_values: true,
         ..ParseOptions::default()
     };
     let stmt = match options.meter.as_deref() {

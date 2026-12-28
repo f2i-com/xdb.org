@@ -3204,6 +3204,7 @@ impl SqliteConnection {
             }
             let parse_opts = ParseOptions {
                 dialect: self.dialect,
+                spell_out_row_values: true,
                 ..ParseOptions::default()
             };
             let parsed = if self.pager.is_noop_meter() {
@@ -3373,6 +3374,7 @@ impl SqliteConnection {
 
         let parse_opts = ParseOptions {
             dialect,
+            spell_out_row_values: true,
             ..ParseOptions::default()
         };
         let mut offset = 0usize;

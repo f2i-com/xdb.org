@@ -893,6 +893,7 @@ impl<'a> EqpBuilder<'a> {
             let sub_id = self.emit(parent, format!("CO-ROUTINE {label}"))?;
             let parse_opts = ParseOptions {
                 dialect: self.options.dialect,
+                spell_out_row_values: true,
                 ..ParseOptions::default()
             };
             let parsed = match self.options.meter.as_deref() {

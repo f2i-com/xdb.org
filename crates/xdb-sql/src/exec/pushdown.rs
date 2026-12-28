@@ -384,6 +384,7 @@ impl<'a> QueryExec<'a> {
         }
         let opts = ParseOptions {
             dialect: self.options.dialect,
+            spell_out_row_values: true,
             ..ParseOptions::default()
         };
         let stmt = match self.options.meter.as_deref() {

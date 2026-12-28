@@ -6488,6 +6488,150 @@ fn names_shared_by_using_match_sqlite() {
     check(&setup, &cases, None);
 }
 
+/// Comparisons of row values, which are spelled out so that indexes can be used.
+#[test]
+fn row_value_comparisons_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE m(id INTEGER PRIMARY KEY, room INT, ts INT, body TEXT COLLATE NOCASE, x)"#,
+        r#"INSERT INTO m VALUES (1,1,10,'a',1),(2,1,10,'B',NULL),(3,2,10,'c','1'),(4,1,20,'A',1.0),(5,2,20,'b',2),(6,1,30,NULL,NULL),(7,1,NULL,'d',3),(8,2,30,'D',x'31')"#,
+        r#"CREATE INDEX mt ON m(ts, id)"#,
+        r#"CREATE INDEX mr ON m(room, ts, id)"#,
+        r#"CREATE TABLE p(a INT, b TEXT, v TEXT, PRIMARY KEY (a, b)) WITHOUT ROWID"#,
+        r#"INSERT INTO p VALUES (1,'x','one'),(1,'y','two'),(2,'x','three')"#,
+        r#"CREATE VIEW early AS SELECT id, ts FROM m WHERE (ts, id) < (20, 5)"#,
+        r#"CREATE TABLE log(n)"#,
+        r#"CREATE TRIGGER tr AFTER UPDATE ON p WHEN (new.a, new.b) = (1, 'y') BEGIN INSERT INTO log SELECT id FROM m WHERE (room, ts) = (new.a, 20); END"#,
+        r#"CREATE TABLE ch(a, b, CHECK ((a, b) < (3, 3)))"#,
+        r#"ALTER TABLE m RENAME COLUMN ts TO made"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT id, made FROM m WHERE (made, id) < (20, 5) ORDER BY made DESC, id DESC LIMIT 2"#,
+            r#"4,20; 3,10"#,
+        ),
+        (
+            r#"SELECT id, made FROM m WHERE (made, id) > (10, 2) ORDER BY made, id LIMIT 3"#,
+            r#"3,10; 4,20; 5,20"#,
+        ),
+        (
+            r#"SELECT id FROM m WHERE (made, id) <= (20, 4) ORDER BY id"#,
+            r#"1; 2; 3; 4"#,
+        ),
+        (
+            r#"SELECT id FROM m WHERE (made, id) >= (20, 5) ORDER BY id"#,
+            r#"5; 6; 8"#,
+        ),
+        (
+            r#"SELECT id FROM m WHERE room = 1 AND (made, id) < (30, 6) ORDER BY made DESC, id DESC"#,
+            r#"4; 2; 1"#,
+        ),
+        (
+            r#"SELECT id FROM m WHERE (room, made, id) > (1, 20, 4) ORDER BY id"#,
+            r#"3; 5; 6; 8"#,
+        ),
+        (
+            r#"SELECT id FROM m WHERE (made, id) BETWEEN (10, 2) AND (20, 4) ORDER BY id"#,
+            r#"2; 3; 4"#,
+        ),
+        (
+            r#"SELECT id FROM m WHERE (made, id) NOT BETWEEN (10, 2) AND (20, 4) ORDER BY id"#,
+            r#"1; 5; 6; 8"#,
+        ),
+        (
+            r#"SELECT id FROM m WHERE (body, room) = ('A', 1) ORDER BY id"#,
+            r#"1; 4"#,
+        ),
+        (
+            r#"SELECT id FROM m WHERE (body, x) IS (NULL, NULL)"#,
+            r#"6"#,
+        ),
+        (
+            r#"SELECT id FROM m WHERE (room, x) IS (true, 1) ORDER BY id"#,
+            r#"1; 4"#,
+        ),
+        (r#"SELECT id FROM m WHERE (x, room) = ('1', 2)"#, r#"3"#),
+        (
+            r#"SELECT id FROM m WHERE NOT (made, id) < (20, 5) ORDER BY id"#,
+            r#"5; 6; 8"#,
+        ),
+        (
+            r#"SELECT id, (made, x) < (20, 1), (made, x) = (20, 1), (x, 1) IS (NULL, 1), (x, made) > (1, NULL) FROM m ORDER BY id"#,
+            r#"1,1,0,0,NULL; 2,1,0,1,NULL; 3,1,0,0,1; 4,0,1,0,NULL; 5,0,0,0,1; 6,0,0,1,NULL; 7,NULL,0,0,1; 8,0,0,0,1"#,
+        ),
+        (
+            r#"SELECT (1, NULL) = (2, 3), (NULL, 1) = (NULL, 2), (1, NULL) < (2, 3), (1, NULL) < (1, 3), (NULL, 1) < (1, 2), (2, NULL) < (1, 1)"#,
+            r#"0,0,1,NULL,NULL,0"#,
+        ),
+        (
+            r#"SELECT (1, 2, 3) < (1, 2, 4), (1, 2, 3) <= (1, 2, 3), (1, 2, NULL) >= (1, 1, 5), (1, NULL, 3) > (1, 2, 1)"#,
+            r#"1,1,1,NULL"#,
+        ),
+        (
+            r#"SELECT m.id, p.v FROM m JOIN p ON (p.a, p.b) = (m.room, 'x') WHERE m.id < 4 ORDER BY 1"#,
+            r#"1,'one'; 2,'one'; 3,'three'"#,
+        ),
+        (
+            r#"SELECT m.id, p.v FROM m LEFT JOIN p ON (p.a, p.b) = (m.room, lower(m.body) || '') ORDER BY 1"#,
+            r#"1,NULL; 2,NULL; 3,NULL; 4,NULL; 5,NULL; 6,NULL; 7,NULL; 8,NULL"#,
+        ),
+        (
+            r#"SELECT v FROM p WHERE EXISTS (SELECT 1 FROM m WHERE (m.room, m.made) = (p.a, 30)) ORDER BY v"#,
+            r#"'one'; 'three'; 'two'"#,
+        ),
+        (
+            r#"SELECT id, made FROM early ORDER BY id"#,
+            r#"1,10; 2,10; 3,10; 4,20"#,
+        ),
+        (
+            r#"SELECT room, count(*) FROM m GROUP BY room HAVING (count(*), room) > (3, 1)"#,
+            r#"1,5; 2,3"#,
+        ),
+        (
+            r#"SELECT id FROM m WHERE (room, made) = (1, 2, 3)"#,
+            r#"error: row value misused"#,
+        ),
+        (
+            r#"SELECT id FROM m WHERE (room, made) = 1"#,
+            r#"error: row value misused"#,
+        ),
+        (
+            r#"SELECT id FROM m WHERE (room, nope) < (1, 2)"#,
+            r#"error: no such column: nope"#,
+        ),
+        (
+            r#"SELECT id FROM m WHERE (room, count(*)) = (1, 2)"#,
+            r#"error: misuse of aggregate function count()"#,
+        ),
+        (
+            r#"SELECT id FROM m WHERE (room, (made, id)) = (1, 2)"#,
+            r#"error: row value misused"#,
+        ),
+        (r#"UPDATE p SET v = 'new' WHERE (a, b) = (1, 'y')"#, r#""#),
+        (
+            r#"SELECT * FROM p ORDER BY a, b"#,
+            r#"1,'x','one'; 1,'y','two'; 2,'x','three'"#,
+        ),
+        (r#"SELECT n FROM log ORDER BY n"#, r#""#),
+        (r#"DELETE FROM p WHERE (a, b) > (1, 'x')"#, r#""#),
+        (
+            r#"SELECT * FROM p ORDER BY a, b"#,
+            r#"1,'x','one'; 1,'y','two'; 2,'x','three'"#,
+        ),
+        (r#"INSERT INTO ch VALUES (3, 2)"#, r#""#),
+        (
+            r#"INSERT INTO ch VALUES (3, 3)"#,
+            r#"error: CHECK constraint failed: (a, b) < (3, 3)"#,
+        ),
+        (r#"INSERT INTO ch VALUES (3, NULL)"#, r#""#),
+        (r#"SELECT * FROM ch"#, r#""#),
+        (
+            r#"SELECT sql FROM sqlite_schema WHERE name IN ('early', 'tr') ORDER BY name"#,
+            r#"'CREATE VIEW early AS SELECT id, made FROM m WHERE (made, id) < (20, 5)'; 'CREATE TRIGGER tr AFTER UPDATE ON p WHEN (new.a, new.b) = (1, 'y') BEGIN INSERT INTO log SELECT id FROM m WHERE (room, made) = (new.a, 20); END'"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
 /// Steps charged by `sql` on a database of 2,000 users and 6,000 posts.
 fn steps_for(sql: &str) -> u64 {
     let meter = Arc::new(BudgetMeter::new(ResourceLimits::default()));

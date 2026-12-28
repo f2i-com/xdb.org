@@ -12,6 +12,7 @@ pub mod ast;
 pub mod errors;
 mod lalr_tables;
 pub mod parser;
+mod row_values;
 pub mod schema;
 pub mod text;
 pub mod tokenizer;

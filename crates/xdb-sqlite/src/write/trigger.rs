@@ -181,6 +181,7 @@ pub(crate) fn compile_triggers_for_target(
     let opts = ParseOptions {
         dialect: xdb_parser::Dialect::Xdb,
         schema: true,
+        spell_out_row_values: true,
         ..ParseOptions::default()
     };
     for tr in schema.triggers.iter().rev() {

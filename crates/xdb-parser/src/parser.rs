@@ -44,6 +44,10 @@ pub struct ParseOptions {
     pub max_columns: usize,
     /// `SQLITE_LIMIT_COMPOUND_SELECT` (default 500).
     pub max_compound_select: usize,
+    /// Give comparisons of row values such as `(a, b) < (1, 2)` as comparisons of their parts,
+    /// for which indexes can be used (default false). The parts then appear more than once, so
+    /// this is not for rewriting the source text.
+    pub spell_out_row_values: bool,
 }
 
 impl Default for ParseOptions {
@@ -57,6 +61,7 @@ impl Default for ParseOptions {
             max_parser_depth: 2500,
             max_columns: 2000,
             max_compound_select: 500,
+            spell_out_row_values: false,
         }
     }
 }
@@ -112,6 +117,7 @@ pub struct Parser<'a> {
     pub(crate) max_depth: usize,
     pub(crate) max_columns: usize,
     pub(crate) max_compound: usize,
+    pub(crate) spell_out_row_values: bool,
     pub(crate) limit: usize,
     tables: &'static LalrTables,
     scanner: Scanner<'a>,
@@ -227,6 +233,7 @@ impl<'a> Parser<'a> {
             max_depth: options.max_parser_depth,
             max_columns: options.max_columns,
             max_compound: options.max_compound_select,
+            spell_out_row_values: options.spell_out_row_values,
             limit,
             tables,
             scanner,

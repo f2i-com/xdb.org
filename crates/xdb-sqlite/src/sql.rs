@@ -1960,6 +1960,7 @@ impl<'a> SqliteSqlCatalog<'a> {
         }
         let parse_opts = xdb_parser::ParseOptions {
             dialect: self.options.dialect,
+            spell_out_row_values: true,
             ..xdb_parser::ParseOptions::default()
         };
         let mut parsed = match eff_meter {
@@ -1972,6 +1973,7 @@ impl<'a> SqliteSqlCatalog<'a> {
             {
                 let xdb_opts = xdb_parser::ParseOptions {
                     dialect: xdb_parser::Dialect::Xdb,
+                    spell_out_row_values: true,
                     ..xdb_parser::ParseOptions::default()
                 };
                 parsed = match eff_meter {
