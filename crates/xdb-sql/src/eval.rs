@@ -29,7 +29,7 @@ use crate::functions::{
 use crate::utf8::{text_bytes_of, MemoryGuard};
 
 mod membership;
-use membership::Membership;
+use membership::{Membership, SortedRows};
 mod pred;
 pub(crate) use pred::{find_column, is_row_local, CompiledRowPred, OuterRef};
 mod row_expr;
@@ -393,12 +393,14 @@ pub(crate) struct CachedColumn {
     pub(crate) values: Vec<SqlValue>,
 }
 
-struct CachedSelect<'a> {
-    cols: Vec<String>,
-    affs: Vec<Option<Affinity>>,
-    colls: Vec<ExprCollation>,
-    rows: Vec<Vec<SqlValue>>,
+pub(crate) struct CachedSelect<'a> {
+    pub(crate) cols: Vec<String>,
+    pub(crate) affs: Vec<Option<Affinity>>,
+    pub(crate) colls: Vec<ExprCollation>,
+    pub(crate) rows: Vec<Vec<SqlValue>>,
     sorted_1col: RefCell<SortedIn1ColCache<'a>>,
+    /// To look up row values.
+    sorted_rows: RefCell<Option<Rc<SortedRows<'a>>>>,
     _mem: MemoryGuard<'a>,
 }
 
@@ -567,7 +569,7 @@ impl<'a> EvalEnv<'a> {
     }
 
     /// `first_row`: the caller never looks past the first row.
-    fn get_cached_select(
+    pub(crate) fn get_cached_select(
         &self,
         select: &SelectStmt,
         scopes: &[EvalScope<'_>],
@@ -642,6 +644,7 @@ impl<'a> EvalEnv<'a> {
             colls,
             rows,
             sorted_1col: RefCell::new(Vec::new()),
+            sorted_rows: RefCell::new(None),
             _mem: mem,
         });
         self.subquery_cache
@@ -674,6 +677,7 @@ impl<'a> EvalEnv<'a> {
             colls,
             rows,
             sorted_1col: RefCell::new(Vec::new()),
+            sorted_rows: RefCell::new(None),
             _mem: mem,
         });
         self.in_table_cache
@@ -3046,25 +3050,12 @@ fn eval_in_cached<'a>(
             false,
         ));
     }
+    let mut membership = Membership::new(operand, &cached.affs, &cached.colls, scopes, env)?;
     if check_cols {
-        let (lvals, _, _) = eval_row_vector(operand, scopes, env)?;
-        if cached.cols.len() != lvals.len() {
-            return Err(SqlError::runtime(format!(
-                "sub-select returns {} columns - expected {}",
-                cached.cols.len(),
-                lvals.len()
-            )));
-        }
+        membership.check_width(cached.cols.len())?;
     }
-    eval_in_rows(
-        not,
-        operand,
-        &cached.affs,
-        &cached.colls,
-        &cached.rows,
-        scopes,
-        env,
-    )
+    membership.offer_cached(cached, env)?;
+    Ok((membership.result(not), false))
 }
 
 fn eval_in_select(

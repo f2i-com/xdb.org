@@ -12,6 +12,7 @@ use super::{
     SqlResult, SqlValue, TableScanHint,
 };
 use crate::catalog::{IndexMeta, ScannedRow, TableMeta};
+use crate::eval::CachedSelect;
 use xdb_parser::ColumnRef;
 
 /// Below this many (estimated) rows a full scan beats a list of index seeks.
@@ -546,6 +547,64 @@ impl SeekTarget<'_> {
             SeekCol::Rowid => Affinity::Integer,
             SeekCol::Column(i) => self.tmeta.columns[i].affinity,
         }
+    }
+
+    /// Is it the rowid or the first column of an index?
+    fn leads(&self, col: SeekCol) -> bool {
+        self.is_rowid(col)
+            || matches!(col, SeekCol::Column(i)
+                if self.indexes().any(|ix| ix.key_columns[0] == Some(i)))
+    }
+
+    /// Hint for `(columns) IN (rows)`: a lookup for each row. A column is `None` if the value
+    /// compared is not a column of this table.
+    fn row_in_hint(
+        &self,
+        condition: &Expr,
+        columns: &[Option<SeekCol>],
+        rhs: &CachedSelect<'_>,
+        env: &EvalEnv<'_>,
+    ) -> Option<TableScanHint> {
+        let mut hints = Vec::new();
+        let mut rowids = Vec::new();
+        for row in &rhs.rows {
+            if row.iter().any(SqlValue::is_null) {
+                continue;
+            }
+            let known = columns.iter().enumerate();
+            let terms: Vec<Term<'_>> = known
+                .filter_map(|(i, col)| {
+                    let value = SeekVal {
+                        expr: condition,
+                        value: row[i].clone(),
+                        aff: rhs.affs.get(i).copied().flatten(),
+                        coll: rhs.colls.get(i).cloned().unwrap_or_else(ExprCollation::none),
+                        col_on_left: true,
+                        null_too: false,
+                    };
+                    Some(Term {
+                        col: (*col)?,
+                        kind: TermKind::Eq(value),
+                        conj: 0,
+                    })
+                })
+                .collect();
+            let of_rowid = columns.iter().position(|c| c.is_some_and(|c| self.is_rowid(c)));
+            match of_rowid {
+                Some(i) => rowids.extend(rowid_equal_to(&row[i])),
+                None => hints.push(self.index_eq_hint(&terms, env)?),
+            }
+        }
+        if !rowids.is_empty() {
+            rowids.sort_unstable();
+            rowids.dedup();
+            return Some(TableScanHint::RowidIn { values: rowids });
+        }
+        Some(match hints.len() {
+            0 => TableScanHint::Empty,
+            1 => hints.remove(0),
+            _ => TableScanHint::Union { hints },
+        })
     }
 
     /// Hint for `column IN (values)` compared with affinity `cmp_aff`, if the column can be seeked.
@@ -1096,22 +1155,47 @@ impl QueryExec<'_> {
             else {
                 continue;
             };
-            let Expr::Column(c) = operand.as_ref() else {
-                continue;
+            let is_too_long = || {
+                unfiltered_source_table(select).is_some_and(|(schema, name)| {
+                    let inner = self.catalog.estimate_table_rows(schema, name);
+                    inner.is_none_or(|n| n.saturating_mul(SEEK_COST_ROWS) > est)
+                })
+            };
+            let c = match operand.as_ref() {
+                Expr::Column(c) => c,
+                Expr::Vector { items, .. } => {
+                    let columns: Vec<Option<SeekCol>> = items
+                        .iter()
+                        .map(|e| match e {
+                            Expr::Column(c) => (target.col)(c, tag),
+                            _ => None,
+                        })
+                        .collect();
+                    if !columns.iter().flatten().any(|&c| target.leads(c)) || is_too_long() {
+                        continue;
+                    }
+                    let Ok(Some(rhs)) = env.get_cached_select(select, target.all_scopes, false)
+                    else {
+                        continue;
+                    };
+                    if rhs.cols.len() == items.len()
+                        && seek_list_is_cheaper(rhs.rows.len(), Some(est))
+                    {
+                        if let Some(h) = target.row_in_hint(conj, &columns, &rhs, env) {
+                            return Some(h);
+                        }
+                    }
+                    continue;
+                }
+                _ => continue,
             };
             let Some(col) = (target.col)(c, tag) else {
                 continue;
             };
             let seekable = target.is_rowid(col)
                 || matches!(col, SeekCol::Column(i) if target.leading_index_for_in(i).is_some());
-            if !seekable {
+            if !seekable || is_too_long() {
                 continue;
-            }
-            if let Some((schema, name)) = unfiltered_source_table(select) {
-                let inner = self.catalog.estimate_table_rows(schema, name);
-                if inner.is_none_or(|n| n.saturating_mul(SEEK_COST_ROWS) > est) {
-                    continue;
-                }
             }
             let Ok(Some(rhs)) = env.cached_select_column(select, target.all_scopes) else {
                 continue;

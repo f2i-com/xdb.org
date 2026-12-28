@@ -6632,6 +6632,109 @@ fn row_value_comparisons_match_sqlite() {
     check(&setup, &cases, None);
 }
 
+/// `(a, b) IN (SELECT ...)`, looked up in an index if the table has enough rows.
+#[test]
+fn row_values_in_subqueries_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE p(a INT, b TEXT COLLATE NOCASE, v INT, PRIMARY KEY (a, b)) WITHOUT ROWID"#,
+        r#"INSERT INTO p WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 200) SELECT i / 10, 'k' || (i % 10), i FROM c"#,
+        r#"CREATE TABLE m(id INTEGER PRIMARY KEY, room INT, ts REAL, x)"#,
+        r#"INSERT INTO m WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 200) SELECT i, i % 7, i / 4, CASE WHEN i % 5 THEN i END FROM c"#,
+        r#"CREATE INDEX mr ON m(room, ts)"#,
+        r#"CREATE TABLE w(a, b, c)"#,
+        r#"INSERT INTO w VALUES (1,'K2',5),('3','k4',6),(5,'k6',NULL),(NULL,'k1',1),(7,NULL,2),(1,'k2',3),(99,'k1',4),(2.0,'k3',8),(4,5,9)"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT v FROM p WHERE (a, b) IN (VALUES (1, 'K2'), (3, 'k4'), (1, 'k2'), (50, 'k1'))"#,
+            r#"12; 34"#,
+        ),
+        (
+            r#"SELECT v FROM p WHERE (a, b) IN (SELECT a, b FROM w) ORDER BY v"#,
+            r#"12; 23; 34; 56"#,
+        ),
+        (
+            r#"SELECT v FROM p WHERE (b, a) IN (SELECT b, a FROM w) ORDER BY v"#,
+            r#"12; 23; 34; 56"#,
+        ),
+        (
+            r#"SELECT v FROM p WHERE (a, b) IN (SELECT a, b FROM w WHERE c > 5) ORDER BY v"#,
+            r#"23; 34"#,
+        ),
+        (
+            r#"SELECT count(*) FROM p WHERE (a, b) NOT IN (SELECT a, b FROM w)"#,
+            r#"167"#,
+        ),
+        (
+            r#"SELECT count(*) FROM p WHERE (a, b) NOT IN (SELECT a, b FROM w WHERE a + b IS NOT NULL AND c <> 1)"#,
+            r#"197"#,
+        ),
+        (
+            r#"SELECT count(*) FROM p WHERE ((a, b) IN (SELECT a, b FROM w)) IS NULL"#,
+            r#"29"#,
+        ),
+        (
+            r#"SELECT v FROM p WHERE (a, v) IN (SELECT a, c FROM w)"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT v FROM p WHERE (a, lower(b)) IN (SELECT a, lower(b) FROM w) ORDER BY v"#,
+            r#"12; 23; 34; 56"#,
+        ),
+        (
+            r#"SELECT v FROM p WHERE (a, b) IN (SELECT a, b FROM w WHERE a IS NULL)"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT v FROM p WHERE (a, b) IN (SELECT a, b COLLATE BINARY FROM w) ORDER BY v"#,
+            r#"12; 23; 34; 56"#,
+        ),
+        (
+            r#"SELECT id FROM m WHERE (room, ts) IN (VALUES (3, 10), ('4', 2.0), (5, '11')) ORDER BY id"#,
+            r#"11; 47"#,
+        ),
+        (
+            r#"SELECT id FROM m WHERE (id, room) IN (VALUES (10, 3), (11, 3), (12, 5), (10, 3)) ORDER BY id"#,
+            r#"10; 12"#,
+        ),
+        (
+            r#"SELECT id FROM m WHERE (id, x) IN (SELECT c, c FROM w) ORDER BY id"#,
+            r#"1; 2; 3; 4; 6; 8; 9"#,
+        ),
+        (
+            r#"SELECT id FROM m WHERE (room, x) IN (VALUES (1, 1), (1, 8), (2, 9), (3, NULL)) ORDER BY id"#,
+            r#"1; 8; 9"#,
+        ),
+        (
+            r#"SELECT id FROM m WHERE (room, id) IN (VALUES (1, 1), (1, 9)) OR (room, ts) IN (VALUES (2, 4), (2, 6)) ORDER BY id"#,
+            r#"1; 16"#,
+        ),
+        (
+            r#"SELECT m.id, p.v FROM m JOIN p ON (p.a, p.b) IN (VALUES (1, 'k1'), (2, 'k2')) WHERE m.id < 3 ORDER BY 1, 2"#,
+            r#"1,11; 1,22; 2,11; 2,22"#,
+        ),
+        (
+            r#"SELECT v FROM p WHERE (a, b) IN (SELECT a FROM w)"#,
+            r#"error: sub-select returns 1 columns - expected 2"#,
+        ),
+        (
+            r#"SELECT v FROM p WHERE (a, b) IN (VALUES (1, 'k1', 2))"#,
+            r#"error: sub-select returns 3 columns - expected 2"#,
+        ),
+        (
+            r#"UPDATE m SET x = -1 WHERE (room, ts) IN (VALUES (1, 2), (3, 6))"#,
+            r#""#,
+        ),
+        (r#"SELECT id FROM m WHERE x = -1 ORDER BY id"#, r#""#),
+        (
+            r#"DELETE FROM p WHERE (a, b) IN (SELECT a, b FROM w)"#,
+            r#""#,
+        ),
+        (r#"SELECT count(*), sum(v) FROM p"#, r#"200,20100"#),
+    ];
+    check(&setup, &cases, None);
+}
+
 /// Steps charged by `sql` on a database of 2,000 users and 6,000 posts.
 fn steps_for(sql: &str) -> u64 {
     let meter = Arc::new(BudgetMeter::new(ResourceLimits::default()));
