@@ -4,25 +4,27 @@
 //! once per row. Names, affinities, collations and the index to use are the same every time, so a
 //! [`TableProbe`] works them out once and then only takes the values of the current outer row.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use super::aliases::rewrite_columns;
+use super::distinct::RowDedup;
 use super::ordered::hint_in_order;
 use super::planner::{
     coerce_seek_value, expr_is_seek_const, narrow_bounds, rowid_equal_to, FixedSeek,
 };
-use super::{
-    compare_ordered_val, expr_collation, expr_contains_aggregate, expr_contains_window,
-    is_rowid_column_ref, is_valid_schema_name, match_table_col_ref, split_column_meta, Affinity,
-    BinaryOp, Bound, Collation, CompiledRowPred, EvalEnv, EvalScope, Expr,
-    FromSource, LimitClause, NullsOrder, OrderingTerm, QueryExec, ResultColumn, RowOrder,
-    ScopeColumn, SelectBody, SelectCore, SelectStmt, SortOrder, SqlResult, SqlValue, TableScanHint,
-};
+use super::*;
+use xdb_core::value::boolean_value_enc;
+use xdb_parser::ColumnRef;
+
 use crate::catalog::{PreparedLookup, TableMeta, VisitRow};
-use crate::eval::{eval_expr, find_column, is_row_local, OuterRef, Probe, Probed};
+use crate::eval::{
+    eval_expr, eval_expr_tagged, find_column, is_row_local, OuterRef, Probe, Probed,
+};
+use crate::functions::FunctionContext;
 
 /// What the subquery returns for the rows that pass its `WHERE`.
 enum Answer<'x> {
@@ -31,18 +33,48 @@ enum Answer<'x> {
     /// The value of an expression in the first row.
     First(Term),
     CountRows,
-    Aggregate {
-        name: String,
-        arg: Term,
-        collation: Option<&'x Collation>,
-        /// The rows come in the order of `arg`, so that the first value is the result.
-        first_value: bool,
-    },
+    Aggregates(Aggregates<'x>),
+}
+
+/// An expression with aggregates, and no other use of the table's columns.
+struct Aggregates<'x> {
+    calls: Vec<Call<'x>>,
+    /// `None` if it is the only call.
+    result: Option<Expr>,
+    /// The rows come in the order of this column, the argument of the only call, which is a `min()`
+    /// or `max()`. Its first value is the result.
+    first_of: Option<usize>,
+}
+
+struct Call<'x> {
+    call: FunctionExpr,
+    args: Vec<Term>,
+    /// Of the first argument.
+    collation: Option<&'x Collation>,
+    /// For arguments that are not JSON.
+    ctx: FunctionContext<'x>,
+}
+
+/// The state of a [`Call`].
+struct Running<'x> {
+    acc: Box<dyn AggregateAcc>,
+    /// For `DISTINCT`.
+    seen: Option<Box<RowDedup<'x>>>,
 }
 
 enum Term {
     Column(usize),
     Expr(Expr),
+}
+
+impl Term {
+    fn new(e: &Expr, columns: &[ScopeColumn]) -> Self {
+        let column = match e {
+            Expr::Column(c) => find_column(c, columns, &[], &[]),
+            _ => None,
+        };
+        column.map_or_else(|| Self::Expr(e.clone()), Self::Column)
+    }
 }
 
 /// Where a value of a [`Seek`] comes from.
@@ -309,6 +341,81 @@ impl<'a> QueryExec<'a> {
         })
     }
 
+    /// `None` if `e` uses columns of the table outside of the aggregates, or an aggregate is not of
+    /// the simple kind.
+    fn aggregates_in<'x>(
+        &'x self,
+        e: &Expr,
+        columns: &[ScopeColumn],
+        outer_scopes: &[EvalScope<'_>],
+        env: &EvalEnv<'x>,
+    ) -> SqlResult<Option<Aggregates<'x>>> {
+        let is_call = |e: &Expr| match e {
+            Expr::Function(f) => {
+                let functions = &self.options.functions;
+                f.over.is_none() && functions.is_aggregate(&f.name.name, f.args.len(), f.star)
+            }
+            _ => false,
+        };
+        fn is_plain(
+            e: &Expr,
+            is_call: &dyn Fn(&Expr) -> bool,
+            is_column: &dyn Fn(&ColumnRef) -> bool,
+        ) -> bool {
+            match e {
+                Expr::Column(c) => !is_column(c),
+                Expr::Subquery { .. }
+                | Expr::Exists { .. }
+                | Expr::InSelect { .. }
+                | Expr::InTable { .. } => false,
+                e if is_call(e) => true,
+                e => xdb_parser::expr_children(e)
+                    .into_iter()
+                    .all(|c| is_plain(c, is_call, is_column)),
+            }
+        }
+        let is_column = |c: &ColumnRef| find_column(c, columns, &[], &[]).is_some();
+        if expr_contains_window(e) || !is_plain(e, &is_call, &is_column) {
+            return Ok(None);
+        }
+        let mut found = Vec::new();
+        collect_aggregates(e, self.options, &mut found);
+        let mut scopes = outer_scopes.to_vec();
+        scopes.push(EvalScope::simple(columns, &[]));
+        let mut calls = Vec::with_capacity(found.len());
+        for call in found {
+            let is_distinct = call.quantifier == Some(DistinctKind::Distinct);
+            let mut parts = call.args.iter().chain(call.filter.as_deref());
+            if call.order_by.is_some()
+                || !parts.all(|e| is_row_local(e, self.options))
+                || (is_distinct && call.args.len() != 1)
+                || self
+                    .options
+                    .functions
+                    .create_aggregate(&call.name.name, call.args.len(), call.star)
+                    .is_err()
+            {
+                return Ok(None);
+            }
+            let collation = match call.args.first() {
+                Some(e) => expr_collation(e, &scopes).name,
+                None => None,
+            };
+            let collation = env.lookup_opt_collation(collation.as_deref())?;
+            calls.push(Call {
+                args: call.args.iter().map(|e| Term::new(e, columns)).collect(),
+                collation,
+                ctx: env.fn_ctx.with_collation_and_json_mask(collation, 0),
+                call: call.clone(),
+            });
+        }
+        Ok(Some(Aggregates {
+            calls,
+            result: (!is_call(e)).then(|| e.clone()),
+            first_of: None,
+        }))
+    }
+
     /// `None` if `stmt` is not of the simple kind.
     pub(super) fn table_probe<'x>(
         &'x self,
@@ -353,43 +460,25 @@ impl<'a> QueryExec<'a> {
         let columns = Self::build_table_rel_meta(&tmeta, &alias).columns;
 
         let env = self.make_env();
-        let term = |e: &Expr| match e {
-            Expr::Column(c) => find_column(c, &columns, &[], &[])
-                .map_or_else(|| Term::Expr(e.clone()), Term::Column),
-            _ => Term::Expr(e.clone()),
-        };
         let mut answer = match core.columns.as_slice() {
             [ResultColumn::Expr(re)] if is_row_local(&re.expr, self.options) => {
-                Answer::First(term(&re.expr))
+                Answer::First(Term::new(&re.expr, &columns))
             }
             [ResultColumn::Expr(re)] if expr_contains_aggregate(&re.expr, self.options) => {
-                let Expr::Function(f) = &re.expr else {
-                    return Ok(None);
-                };
-                let name = f.name.name.to_ascii_lowercase();
-                if f.over.is_some()
-                    || f.filter.is_some()
-                    || f.order_by.is_some()
-                    || f.quantifier.is_some()
-                {
-                    return Ok(None);
-                }
-                match (name.as_str(), f.args.as_slice()) {
-                    ("count", []) => Answer::CountRows,
-                    ("count" | "sum" | "total" | "avg" | "min" | "max", [arg])
-                        if !f.star && is_row_local(arg, self.options) =>
-                    {
-                        let mut scopes = outer_scopes.to_vec();
-                        scopes.push(EvalScope::simple(&columns, &[]));
-                        let collation = expr_collation(arg, &scopes).name;
-                        Answer::Aggregate {
-                            name,
-                            arg: term(arg),
-                            collation: env.lookup_opt_collation(collation.as_deref())?,
-                            first_value: false,
-                        }
+                let counts_rows = matches!(&re.expr, Expr::Function(f)
+                    if f.name.name.eq_ignore_ascii_case("count")
+                        && f.args.is_empty()
+                        && f.quantifier.is_none()
+                        && f.filter.is_none()
+                        && f.order_by.is_none()
+                        && f.over.is_none());
+                if counts_rows {
+                    Answer::CountRows
+                } else {
+                    match self.aggregates_in(&re.expr, &columns, outer_scopes, &env)? {
+                        Some(aggregates) => Answer::Aggregates(aggregates),
+                        None => return Ok(None),
                     }
-                    _ => return Ok(None),
                 }
             }
             items => {
@@ -458,19 +547,10 @@ impl<'a> QueryExec<'a> {
             })
         };
         note(condition)?;
-        if let Answer::First(Term::Expr(e)) | Answer::Aggregate { arg: Term::Expr(e), .. } = &answer
+        if let (Answer::First(_) | Answer::Aggregates(_), [ResultColumn::Expr(re)]) =
+            (&answer, core.columns.as_slice())
         {
-            note(e)?;
-        }
-        if let Answer::First(Term::Column(i))
-        | Answer::Aggregate {
-            arg: Term::Column(i),
-            ..
-        } = &answer
-        {
-            if !needed.contains(i) {
-                needed.push(*i);
-            }
+            note(&re.expr)?;
         }
         if !all_known {
             return Ok(None);
@@ -505,26 +585,37 @@ impl<'a> QueryExec<'a> {
                 };
                 // `min` and `max` of a column that the rows can be sorted by.
                 let mut to_first_value = None;
-                if let Answer::Aggregate {
-                    name,
-                    arg: Term::Column(i),
-                    collation,
-                    first_value,
-                } = &mut answer
-                {
-                    let by_value = RowOrder {
-                        column: Some(*i),
-                        collation: match collation {
-                            Some(Collation::Builtin { kind, .. }) => kind.name(),
-                            Some(_) => "",
-                            None => "BINARY",
-                        },
-                        desc: name == "max",
+                if let Answer::Aggregates(aggregates) = &mut answer {
+                    let extreme = match aggregates.calls.as_slice() {
+                        [Call {
+                            call,
+                            args,
+                            collation,
+                            ..
+                        }] if call.filter.is_none() => {
+                            let is = |name: &str| call.name.name.eq_ignore_ascii_case(name);
+                            match args.as_slice() {
+                                [Term::Column(i)] if is("min") || is("max") => {
+                                    Some((*i, *collation, is("max")))
+                                }
+                                _ => None,
+                            }
+                        }
+                        _ => None,
                     };
-                    if name == "min" || name == "max" {
+                    if let Some((column, collation, desc)) = extreme {
+                        let by_value = RowOrder {
+                            column: Some(column),
+                            collation: match collation {
+                                Some(Collation::Builtin { kind, .. }) => kind.name(),
+                                Some(_) => "",
+                                None => "BINARY",
+                            },
+                            desc,
+                        };
                         to_first_value = hint_in_order(&tmeta, &seek.hint, &by_value)
                             .and_then(|hint| Some((prepare(&hint, Some(&by_value))?, hint)));
-                        *first_value = to_first_value.is_some();
+                        aggregates.first_of = to_first_value.is_some().then_some(column);
                     }
                 }
                 if let Some((lookup, hint)) = to_first_value {
@@ -590,14 +681,127 @@ impl<'x> TableProbe<'x, '_> {
         row: &[SqlValue],
         outer_scopes: &[EvalScope<'_>],
     ) -> SqlResult<SqlValue> {
+        Ok(self.tagged_value(term, row, outer_scopes)?.0.into_owned())
+    }
+
+    /// The value, and whether it is JSON.
+    fn tagged_value<'r>(
+        &self,
+        term: &Term,
+        row: &'r [SqlValue],
+        outer_scopes: &[EvalScope<'_>],
+    ) -> SqlResult<(Cow<'r, SqlValue>, bool)> {
         match term {
-            Term::Column(i) => Ok(row[*i].clone()),
+            Term::Column(i) => Ok((Cow::Borrowed(&row[*i]), false)),
             Term::Expr(e) => {
                 let mut scopes = outer_scopes.to_vec();
                 scopes.push(EvalScope::simple(&self.columns, row));
-                eval_expr(e, &scopes, &self.env)
+                let (v, is_json) = eval_expr_tagged(e, &scopes, &self.env)?;
+                Ok((Cow::Owned(v), is_json))
             }
         }
+    }
+
+    fn start(&self, call: &Call<'x>) -> SqlResult<Running<'x>> {
+        let Call {
+            call, collation, ..
+        } = call;
+        let options = self.exec.options;
+        let seen = match (call.quantifier, collation) {
+            (Some(DistinctKind::Distinct), Some(c)) => Some(*c),
+            (Some(DistinctKind::Distinct), None) => Some(self.env.lookup_collation("BINARY")?),
+            _ => None,
+        };
+        Ok(Running {
+            acc: options.functions.create_aggregate(
+                &call.name.name,
+                call.args.len(),
+                call.star,
+            )?,
+            seen: seen.map(|c| Box::new(RowDedup::new(&[c], options.meter.as_deref()))),
+        })
+    }
+
+    /// Pass a row to an aggregate.
+    fn step(
+        &self,
+        call: &Call<'x>,
+        running: &mut Running<'x>,
+        mem: &mut MemoryGuard<'_>,
+        row: &[SqlValue],
+        outer_scopes: &[EvalScope<'_>],
+    ) -> SqlResult<()> {
+        let options = self.exec.options;
+        if let Some(filter) = &call.call.filter {
+            let mut scopes = outer_scopes.to_vec();
+            scopes.push(EvalScope::simple(&self.columns, row));
+            let v = eval_expr(filter, &scopes, &self.env)?;
+            if !boolean_value_enc(&v, false, options.collations.encoding()) {
+                return Ok(());
+            }
+        }
+        let mut json = 0u64;
+        let one;
+        let mut many = Vec::new();
+        let args: &[SqlValue] = match call.args.as_slice() {
+            [] => &[],
+            [arg] => {
+                let (v, is_json) = self.tagged_value(arg, row, outer_scopes)?;
+                json = u64::from(is_json);
+                one = v;
+                std::slice::from_ref(&*one)
+            }
+            args => {
+                for (n, arg) in args.iter().enumerate() {
+                    let (v, is_json) = self.tagged_value(arg, row, outer_scopes)?;
+                    if is_json && n < 64 {
+                        json |= 1 << n;
+                    }
+                    many.push(v.into_owned());
+                }
+                &many
+            }
+        };
+        if let Some(seen) = &mut running.seen {
+            if !seen.insert(args, options)? {
+                return Ok(());
+            }
+        }
+        let before = running.acc.heap_bytes();
+        if json == 0 {
+            running.acc.step(args, &call.ctx)?;
+        } else {
+            let ctx = call.ctx.with_collation_and_json_mask(call.collation, json);
+            running.acc.step(args, &ctx)?;
+        }
+        mem.reserve(running.acc.heap_bytes().saturating_sub(before))
+    }
+
+    /// The value of the subquery from the finished aggregates.
+    fn finish(
+        &self,
+        aggregates: &Aggregates<'x>,
+        running: Vec<Running<'x>>,
+        outer_scopes: &[EvalScope<'_>],
+    ) -> SqlResult<SqlValue> {
+        let mut results = PrecomputedRow::with_capacity(running.len());
+        for (Call { call, ctx, .. }, state) in aggregates.calls.iter().zip(running) {
+            let is_json = state.acc.is_json();
+            let v = state.acc.finalize(ctx)?;
+            if aggregates.result.is_none() {
+                return Ok(v);
+            }
+            results.push(call.span.start, call.span.end, v, is_json);
+        }
+        let Some(result) = &aggregates.result else {
+            return Ok(SqlValue::Null);
+        };
+        let mut scope = EvalScope::simple(&self.columns, &[]);
+        scope.precomputed = Some(&results.slots);
+        scope.precomputed_json = Some(&results.is_json);
+        let mut scopes = outer_scopes.to_vec();
+        scopes.push(scope);
+        eval_expr(result, &scopes, &self.env)
     }
 
     /// Call `f` for the rows that pass the condition until it returns false. The result is false if
@@ -663,7 +867,7 @@ impl Probe for TableProbe<'_, '_> {
     }
 
     fn first_row(&self, outer_scopes: &[EvalScope<'_>], exists: bool) -> SqlResult<Probed> {
-        let is_aggregate = matches!(self.answer, Answer::CountRows | Answer::Aggregate { .. });
+        let is_aggregate = matches!(self.answer, Answer::CountRows | Answer::Aggregates(_));
         if !self.suits(outer_scopes)
             || (exists && is_aggregate)
             || (!exists && matches!(self.answer, Answer::Any))
@@ -708,30 +912,24 @@ impl Probe for TableProbe<'_, '_> {
                     false => Probed::Unsuited,
                 })
             }
-            Answer::Aggregate {
-                name,
-                arg,
-                collation,
-                first_value,
-            } => {
-                let functions = &self.exec.options.functions;
-                let mut acc = functions.create_aggregate(name, 1, false)?;
-                let ctx = self.env.fn_ctx.with_collation_and_json_mask(*collation, 0);
+            Answer::Aggregates(aggregates) => {
+                let calls = &aggregates.calls;
+                let mut running = calls
+                    .iter()
+                    .map(|call| self.start(call))
+                    .collect::<SqlResult<Vec<_>>>()?;
+                let mut mem = self.exec.make_mem_guard();
                 let usable = self.for_each_row(outer_scopes, &mut state, &mut |_, row| {
-                    match arg {
-                        Term::Column(i) => {
-                            acc.step(std::slice::from_ref(&row[*i]), &ctx)?;
-                            // The smallest values are NULL, which do not count.
-                            return Ok(!first_value || row[*i].is_null());
-                        }
-                        Term::Expr(_) => acc.step(&[self.value(arg, row, outer_scopes)?], &ctx)?,
+                    for (call, state) in calls.iter().zip(&mut running) {
+                        self.step(call, state, &mut mem, row, outer_scopes)?;
                     }
-                    Ok(true)
+                    // The smallest values are NULL, which do not count.
+                    Ok(aggregates.first_of.is_none_or(|i| row[i].is_null()))
                 })?;
                 if !usable {
                     return Ok(Probed::Unsuited);
                 }
-                Ok(Probed::Row(acc.finalize(&ctx)?))
+                Ok(Probed::Row(self.finish(aggregates, running, outer_scopes)?))
             }
         }
     }
