@@ -131,7 +131,8 @@ test('the endless query stops at the same step every time', () => {
   for (const steps of [100_000, 1_000_000, 5_000_000]) {
     const one = runEndless(steps)
     assert.equal(one.message, runEndless(steps).message)
-    assert.equal(one.steps, steps)
+    // The next bit of work may take more steps than are left.
+    assert.ok(one.steps <= steps && one.steps > steps - 10, `stopped at ${one.steps} of ${steps}`)
   }
 })
 

@@ -160,8 +160,8 @@ export function Home({ engine }: { engine: Engine }) {
           <div>
             <dt>Is it as fast as SQLite?</dt>
             <dd>
-              It depends on the query, and on your device. <a href="/benchmarks/">Run both in this browser</a> and see: the comparison
-              includes work that XDB does slowly.
+              For some work it’s faster and for some slower, and your device matters too.{' '}
+              <a href="/benchmarks/">Run both in this browser</a> and see.
             </dd>
           </div>
           <div>

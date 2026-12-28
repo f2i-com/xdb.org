@@ -290,7 +290,9 @@ const tests = {
     await page.waitForFunction(() => /300 rows changed/.test(document.querySelector('.bench .summary').textContent))
     await page.locator('.map .changed').nth(3).click()
     assert.match(await page.textContent('.page-facts'), /Before: .* Now: |changed its bytes|added it/)
-    await page.click('.page-facts .link >> nth=0')
+    // Up from the last page that changed, a leaf at the end of the file.
+    await page.locator('.map .changed').last().click()
+    await page.click('.page-facts div:has(dt:text-is("Parent")) .link')
     assert.match(await page.textContent('.page-facts'), /Points to/)
   },
 
@@ -304,7 +306,7 @@ const tests = {
     await page.click('.bench >> text=Stop')
     await page.waitForSelector('text=Stopped. The database is as it was before that run.')
     await page.click('text=Run the endless query')
-    await page.waitForSelector('text=/Stopped at 1,000,\\d+ steps/', { timeout: long })
+    await page.waitForSelector('text=/Stopped at (999,99\\d|1,000,000) steps/', { timeout: long })
   },
 
   async 'both pages fit every width'(page) {
