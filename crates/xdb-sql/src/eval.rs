@@ -26,7 +26,7 @@ use crate::functions::{
     json::eval_json_arrow_metered,
     like_values, FunctionContext, GLOB_INFO, LIKE_CASE_SENSITIVE_INFO, LIKE_INFO,
 };
-use crate::utf8::{text_bytes_of, MemoryGuard};
+use crate::utf8::{text_bytes_in, MemoryGuard};
 
 mod lifted;
 pub(crate) use lifted::{lifted_column, lifted_parts, with_lifted, with_values_of};
@@ -2122,7 +2122,11 @@ fn binary_values(
         BinaryOp::LShift => bitwise_enc(BitOp::ShiftLeft, lv, rv, enc),
         BinaryOp::RShift => bitwise_enc(BitOp::ShiftRight, lv, rv, enc),
         BinaryOp::Concat => {
-            let (Some(lb), Some(rb)) = (text_bytes_of(lv), text_bytes_of(rv)) else {
+            let (mut l_digits, mut r_digits) = ([0; 24], [0; 24]);
+            let (Some(lb), Some(rb)) = (
+                text_bytes_in(lv, &mut l_digits),
+                text_bytes_in(rv, &mut r_digits),
+            ) else {
                 return Ok((SqlValue::Null, false));
             };
             let total = lb

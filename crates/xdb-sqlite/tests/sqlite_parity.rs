@@ -13230,3 +13230,150 @@ fn updates_of_many_rows_match_sqlite() {
         ),
     );
 }
+
+/// INSERTs of many rows, which are added page by page: with and without conflicts, in several
+/// orders, to empty and other tables, with sizes that need new pages.
+#[test]
+fn inserts_of_many_rows_match_sqlite() {
+    let setup = [
+        r#"PRAGMA page_size = 512"#,
+        r#"CREATE TABLE s(i INTEGER PRIMARY KEY, a, b, c)"#,
+        r#"INSERT INTO s WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300) SELECT i, i * 7919 % 301, substr('abcdefghij', i % 9) || (i % 13), CASE i % 11 WHEN 0 THEN NULL WHEN 1 THEN i / 2.0 WHEN 2 THEN '' || i ELSE i END FROM n"#,
+        r#"CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b TEXT NOT NULL, c REAL, d DEFAULT 'dd')"#,
+        r#"CREATE UNIQUE INDEX t_a ON t(a)"#,
+        r#"CREATE INDEX t_bc ON t(b COLLATE NOCASE, c DESC)"#,
+        r#"CREATE INDEX t_b ON t(b)"#,
+        r#"INSERT INTO t(id, a, b, c) VALUES(10, 1000, 'zz', 1), (500, 150000, 'C', 2), (501, NULL, 'c', 2)"#,
+        r#"CREATE TABLE u(a INTEGER NOT NULL, b)"#,
+        r#"CREATE UNIQUE INDEX u_a ON u(a)"#,
+        r#"CREATE TABLE v(id INTEGER PRIMARY KEY AUTOINCREMENT, a, b)"#,
+        r#"CREATE INDEX v_a ON v(a)"#,
+    ];
+    let cases = [
+        (
+            r#"INSERT INTO t(a, b, c) SELECT a, b, c FROM s"#,
+            r#"-> 303,801,196150,38904.0,2446,'582:8'abcdefgh81.0,583:101'abcdefgh82.0,679:300'ghij9'178.0,680:92'hij10'179.0,776:291'efghij2'NULL,777:83'fghij3'138.0','272195685.0',NULL,'170defghij9','00.0','00.0',NULL"#,
+        ),
+        (
+            r#"INSERT INTO t(a, b, c) SELECT a * 1000, b, c FROM s ORDER BY i"#,
+            r#"error: UNIQUE constraint failed: t.a -> 3,501,151000,5.0,4,NULL,'2151000.0',NULL,'2c','00.0','00.0',NULL"#,
+        ),
+        (
+            r#"INSERT INTO t(a, b, c) SELECT a, b, c FROM s ORDER BY a DESC"#,
+            r#"-> 303,801,196150,38904.0,2446,'582:220'abcdefgh271.0,583:219'defghij5148.0,679:123'ghij1'79.0,680:122'efghij10257.0,776:26'hij6'94.0,777:25'bcdefghi65.0','272195685.0',NULL,'170defghij9','00.0','00.0',NULL"#,
+        ),
+        (
+            r#"INSERT INTO t(a, b, c) SELECT a, b, c FROM s WHERE i BETWEEN 50 AND 250 AND c IS NOT NULL"#,
+            r#"-> 186,684,177961,26136.5,1484,'582:192'cdefghij138.0,583:285'defghij9139.0,679:210'bcdefghi245.0,680:2'cdefghij246.0','164177640.0',NULL,'102defghij9','00.0','00.0',NULL"#,
+        ),
+        (
+            r#"INSERT INTO t(a, b, c) SELECT NULL, 'same', 5 FROM s"#,
+            r#"-> 303,801,151000,1505.0,1204,'582:NULL'same'5.0,583:NULL'same'5.0,679:NULL'same'5.0,680:NULL'same'5.0,776:NULL'same'5.0,777:NULL'same'5.0','2151000.0',NULL,'2c','00.0','00.0',NULL"#,
+        ),
+        (
+            r#"INSERT INTO t(a, b, c) SELECT a, substr(b, 1, 1), 2 FROM s"#,
+            r#"-> 303,801,196150,605.0,304,'582:8'a'2.0,583:101'a'2.0,679:300'g'2.0,680:92'h'2.0,776:291'e'2.0,777:83'f'2.0','272195685.0',NULL,'170d','00.0','00.0',NULL"#,
+        ),
+        (
+            r#"INSERT INTO t(a, b, c) SELECT i * 500, b, c FROM s"#,
+            r#"error: UNIQUE constraint failed: t.a -> 3,501,151000,5.0,4,NULL,'2151000.0',NULL,'2c','00.0','00.0',NULL"#,
+        ),
+        (
+            r#"INSERT INTO t(a, b, c) SELECT a, nullif(b, 'j12'), c FROM s"#,
+            r#"-> 303,801,196150,38904.0,2446,'582:8'abcdefgh81.0,583:101'abcdefgh82.0,679:300'ghij9'178.0,680:92'hij10'179.0,776:291'efghij2'NULL,777:83'fghij3'138.0','272195685.0',NULL,'170defghij9','00.0','00.0',NULL"#,
+        ),
+        (
+            r#"INSERT INTO t(a, b, c) SELECT a % 299, b, c FROM s"#,
+            r#"error: UNIQUE constraint failed: t.a -> 3,501,151000,5.0,4,NULL,'2151000.0',NULL,'2c','00.0','00.0',NULL"#,
+        ),
+        (
+            r#"INSERT INTO t(a, b, c) SELECT a, printf('%700d', i), c FROM s WHERE i < 30"#,
+            r#"-> 32,530,155335,389.0,20304,NULL,'28155293.0',NULL,'31c','00.0','00.0',NULL"#,
+        ),
+        (
+            r#"INSERT INTO t(a, b, c) SELECT a, printf('%100d', a), printf('%040d', i) FROM s"#,
+            r#"-> 303,801,196150,45155.0,30004,'582:8'        81.0,583:101'        82.0,679:300'        178.0,680:92'        179.0,776:291'        275.0,777:83'        276.0','272195685.0',NULL,'302c','00.0','00.0',NULL"#,
+        ),
+        (
+            r#"INSERT INTO t(id, a, b) SELECT i + 501, a, b FROM s"#,
+            r#"-> 303,801,196150,5.0,2446,'582:8'abcdefghNULL,583:101'abcdefghNULL,679:300'ghij9'NULL,680:92'hij10'NULL,776:291'efghij2'NULL,777:83'fghij3'NULL','272195685.0',NULL,'170defghij9','00.0','00.0',NULL"#,
+        ),
+        (
+            r#"INSERT INTO t(id, a, b) SELECT i, a, b FROM s"#,
+            r#"error: UNIQUE constraint failed: t.id -> 3,501,151000,5.0,4,NULL,'2151000.0',NULL,'2c','00.0','00.0',NULL"#,
+        ),
+        (
+            r#"INSERT INTO t(id, a, b) SELECT i + 400, a, b FROM s"#,
+            r#"error: UNIQUE constraint failed: t.id -> 3,501,151000,5.0,4,NULL,'2151000.0',NULL,'2c','00.0','00.0',NULL"#,
+        ),
+        (
+            r#"INSERT INTO t(id, a, b) SELECT 1000 - i, a, b FROM s"#,
+            r#"-> 303,999,196150,5.0,2446,'776:63'hij3'NULL,777:271'ghij2'NULL,873:72'abcdefghNULL,874:280'abcdefghNULL,970:81'cdefghijNULL,971:289'bcdefghiNULL','272195685.0',NULL,'170defghij9','00.0','00.0',NULL"#,
+        ),
+        (
+            r#"INSERT INTO t(id, a, b) SELECT 9223372036854775500 + i, a, b FROM s"#,
+            r#"-> 303,9223372036854775800,196150,5.0,2446,'9223372036854775535:245'hij9'NULL,9223372036854775536:37'abcdefghNULL,9223372036854775632:236'fghij2'NULL,9223372036854775633:28'ghij3'NULL,9223372036854775729:227'defghij8NULL,9223372036854775730:19'efghij9'NULL','272195685.0',NULL,'170defghij9','00.0','00.0',NULL"#,
+        ),
+        (
+            r#"INSERT OR IGNORE INTO t(a, b, c) SELECT a * 500, b, c FROM s"#,
+            r#"-> 301,799,22575000,38480.0,2431,'582:4000'abcdefgh81.0,583:50500'abcdefgh82.0,679:46000'hij10'179.0,680:92500'abcdefgh180.0,776:88000'ghij4'277.0,777:134500'hij5'278.0','30022575000.0',NULL,'169defghij9','00.0','00.0',NULL"#,
+        ),
+        (
+            r#"INSERT OR REPLACE INTO t(id, a, b) SELECT i * 5, a * 500, b FROM s"#,
+            r#"-> 301,1500,22575000,2.0,2443,'195:7500'cdefghijNULL,485:146000'ghij6'NULL,680:3000'abcdefghNULL,970:141500'efghij12NULL,1165:149000'hij12'NULL,1455:137000'cdefghijNULL','30022575000.0',NULL,'169defghij9','00.0','00.0',NULL"#,
+        ),
+        (
+            r#"INSERT INTO t(a, b) SELECT a, b FROM s WHERE true ON CONFLICT(a) DO UPDATE SET c = 9"#,
+            r#"-> 303,801,196150,5.0,2446,'582:8'abcdefghNULL,583:101'abcdefghNULL,679:300'ghij9'NULL,680:92'hij10'NULL,776:291'efghij2'NULL,777:83'fghij3'NULL','272195685.0',NULL,'170defghij9','00.0','00.0',NULL"#,
+        ),
+        (
+            r#"INSERT INTO t(a, b, d) SELECT a, b, i FROM t JOIN s USING (a, b)"#,
+            r#"-> 3,501,151000,5.0,4,NULL,'2151000.0',NULL,'2c','00.0','00.0',NULL"#,
+        ),
+        (
+            r#"INSERT INTO t(a, b) SELECT a + 1, b || 'x' FROM t"#,
+            r#"-> 6,504,302002,5.0,11,NULL,'4302002.0',NULL,'4cx','00.0','00.0',NULL"#,
+        ),
+        (
+            r#"INSERT INTO t(a, b, c) VALUES(1, 'a', 1), (2, 'B', 2), (3, 'b', '3'), (4, 'a', 'x'), (NULL, 5, NULL), (6, x'61', 6)"#,
+            r#"-> 9,507,151016,17.0,10,NULL,'2151000.0',NULL,'7c','00.0','00.0',NULL"#,
+        ),
+        (
+            r#"INSERT INTO t(a, b) VALUES(1, 'a'), (2, 'b'), (3, 'c'), (2, 'd'), (5, 'e')"#,
+            r#"error: UNIQUE constraint failed: t.a -> 3,501,151000,5.0,4,NULL,'2151000.0',NULL,'2c','00.0','00.0',NULL"#,
+        ),
+        (
+            r#"INSERT INTO t(a, b) VALUES(1, 'a'), (2, 'b'), (3, 'c'), (4, NULL), (5, 'e')"#,
+            r#"error: NOT NULL constraint failed: t.b -> 3,501,151000,5.0,4,NULL,'2151000.0',NULL,'2c','00.0','00.0',NULL"#,
+        ),
+        (
+            r#"INSERT INTO u SELECT a, b FROM s"#,
+            r#"-> 3,501,151000,5.0,4,NULL,'2151000.0',NULL,'2c','2976799674.0','00.0',NULL"#,
+        ),
+        (
+            r#"INSERT INTO u SELECT a / 2, b FROM s"#,
+            r#"error: UNIQUE constraint failed: u.a -> 3,501,151000,5.0,4,NULL,'2151000.0',NULL,'2c','00.0','00.0',NULL"#,
+        ),
+        (
+            r#"INSERT INTO u SELECT c, a FROM s WHERE c = i"#,
+            r#"-> 3,501,151000,5.0,4,NULL,'2151000.0',NULL,'2c','2436024780.0','00.0',NULL"#,
+        ),
+        (
+            r#"INSERT INTO u SELECT c, a FROM s"#,
+            r#"error: NOT NULL constraint failed: u.a -> 3,501,151000,5.0,4,NULL,'2151000.0',NULL,'2c','00.0','00.0',NULL"#,
+        ),
+        (
+            r#"INSERT INTO v(a, b) SELECT a, b FROM s"#,
+            r#"-> 3,501,151000,5.0,4,NULL,'2151000.0',NULL,'2c','00.0','2976799674.0','v300'"#,
+        ),
+        (
+            r#"INSERT INTO v SELECT i + 7, a, b FROM s"#,
+            r#"-> 3,501,151000,5.0,4,NULL,'2151000.0',NULL,'2c','00.0','2977115682.0','v307'"#,
+        ),
+        (
+            r#"INSERT INTO v(a) SELECT a FROM s WHERE i < 0"#,
+            r#"-> 3,501,151000,5.0,4,NULL,'2151000.0',NULL,'2c','00.0','00.0','v0'"#,
+        ),
+    ];
+    check(&setup, &cases, Some(r#"SELECT count(*), max(id), sum(a), sum(c), sum(length(b)), group_concat(CASE WHEN id % 97 < 2 THEN id || ':' || quote(a) || substr(quote(b), 1, 9) || quote(c) END), (SELECT count(*) || total(a) FROM t INDEXED BY t_a WHERE a > 30), (SELECT count(*) || group_concat(id) FROM (SELECT id FROM t INDEXED BY t_bc WHERE b = 'C1' COLLATE NOCASE ORDER BY c LIMIT 9)), (SELECT count(*) || max(b) FROM t INDEXED BY t_b WHERE b < 'e'), (SELECT count(*) || total(a * rowid) FROM u INDEXED BY u_a WHERE a > 3), (SELECT count(*) || total(a * id) FROM v INDEXED BY v_a WHERE a > 3), (SELECT group_concat(name || seq) FROM sqlite_sequence) FROM t"#));
+}

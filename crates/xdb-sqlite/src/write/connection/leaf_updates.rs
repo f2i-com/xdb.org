@@ -237,7 +237,7 @@ fn skip_below(rowids: &mut &[i64], rowid: i64) {
     }
 }
 
-fn resource_error(e: SqliteError) -> SqlError {
+pub(super) fn resource_error(e: SqliteError) -> SqlError {
     match e {
         SqliteError::ResourceLimit(limit) => SqlError::ResourceLimit(limit),
         other => SqlError::runtime(other.to_string()),

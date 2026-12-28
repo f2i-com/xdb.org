@@ -26,7 +26,7 @@ pub use eval::{
     select_contains_raise, EvalEnv, EvalScope, KeptSubqueries, NoSubqueries, Part, ScopeColumn, SubqueryRunner,
 };
 pub use exec::{
-    columns_named, RowUpdate,
+    columns_named, stream_select_rows, RowUpdate, Streamed, TakeRow,
     execute_query, execute_select_stmt, execute_select_stmt_as_table, execute_select_stmt_detailed,
     execute_select_stmt_with_outer_with, execute_select_stmt_with_scopes, may_leave_parts_out,
     expr_that_names, unique_column_names, validate_assignment, validate_expr_schema,

@@ -193,7 +193,7 @@ fn free_overflow_chain_tracked(
     Ok(())
 }
 
-fn read_full_payload(
+pub(super) fn read_full_payload(
     pager: &WritePager,
     local: &[u8],
     total_size: usize,
@@ -933,7 +933,7 @@ pub(crate) struct BtreePath {
 
 impl BtreePath {
     #[inline]
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             items: [(0, 0); BTREE_MAX_DEPTH],
             len: 0,
@@ -941,7 +941,7 @@ impl BtreePath {
     }
 
     #[inline]
-    fn push(&mut self, item: (u32, usize)) {
+    pub(super) fn push(&mut self, item: (u32, usize)) {
         self.items[self.len] = item;
         self.len += 1;
     }
@@ -4944,7 +4944,7 @@ fn index_replace_leaf_cell(
 
 /// Add `new_cell` as number `ins_idx` to an index leaf page that has no room for it, by splitting
 /// the page, or by rebuilding it if that is enough.
-fn index_rebuild_leaf_with(
+pub(super) fn index_rebuild_leaf_with(
     pager: &mut WritePager,
     root_pgno: u32,
     leaf_pgno: u32,

@@ -876,27 +876,26 @@ fn two(v: i32) -> String {
     fmt_int(v, 2, true)
 }
 
+fn digit(v: i32) -> u8 {
+    b'0' + (v % 10) as u8
+}
+
 fn digit_char(v: i32) -> char {
-    (b'0' + (v % 10) as u8) as char
+    char::from(digit(v))
+}
+
+/// A date with a minus sign, which only a negative year has.
+fn ymd_bytes(x: &DateTime) -> [u8; 11] {
+    let y = x.y.abs();
+    let (y1, y2, y3, y4) = (digit(y / 1000), digit(y / 100), digit(y / 10), digit(y));
+    let (m1, m2, d1, d2) = (digit(x.m / 10), digit(x.m), digit(x.d / 10), digit(x.d));
+    [b'-', y1, y2, y3, y4, b'-', m1, m2, b'-', d1, d2]
 }
 
 fn ymd_text(x: &DateTime) -> String {
-    let y = x.y.abs();
-    let mut out = String::with_capacity(11);
-    if x.y < 0 {
-        out.push('-');
-    }
-    out.push(digit_char(y / 1000));
-    out.push(digit_char(y / 100));
-    out.push(digit_char(y / 10));
-    out.push(digit_char(y));
-    out.push('-');
-    out.push(digit_char(x.m / 10));
-    out.push(digit_char(x.m));
-    out.push('-');
-    out.push(digit_char(x.d / 10));
-    out.push(digit_char(x.d));
-    out
+    let bytes = ymd_bytes(x);
+    let digits = &bytes[usize::from(x.y >= 0)..];
+    digits.iter().map(|&b| char::from(b)).collect()
 }
 
 fn hms_text(x: &DateTime) -> String {
@@ -1027,7 +1026,8 @@ pub fn date_named(args: &[SqlValue], ctx: &FunctionContext<'_>, name: &str) -> S
         return Ok(SqlValue::Null);
     }
     compute_ymd(&mut x);
-    Ok(SqlValue::text(ymd_text(&x)))
+    let text = ymd_bytes(&x);
+    Ok(SqlValue::text_bytes(&text[usize::from(x.y >= 0)..]))
 }
 
 pub fn time_named(args: &[SqlValue], ctx: &FunctionContext<'_>, name: &str) -> SqlResult<SqlValue> {
@@ -1052,7 +1052,7 @@ pub fn datetime_named(
     Ok(SqlValue::text(format!("{} {}", ymd_text(&x), hms_text(&x))))
 }
 
-fn strftime_fn(args: &[SqlValue], ctx: &FunctionContext<'_>) -> SqlResult<SqlValue> {
+pub(super) fn strftime_fn(args: &[SqlValue], ctx: &FunctionContext<'_>) -> SqlResult<SqlValue> {
     if args.is_empty() {
         return Ok(SqlValue::Null);
     }

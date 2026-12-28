@@ -1,13 +1,13 @@
 //! Expressions compiled for evaluation on many rows.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 
 use xdb_core::value::{
-    affinity_type, apply_comparison_affinity, boolean_value_enc, cast_value, comparison_affinity,
+    affinity_type, arith_enc, apply_comparison_affinity, boolean_value_enc, cast_value, comparison_affinity,
     comparison_collation_name, integer_literal_value, mem_compare, real_literal_value, Collation,
-    CompareOp,
+    ArithOp, CompareOp,
 };
 use xdb_core::{Affinity, SqlValue, TextEncoding};
 use xdb_parser::{BinaryOp, ColumnRef, Expr, LikeOperator, QuoteStyle, UnaryOp};
@@ -57,6 +57,8 @@ enum Node<'ast, 'env> {
     Unary(UnaryOp, Box<Self>),
     /// An operator whose operands are always both evaluated.
     Binary(BinaryOp, Box<(Self, Self)>),
+    /// The same for `+`, `-`, `*`, `/` and `%`. The flag is set while there were only integers.
+    Arithmetic(ArithOp, Cell<bool>, Box<(Self, Self)>),
     /// `AND`, or `OR` if `stop_at` is true.
     Logic {
         stop_at: bool,
@@ -113,6 +115,8 @@ struct Call<'ast, 'env> {
     is_custom: bool,
     /// `None` to go by the name.
     function: Option<ScalarFn>,
+    /// For `max()`, true, and for `min()`, false, while there were only integers.
+    extreme: Cell<Option<bool>>,
     collation: Option<&'env Collation>,
     args: Vec<Node<'ast, 'env>>,
     /// Values of the arguments; those of constants stay.
@@ -332,6 +336,17 @@ impl<'env> Node<'_, 'env> {
                 let (v, is_json) = binary_values(*op, &l, &r, env)?;
                 (Cow::Owned(v), is_json)
             }
+            Self::Arithmetic(op, ints, operands) => {
+                if ints.get() {
+                    if let Some(i) = self.integer(scopes) {
+                        return Ok(plain(SqlValue::Int(i)));
+                    }
+                    ints.set(false);
+                }
+                let l = operands.0.value(scopes, env)?;
+                let r = operands.1.value(scopes, env)?;
+                plain(arith_enc(*op, &l, &r, env.options.collations.encoding()))
+            }
             Self::Logic {
                 stop_at,
                 left,
@@ -466,10 +481,47 @@ impl<'env> Node<'_, 'env> {
                 plain(SqlValue::Null)
             }
             Self::Call(call) => {
+                if call.extreme.get().is_some() {
+                    if let Some(i) = self.integer(scopes) {
+                        return Ok(plain(SqlValue::Int(i)));
+                    }
+                    call.extreme.set(None);
+                }
                 let (v, is_json) = call.eval(scopes, env)?;
                 (Cow::Owned(v), is_json)
             }
         })
+    }
+
+    /// The value, if it can be computed with nothing but integers, which is quicker.
+    fn integer(&self, scopes: &[EvalScope<'_>]) -> Option<i64> {
+        match self {
+            Self::Const(SqlValue::Int(i)) => Some(*i),
+            Self::Column { scope, col } => match scopes[*scope].values.get(*col) {
+                Some(SqlValue::Int(i)) => Some(*i),
+                _ => None,
+            },
+            Self::Arithmetic(op, ints, operands) if ints.get() => {
+                let l = operands.0.integer(scopes)?;
+                let r = operands.1.integer(scopes)?;
+                match op {
+                    ArithOp::Add => l.checked_add(r),
+                    ArithOp::Subtract => l.checked_sub(r),
+                    ArithOp::Multiply => l.checked_mul(r),
+                    ArithOp::Divide => l.checked_div(r),
+                    ArithOp::Remainder => l.checked_rem(r),
+                }
+            }
+            Self::Call(call) => {
+                let is_max = call.extreme.get()?;
+                let (first, rest) = call.args.split_first()?;
+                rest.iter().try_fold(first.integer(scopes)?, |best, arg| {
+                    let i = arg.integer(scopes)?;
+                    Some(if is_max { best.max(i) } else { best.min(i) })
+                })
+            }
+            _ => None,
+        }
     }
 }
 
@@ -592,7 +644,9 @@ impl<'e, 'ast, 'env> Compiler<'_, 'e, 'ast, 'env> {
         let constant = |n: &Node<'_, '_>| matches!(n, Node::Const(_));
         let ready = match &node {
             Node::Unary(_, operand) | Node::Cast(_, operand) => constant(operand),
-            Node::Binary(_, operands) | Node::Compare(_, _, operands) => {
+            Node::Binary(_, operands)
+            | Node::Arithmetic(_, _, operands)
+            | Node::Compare(_, _, operands) => {
                 constant(&operands.0) && constant(&operands.1)
             }
             Node::Call(call) => call.is_repeatable() && call.args.iter().all(constant),
@@ -814,7 +868,18 @@ impl<'e, 'ast, 'env> Compiler<'_, 'e, 'ast, 'env> {
             BinaryOp::Ge => CompareOp::Ge,
             BinaryOp::Is => CompareOp::Is,
             BinaryOp::IsNot => CompareOp::IsNot,
-            _ => return Some(Node::Binary(op, self.pair(left, right, depth, steps))),
+            _ => {
+                let operands = self.pair(left, right, depth, steps);
+                let op = match op {
+                    BinaryOp::Add => ArithOp::Add,
+                    BinaryOp::Sub => ArithOp::Subtract,
+                    BinaryOp::Mul => ArithOp::Multiply,
+                    BinaryOp::Div => ArithOp::Divide,
+                    BinaryOp::Rem => ArithOp::Remainder,
+                    _ => return Some(Node::Binary(op, operands)),
+                };
+                return Some(Node::Arithmetic(op, Cell::new(true), operands));
+            }
         };
         if let Some(want) = truth_test(op, right, self.scopes) {
             return Some(Node::TruthTest(op, want, self.boxed(left, depth, steps)));
@@ -923,8 +988,14 @@ impl<'e, 'ast, 'env> Compiler<'_, 'e, 'ast, 'env> {
                 _ => SqlValue::Null,
             })
             .collect();
+        let extreme = match name.as_str() {
+            "max" if !custom && n > 1 => Some(true),
+            "min" if !custom && n > 1 => Some(false),
+            _ => None,
+        };
         Some(Node::Call(Box::new(Call {
             function: if custom { None } else { common_scalar(&name, n) },
+            extreme: Cell::new(extreme),
             is_custom: custom,
             // As written, for errors.
             name: f.name.name.clone(),

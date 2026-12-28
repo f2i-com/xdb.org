@@ -7,6 +7,7 @@
 
 use std::borrow::Cow;
 
+use xdb_core::value::int64::int64_to_text_buf;
 use xdb_core::value::number_to_text;
 use xdb_core::{Meter, SqlValue};
 
@@ -35,6 +36,18 @@ pub fn text_bytes_of(v: &SqlValue) -> Option<Cow<'_, [u8]>> {
         SqlValue::Int(_) | SqlValue::Real(_) => {
             number_to_text(v).map(|s| Cow::Owned(s.into_bytes()))
         }
+    }
+}
+
+/// [`text_bytes_of`] with the digits of an integer in `digits`.
+#[inline]
+pub(crate) fn text_bytes_in<'v>(
+    v: &'v SqlValue,
+    digits: &'v mut [u8; 24],
+) -> Option<Cow<'v, [u8]>> {
+    match v {
+        SqlValue::Int(i) => Some(Cow::Borrowed(int64_to_text_buf(*i, digits))),
+        _ => text_bytes_of(v),
     }
 }
 

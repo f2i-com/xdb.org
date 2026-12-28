@@ -6,6 +6,7 @@ pub mod connection;
 mod effects;
 pub(crate) mod fast_scans;
 pub(crate) mod fk;
+mod index_batch;
 mod keyed_rows;
 mod leaf_edits;
 mod leaf_space;
@@ -16,6 +17,7 @@ pub mod record;
 mod rename;
 mod schema_functions;
 pub mod seed;
+mod table_batch;
 pub(crate) mod trigger;
 
 pub use btree::{

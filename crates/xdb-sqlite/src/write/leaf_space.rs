@@ -224,6 +224,46 @@ pub(super) fn place_cell(buf: &mut [u8], pgno: u32, ins_idx: usize, pos: usize, 
     put_u16(buf, hdr + 3, n_cell + 1);
 }
 
+/// Is the gap at least `size` bytes large?
+pub(super) fn gap_holds(data: &[u8], pgno: u32, size: usize) -> bool {
+    let hdr = header_offset(pgno);
+    let ptr_end = hdr + 8 + 2 * usize::from(read_u16_be(data, hdr + 3));
+    ptr_end + size <= content_start(data, hdr)
+}
+
+/// Write `cells`, for which there is room in the gap, in front of the cells whose numbers are in
+/// `slots`, in ascending order.
+pub(super) fn place_cells<'c>(
+    buf: &mut [u8],
+    pgno: u32,
+    slots: &[u16],
+    cells: impl DoubleEndedIterator<Item = &'c [u8]> + ExactSizeIterator,
+) {
+    let hdr = header_offset(pgno);
+    let ptr_off = hdr + 8;
+    let n_cell = usize::from(read_u16_be(buf, hdr + 3));
+    let mut pos = content_start(buf, hdr);
+    // From the last one on, so that every pointer moves once.
+    let mut end = n_cell;
+    for (before, (&slot, cell)) in slots.iter().zip(cells).enumerate().rev() {
+        let alloc = cell.len().max(4);
+        pos -= alloc;
+        buf[pos..pos + cell.len()].copy_from_slice(cell);
+        buf[pos + cell.len()..pos + alloc].fill(0);
+        let slot = usize::from(slot);
+        if slot < end {
+            buf.copy_within(
+                ptr_off + 2 * slot..ptr_off + 2 * end,
+                ptr_off + 2 * (slot + before + 1),
+            );
+            end = slot;
+        }
+        put_u16(buf, ptr_off + 2 * (slot + before), pos);
+    }
+    put_u16(buf, hdr + 3, n_cell + slots.len());
+    put_u16(buf, hdr + 5, pos);
+}
+
 /// Move all cells to the end of a leaf page, which leaves its free space in one gap.
 pub(super) fn defragment(
     buf: &mut [u8],

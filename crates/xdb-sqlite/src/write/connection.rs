@@ -87,6 +87,7 @@ use crate::write::trigger::{
     CompiledTrigger, TriggerNames, TriggerOutcome, TriggerRowCtx,
 };
 
+mod batch_inserts;
 mod leaf_updates;
 
 type LazyBox<'c, T> = &'c OnceCell<Box<T>>;
@@ -212,7 +213,8 @@ struct CachedParsedStmt {
     stmt: Arc<Statement>,
     raw_start: usize,
     raw_end: usize,
-    param_count: usize,
+    /// Counted when it is first needed.
+    param_count: OnceLock<usize>,
     /// One more than the number of the schema that all its names were found in, or 0.
     checked_in: Arc<AtomicU64>,
 }
@@ -3137,7 +3139,7 @@ impl SqliteConnection {
             let cached = self.select_cache.lock().ok().and_then(|mut cache| {
                 let pos = cache
                     .iter()
-                    .rposition(|e| e.dialect == self.dialect && e.sql == sql)?;
+                    .rposition(|e| e.dialect == self.dialect && is_same_text(&e.sql, sql))?;
                 let last = cache.len() - 1;
                 if pos != last {
                     let entry = cache.remove(pos);
@@ -3311,7 +3313,7 @@ impl SqliteConnection {
             if let Some(pos) = self
                 .stmt_cache
                 .iter()
-                .rposition(|c| c.dialect == dialect && c.sql == sql)
+                .rposition(|c| c.dialect == dialect && is_same_text(&c.sql, sql))
             {
                 if !self.pager.is_noop_meter() {
                     self.pager.meter().charge_steps(1)?;
@@ -3393,7 +3395,10 @@ impl SqliteConnection {
                     last = result?;
                     item.checked_in.store(schema, Relaxed);
                     if !params.positional.is_empty() {
-                        anon_param_offset = anon_param_offset.saturating_add(item.param_count);
+                        let count = item
+                            .param_count
+                            .get_or_init(|| count_stmt_positional_params(raw_stmt_sql, dialect));
+                        anon_param_offset = anon_param_offset.saturating_add(*count);
                     }
                 }
                 return Ok(last);
@@ -3447,27 +3452,27 @@ impl SqliteConnection {
                     };
                     &shifted_params
                 };
-                let pcount = if (!params.positional.is_empty() && stmt_end < sql.len()) || want_cache
-                {
-                    count_stmt_positional_params(raw_stmt_sql, dialect)
-                } else {
-                    0
-                };
+                let param_count = OnceLock::new();
+                if !params.positional.is_empty() && stmt_end < sql.len() {
+                    let count = count_stmt_positional_params(raw_stmt_sql, dialect);
+                    let _ = param_count.set(count);
+                }
+                let own_params = param_count.get().copied();
                 let stmt_arc = Arc::new(stmt);
                 if want_cache {
                     parsed_list.push(CachedParsedStmt {
                         stmt: Arc::clone(&stmt_arc),
                         raw_start,
                         raw_end,
-                        param_count: pcount,
+                        param_count,
                         checked_in: Arc::default(),
                     });
                 }
                 last = self.exec_one_stmt(&stmt_arc, sql, raw_stmt_sql, effective_params, dialect)?;
                 // Advance positional parameter offset for subsequent statements in a script
                 // using the exact same `n_var` numbering rule as `xdb_parser`.
-                if !params.positional.is_empty() && stmt_end < sql.len() {
-                    anon_param_offset = anon_param_offset.saturating_add(pcount);
+                if let Some(count) = own_params {
+                    anon_param_offset = anon_param_offset.saturating_add(count);
                 }
             }
             if stmt_end <= offset {
@@ -9342,6 +9347,23 @@ impl SqliteConnection {
             false => Upserts::new(&stmt.upsert, &*self.schema_arc()?),
         };
 
+        // Rows that all go to the end of the table are added together.
+        let targets = target_cols.iter().map(|target| match *target {
+            TargetCol::Col(cid) => Some(cid),
+            TargetCol::Rowid => None,
+        });
+        let mut batch = self.row_batch(stmt, &dml, targets)?;
+        if let Some(select) = stmt.select.as_deref().filter(|select| {
+            stmt.with.is_none() && matches!(select.body, SelectBody::Core(_))
+        }) {
+            if let Some(ready) = batch {
+                match self.insert_selected(ready, &dml, select, params, &qopts)? {
+                    Ok(count) => return Ok(self.inserted(count)),
+                    Err(unused) => batch = unused,
+                }
+            }
+        }
+
         // Evaluate source rows (fast direct VALUES path avoids `live_view()` & `QueryExec`!).
         // Inside triggers, a bare `VALUES (...)` list must be evaluated row-by-row so `RAISE(IGNORE)`
         // or `RAISE(FAIL)` on row `k` preserves already-inserted rows `0..k-1`, matching SQLite.
@@ -9428,6 +9450,11 @@ impl SqliteConnection {
             // `INSERT INTO t DEFAULT VALUES`
             vec![Vec::new()]
         };
+        if let Some(batch) = batch {
+            if let Some(count) = self.insert_collected(batch, &dml, &source_rows)? {
+                return Ok(self.inserted(count));
+            }
+        }
 
         let mut autoinc_seq_cache: Option<i64> = if !table.without_rowid && table.definition.autoincrement {
             Some(
@@ -16708,6 +16735,11 @@ impl SqliteConnection {
             let t = v.text.trim();
             xdb_parser::dequote(t)
         });
+        if matches!(name.as_str(), "cache_size" | "journal_mode" | "synchronous") {
+            // As in SQLite, these read the schema, so that later statements do not have to. If
+            // that fails, the next of those reports it.
+            let _ = self.schema_arc();
+        }
 
         let single_row = |col: &str, v: SqlValue| ExecResult {
             columns: vec![col.to_string()],
@@ -19650,6 +19682,13 @@ fn update_join_hash_key(v: &SqlValue, aff: Affinity) -> Option<Vec<u8>> {
             Some(k)
         }
     }
+}
+
+/// Is it the same? Statements often begin alike, so the end is compared first.
+#[inline]
+fn is_same_text(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    a.len() == b.len() && a.last_chunk::<8>() == b.last_chunk::<8>() && a == b
 }
 
 /// Compute the total positional parameter count consumed by a single statement,

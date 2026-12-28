@@ -22,7 +22,7 @@ use std::rc::Rc;
 use super::pushdown::Reader;
 use super::{
     apply_cte_column_names, compare_ordered_val, estimate_row_bytes,
-    eval_expr, eval_limit_int, expand_result_columns, expr_contains_aggregate,
+    eval_limit_int, expand_result_columns, expr_contains_aggregate,
     expr_contains_window, flatten_compound_branches,
     integer_ordinal_with_collation, join_flag, ordinal_label,
     select_body_count_direct_table_refs, select_body_references_table,
@@ -32,6 +32,7 @@ use super::{
     SelectBody, SelectCore, SelectStmt, SortOrder,
 };
 use crate::errors::{SqlError, SqlResult};
+use crate::eval::RowExpr;
 use crate::utf8::MemoryGuard;
 use xdb_core::value::Collation;
 use xdb_core::SqlValue;
@@ -302,6 +303,13 @@ struct SimpleTerm {
     items: Vec<ProjectedItem>,
 }
 
+/// A result of a [`SimpleTerm`].
+enum Projected<'t, 'e> {
+    /// A column of the recursive table.
+    Column(usize),
+    Expr(RowExpr<'t, 'e>),
+}
+
 struct Recursion<'a> {
     /// Runs the terms; the recursive table's name leads to `frontier`.
     exec: QueryExec<'a>,
@@ -419,6 +427,7 @@ impl<'a> Recursion<'a> {
                 _ => None,
             });
         }
+        let items: Vec<_> = terms.iter().map(|t| t.compile(outer_scopes, &env)).collect();
         let mut made: Vec<(Row, bool)> = Vec::new();
         loop {
             if let Err(done) = self.advance(rows, want)? {
@@ -426,13 +435,13 @@ impl<'a> Recursion<'a> {
             }
             self.exec.charge_steps(1)?;
             let row = &rows[self.next];
-            for (t, compiled) in terms.iter().zip(&mut filters) {
+            for ((t, compiled), items) in terms.iter().zip(&mut filters).zip(&items) {
                 if let Some(filter) = &t.filter {
                     if !runner.keep_row(&t.from, compiled, filter, row, outer_scopes, &env)? {
                         continue;
                     }
                 }
-                made.push((t.project(row, outer_scopes, &env)?, t.distinct));
+                made.push((t.project(items, row, outer_scopes, &env)?, t.distinct));
             }
             self.next += 1;
             for (row, distinct) in made.drain(..) {
@@ -494,10 +503,37 @@ impl<'a> Recursion<'a> {
 }
 
 impl SimpleTerm {
-    fn project(&self, row: &[SqlValue], outer: &[EvalScope<'_>], env: &EvalEnv<'_>) -> SqlResult<Row> {
+    fn scope<'s>(&'s self, row: &'s [SqlValue]) -> EvalScope<'s> {
         let mut scope = EvalScope::simple(&self.from.columns, row);
         scope.hidden_unqualified = Some(&self.from.using_hidden);
         scope.source_ids = Some(&self.from.source_ids);
+        scope
+    }
+
+    fn compile<'t, 'e>(
+        &'t self,
+        outer: &[EvalScope<'_>],
+        env: &EvalEnv<'e>,
+    ) -> Vec<Projected<'t, 'e>> {
+        let mut scopes = outer.to_vec();
+        scopes.push(self.scope(&[]));
+        self.items
+            .iter()
+            .map(|p| match p.direct_col {
+                Some(i) => Projected::Column(i),
+                None => Projected::Expr(RowExpr::new(&p.expr, &scopes, env)),
+            })
+            .collect()
+    }
+
+    fn project<'e>(
+        &self,
+        items: &[Projected<'_, 'e>],
+        row: &[SqlValue],
+        outer: &[EvalScope<'_>],
+        env: &EvalEnv<'e>,
+    ) -> SqlResult<Row> {
+        let scope = self.scope(row);
         let (one, many);
         let scopes: &[EvalScope<'_>] = if outer.is_empty() {
             one = [scope];
@@ -508,11 +544,11 @@ impl SimpleTerm {
             many = all;
             &many
         };
-        self.items
+        items
             .iter()
-            .map(|p| match p.direct_col {
-                Some(i) => Ok(row[i].clone()),
-                None => eval_expr(&p.expr, scopes, env),
+            .map(|p| match p {
+                Projected::Column(i) => Ok(row[*i].clone()),
+                Projected::Expr(e) => e.eval(scopes, env),
             })
             .collect()
     }

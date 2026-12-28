@@ -4,6 +4,7 @@ use xdb_core::value::utf::utf8_to_utf16_bytes;
 use xdb_core::value::{int_value, is_sql_xdigit, mem_compare, real_value, SqlValue};
 
 use crate::errors::{SqlError, SqlResult};
+use crate::functions::date::{date_named, datetime_named, strftime_fn, time_named};
 use crate::functions::json::json_extract_one;
 use crate::functions::like::{like_invoke, GLOB_INFO, LIKE_INFO};
 use crate::functions::printf::{sql_printf, str_appendf};
@@ -69,6 +70,8 @@ pub(crate) fn common_scalar(lower_name: &str, arity: usize) -> Option<ScalarFn> 
     use ScalarFn::{Any, Three, Two, TwoToJson};
     Some(match (lower_name, arity) {
         ("abs", 1) => Any(|a, _| abs_fn(&a[0])),
+        ("date", _) => Any(|a, ctx| date_named(a, ctx, "date")),
+        ("datetime", _) => Any(|a, ctx| datetime_named(a, ctx, "datetime")),
         ("instr", 2) => Two(instr_fn),
         ("json_extract", 2) => TwoToJson(json_extract_one),
         ("length", 1) => Any(|a, _| Ok(length_fn(&a[0]))),
@@ -77,8 +80,10 @@ pub(crate) fn common_scalar(lower_name: &str, arity: usize) -> Option<ScalarFn> 
         ("min", 2..) => Any(|a, ctx| Ok(minmax_scalar(a, ctx, false))),
         ("nullif", 2) => Any(|a, ctx| Ok(nullif_fn(&a[0], &a[1], ctx))),
         ("replace", 3) => Three(replace_fn),
+        ("strftime", _) => Any(strftime_fn),
         ("substr" | "substring", 2) => Two(|v, from, ctx| substr_fn(v, from, None, ctx)),
         ("substr" | "substring", 3) => Three(|v, from, n, ctx| substr_fn(v, from, Some(n), ctx)),
+        ("time", _) => Any(|a, ctx| time_named(a, ctx, "time")),
         ("trim", 1 | 2) => Any(|a, ctx| trim_fn(a, true, true, ctx)),
         ("typeof", 1) => Any(|a, _| Ok(typeof_fn(&a[0]))),
         ("upper", 1) => Any(|a, ctx| ascii_case_fn(&a[0], true, ctx)),
