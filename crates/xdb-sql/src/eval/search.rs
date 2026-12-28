@@ -1,12 +1,13 @@
 //! Looking for something anywhere in an expression or query, subqueries included.
 
-use xdb_parser::{Expr, FromSource, ResultColumn, SelectBody, SelectStmt, WindowSpec};
+use xdb_parser::{Expr, FromSource, ResultColumn, ResultStar, SelectBody, SelectStmt, WindowSpec};
 
 /// A part of a query to look at.
 #[derive(Debug, Clone, Copy)]
 pub enum Part<'q> {
     Expr(&'q Expr),
     From(&'q FromSource),
+    Star(&'q ResultStar),
 }
 
 type Test<'t> = &'t dyn Fn(Part<'_>) -> bool;
@@ -60,7 +61,7 @@ fn any_in_body(body: &SelectBody, test: Test<'_>) -> bool {
                 ResultColumn::Expr(e) => any(&e.expr),
                 ResultColumn::Star(star) => {
                     let replaced = star.replace.as_deref().unwrap_or_default();
-                    replaced.iter().any(|r| any(&r.expr))
+                    test(Part::Star(star)) || replaced.iter().any(|r| any(&r.expr))
                 }
             };
             let windows = core.windows.as_deref().unwrap_or_default();

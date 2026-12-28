@@ -11596,3 +11596,337 @@ fn result_names_match_sqlite() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// A subquery in `SET` sees the rows that are already updated if it depends on the row, unless SQLite
+/// has made a copy. One that does not depend on it is run once.
+#[test]
+fn update_subqueries_see_changes_like_in_sqlite() {
+    let setup = [
+        r#"CREATE TABLE t(id INTEGER PRIMARY KEY, g INT, p INT, q INT)"#,
+        r#"INSERT INTO t VALUES(1, 1, 1, 5), (2, 1, 2, 4), (3, 2, 3, 3), (4, 2, 4, 2), (5, 1, 5, 1)"#,
+        r#"CREATE INDEX t_g ON t(g)"#,
+        r#"CREATE TABLE w(id TEXT PRIMARY KEY, p INT, q INT) WITHOUT ROWID"#,
+        r#"INSERT INTO w VALUES('a', 1, 3), ('b', 2, 2), ('c', 3, 1)"#,
+        r#"CREATE TABLE o(k INTEGER PRIMARY KEY, n INT)"#,
+        r#"INSERT INTO o VALUES(1, 2), (2, 1)"#,
+        r#"CREATE VIEW all_t AS SELECT * FROM t"#,
+        r#"CREATE VIEW sums AS SELECT g, sum(p) AS s FROM t GROUP BY g"#,
+        r#"CREATE TABLE run(id INTEGER PRIMARY KEY, x INT)"#,
+    ];
+    let cases = [
+        (
+            r#"UPDATE t SET p = (SELECT x.p + 1 FROM t x WHERE x.id = t.id - 1)"#,
+            r#"-> '1:-:5 2:-:4 3:-:3 4:-:2 5:-:1','a13 b22 c31'"#,
+        ),
+        (
+            r#"UPDATE t SET p = coalesce((SELECT max(x.p) FROM t x WHERE x.id < t.id), 0) + 1"#,
+            r#"-> '1:1:5 2:2:4 3:3:3 4:4:2 5:5:1','a13 b22 c31'"#,
+        ),
+        (
+            r#"UPDATE t SET p = (SELECT sum(x.p) FROM t x WHERE x.g = t.g)"#,
+            r#"-> '1:8:5 2:15:4 3:7:3 4:11:2 5:28:1','a13 b22 c31'"#,
+        ),
+        (
+            r#"UPDATE t SET p = (SELECT count(*) FROM t x WHERE x.p < t.p)"#,
+            r#"-> '1:0:5 2:1:4 3:2:3 4:3:2 5:4:1','a13 b22 c31'"#,
+        ),
+        (
+            r#"UPDATE t SET q = p, p = (SELECT sum(x.q) FROM t x WHERE x.g = t.g)"#,
+            r#"-> '1:10:1 2:6:2 3:5:3 4:5:4 5:4:5','a13 b22 c31'"#,
+        ),
+        (
+            r#"UPDATE t SET p = (SELECT sum(q) FROM t x WHERE x.g = t.g), q = (SELECT count(*) FROM t x WHERE x.id <> t.id AND x.p > 3)"#,
+            r#"-> '1:10:2 2:7:3 3:5:4 4:6:4 5:6:4','a13 b22 c31'"#,
+        ),
+        (
+            r#"UPDATE t SET p = EXISTS (SELECT 1 FROM t x WHERE x.p = t.q)"#,
+            r#"-> '1:1:5 2:1:4 3:1:3 4:0:2 5:1:1','a13 b22 c31'"#,
+        ),
+        (
+            r#"UPDATE t SET p = p + 10 * (p IN (SELECT x.q FROM t x WHERE x.id <> t.id))"#,
+            r#"-> '1:11:5 2:12:4 3:3:3 4:14:2 5:15:1','a13 b22 c31'"#,
+        ),
+        (
+            r#"UPDATE t SET p = (SELECT sum(x.p * o.n) FROM t x JOIN o ON o.k = x.g WHERE x.id <= t.id)"#,
+            r#"-> '1:2:5 2:8:4 3:23:3 4:47:2 5:100:1','a13 b22 c31'"#,
+        ),
+        (
+            r#"UPDATE t SET p = (SELECT x.p + 1 FROM t x WHERE x.id = t.id - 1) WHERE id > 1 RETURNING id, p"#,
+            r#"2,2; 3,3; 4,4; 5,5 -> '1:1:5 2:2:4 3:3:3 4:4:2 5:5:1','a13 b22 c31'"#,
+        ),
+        (
+            r#"UPDATE t SET (p, q) = (SELECT sum(x.p), max(x.q) FROM t x WHERE x.g = t.g)"#,
+            r#"-> '1:8:5 2:15:5 3:7:3 4:11:3 5:28:5','a13 b22 c31'"#,
+        ),
+        (
+            r#"UPDATE t SET p = (SELECT sum(x.p) FROM all_t x WHERE x.g = t.g)"#,
+            r#"-> '1:8:5 2:15:4 3:7:3 4:11:2 5:28:1','a13 b22 c31'"#,
+        ),
+        (
+            r#"UPDATE w SET p = (SELECT sum(x.p) FROM w x WHERE x.id <= w.id)"#,
+            r#"-> '1:1:5 2:2:4 3:3:3 4:4:2 5:5:1','a13 b32 c71'"#,
+        ),
+        (
+            r#"UPDATE w SET q = (SELECT max(x.q) + 1 FROM w x WHERE x.id <> w.id)"#,
+            r#"-> '1:1:5 2:2:4 3:3:3 4:4:2 5:5:1','a13 b24 c35'"#,
+        ),
+        (
+            r#"UPDATE t SET p = (SELECT max(x.p) FROM t x WHERE x.g = t.g), id = id + 10"#,
+            r#"-> '11:5:5 12:5:4 13:4:3 14:4:2 15:5:1','a13 b22 c31'"#,
+        ),
+        (
+            r#"UPDATE OR IGNORE t SET id = (SELECT count(*) FROM t x WHERE x.id >= t.id)"#,
+            r#"-> '1:1:5 2:2:4 3:3:3 4:4:2 5:5:1','a13 b22 c31'"#,
+        ),
+        (
+            r#"UPDATE OR REPLACE t SET id = (SELECT count(*) FROM t x WHERE x.id >= t.id)"#,
+            r#"-> '1:1:5 2:2:4 3:3:3','a13 b22 c31'"#,
+        ),
+        (
+            r#"UPDATE t SET p = (SELECT s FROM (SELECT g, sum(p) AS s FROM t GROUP BY g) x WHERE x.g = t.g)"#,
+            r#"-> '1:8:5 2:8:4 3:7:3 4:7:2 5:8:1','a13 b22 c31'"#,
+        ),
+        (
+            r#"UPDATE t SET p = (SELECT s FROM sums WHERE sums.g = t.g)"#,
+            r#"-> '1:8:5 2:8:4 3:7:3 4:7:2 5:8:1','a13 b22 c31'"#,
+        ),
+        (
+            r#"WITH c AS (SELECT g, sum(p) AS s FROM t GROUP BY g) UPDATE t SET p = (SELECT s FROM c WHERE c.g = t.g)"#,
+            r#"-> '1:8:5 2:8:4 3:7:3 4:7:2 5:8:1','a13 b22 c31'"#,
+        ),
+        (
+            r#"WITH c AS MATERIALIZED (SELECT id, p FROM t) UPDATE t SET p = (SELECT sum(c.p) FROM c WHERE c.id < t.id)"#,
+            r#"-> '1:-:5 2:1:4 3:3:3 4:6:2 5:10:1','a13 b22 c31'"#,
+        ),
+        (
+            r#"WITH c AS (SELECT id, p FROM t) UPDATE t SET p = (SELECT sum(c.p) FROM c WHERE c.id < t.id)"#,
+            r#"-> '1:-:5 2:-:4 3:-:3 4:-:2 5:-:1','a13 b22 c31'"#,
+        ),
+        (
+            r#"WITH c AS (SELECT g, sum(p) AS s FROM t GROUP BY g) UPDATE t SET p = (SELECT s FROM c WHERE c.g = t.g) RETURNING id, p"#,
+            r#"1,8; 2,15; 3,7; 4,11; 5,28 -> '1:8:5 2:15:4 3:7:3 4:11:2 5:28:1','a13 b22 c31'"#,
+        ),
+        (
+            r#"UPDATE t SET p = (SELECT s FROM sums WHERE sums.g = t.g), q = (SELECT sum(x.p) FROM t x WHERE x.id <= t.id)"#,
+            r#"-> '1:8:1 2:8:10 3:7:19 4:7:27 5:8:35','a13 b22 c31'"#,
+        ),
+        (
+            r#"UPDATE t SET p = p - (SELECT min(p) FROM t)"#,
+            r#"-> '1:0:5 2:1:4 3:2:3 4:3:2 5:4:1','a13 b22 c31'"#,
+        ),
+        (
+            r#"UPDATE t SET p = p + (SELECT sum(p) FROM all_t)"#,
+            r#"-> '1:16:5 2:17:4 3:18:3 4:19:2 5:20:1','a13 b22 c31'"#,
+        ),
+        (
+            r#"UPDATE t SET p = p + (WITH c AS (SELECT p FROM t) SELECT sum(p) FROM c)"#,
+            r#"-> '1:16:5 2:17:4 3:18:3 4:19:2 5:20:1','a13 b22 c31'"#,
+        ),
+        (
+            r#"UPDATE t SET (p, q) = (WITH c AS (SELECT sum(p) AS a, sum(q) AS b FROM t) SELECT a, b FROM c)"#,
+            r#"-> '1:15:15 2:15:15 3:15:15 4:15:15 5:15:15','a13 b22 c31'"#,
+        ),
+        (
+            r#"UPDATE t SET p = p + (SELECT sum(p) FROM t WHERE p > random() * 0)"#,
+            r#"-> '1:16:5 2:17:4 3:18:3 4:19:2 5:20:1','a13 b22 c31'"#,
+        ),
+        (
+            r#"UPDATE t SET p = p + (SELECT max(value) FROM json_each((SELECT json_group_array(p) FROM t)))"#,
+            r#"-> '1:6:5 2:7:4 3:8:3 4:9:2 5:10:1','a13 b22 c31'"#,
+        ),
+    ];
+    check(
+        &setup,
+        &cases,
+        Some(
+            r#"SELECT (SELECT group_concat(id || ':' || ifnull(p, '-') || ':' || ifnull(q, '-'), ' ' ORDER BY id) FROM t), (SELECT group_concat(id || p || q, ' ' ORDER BY id) FROM w)"#,
+        ),
+    );
+}
+
+/// What depends on `NEW` only is the same for all rows of a statement in a trigger.
+#[test]
+fn subqueries_on_new_values_run_once_like_in_sqlite() {
+    let setup = [
+        r#"CREATE TABLE t(id INTEGER PRIMARY KEY, g INT, p INT, q INT)"#,
+        r#"INSERT INTO t VALUES(1, 1, 1, 5), (2, 1, 2, 4), (3, 2, 3, 3), (4, 2, 4, 2), (5, 1, 5, 1)"#,
+        r#"CREATE INDEX t_g ON t(g)"#,
+        r#"CREATE TABLE run(id INTEGER PRIMARY KEY, x INT)"#,
+        r#"CREATE TRIGGER r0 AFTER INSERT ON run WHEN new.id = 0 OR new.id = 2 AND new.x = 0 + 100 BEGIN UPDATE t SET p = p + (SELECT sum(p) FROM t WHERE id <> new.id); END"#,
+        r#"CREATE TRIGGER r1 AFTER INSERT ON run WHEN new.id = 1 OR new.id = 2 AND new.x = 1 + 100 BEGIN UPDATE t SET p = (SELECT count(*) FROM t x WHERE x.p >= new.x); END"#,
+        r#"CREATE TRIGGER r2 AFTER INSERT ON run WHEN new.id = 2 OR new.id = 2 AND new.x = 2 + 100 BEGIN UPDATE t SET p = (SELECT max(p) + 1 FROM t x WHERE x.g = new.id AND x.p <= new.x + 1); END"#,
+        r#"CREATE TRIGGER r3 AFTER INSERT ON run WHEN new.id = 3 OR new.id = 2 AND new.x = 3 + 100 BEGIN UPDATE t SET p = p + (new.x IN (SELECT p FROM t WHERE id > new.id)); END"#,
+        r#"CREATE TRIGGER r4 AFTER INSERT ON run WHEN new.id = 4 OR new.id = 2 AND new.x = 4 + 100 BEGIN UPDATE t SET p = p + (SELECT sum(x.p) FROM t x WHERE x.id <> new.id AND x.id < t.id); END"#,
+        r#"CREATE TRIGGER r5 AFTER INSERT ON run WHEN new.id = 5 OR new.id = 2 AND new.x = 5 + 100 BEGIN UPDATE t SET p = p + (SELECT sum(p) FROM t x WHERE x.p > (SELECT min(y.p) FROM t y WHERE y.id >= new.id)) WHERE g = new.id; END"#,
+    ];
+    let cases = [
+        (
+            r#"INSERT INTO run VALUES(0, 3)"#,
+            r#"-> '1:16 2:17 3:18 4:19 5:20'"#,
+        ),
+        (
+            r#"INSERT INTO run VALUES(2, 100)"#,
+            r#"-> '1:25 2:25 3:25 4:25 5:25'"#,
+        ),
+        (
+            r#"INSERT INTO run VALUES(1, 3)"#,
+            r#"-> '1:3 2:3 3:3 4:3 5:3'"#,
+        ),
+        (
+            r#"INSERT INTO run VALUES(2, 101)"#,
+            r#"-> '1:0 2:0 3:0 4:0 5:0'"#,
+        ),
+        (
+            r#"INSERT INTO run VALUES(2, 3)"#,
+            r#"-> '1:5 2:5 3:5 4:5 5:5'"#,
+        ),
+        (
+            r#"INSERT INTO run VALUES(2, 102)"#,
+            r#"-> '1:5 2:5 3:5 4:5 5:5'"#,
+        ),
+        (
+            r#"INSERT INTO run VALUES(3, 3)"#,
+            r#"-> '1:1 2:2 3:3 4:4 5:5'"#,
+        ),
+        (
+            r#"INSERT INTO run VALUES(2, 103)"#,
+            r#"-> '1:5 2:5 3:5 4:5 5:5'"#,
+        ),
+        (
+            r#"INSERT INTO run VALUES(4, 3)"#,
+            r#"-> '1:- 2:- 3:- 4:- 5:-'"#,
+        ),
+        (
+            r#"INSERT INTO run VALUES(2, 104)"#,
+            r#"-> '1:- 2:- 3:- 4:- 5:-'"#,
+        ),
+        (
+            r#"INSERT INTO run VALUES(5, 3)"#,
+            r#"-> '1:1 2:2 3:3 4:4 5:5'"#,
+        ),
+        (
+            r#"INSERT INTO run VALUES(2, 105)"#,
+            r#"-> '1:17 2:17 3:17 4:17 5:17'"#,
+        ),
+    ];
+    check(
+        &setup,
+        &cases,
+        Some(r#"SELECT group_concat(id || ':' || ifnull(p, '-'), ' ' ORDER BY id) FROM t"#),
+    );
+}
+
+/// All rows get the same from a subquery that does not depend on them, even with `random()` in it.
+#[test]
+fn independent_subqueries_run_once_like_in_sqlite() {
+    let setup = [
+        r#"CREATE TABLE t(id INTEGER PRIMARY KEY, g INT, p INT, q INT)"#,
+        r#"INSERT INTO t VALUES(1, 1, 1, 5), (2, 1, 2, 4), (3, 2, 3, 3), (4, 2, 4, 2), (5, 1, 5, 1)"#,
+        r#"CREATE INDEX t_g ON t(g)"#,
+        r#"CREATE TABLE o(k INTEGER PRIMARY KEY, n INT)"#,
+        r#"INSERT INTO o VALUES(1, 2), (2, 1)"#,
+        r#"CREATE VIEW all_t AS SELECT * FROM t"#,
+        r#"CREATE VIEW sums AS SELECT g, sum(p) AS s FROM t GROUP BY g"#,
+        r#"CREATE VIEW noise AS SELECT random() AS r"#,
+    ];
+    let cases = [
+        (r#"SELECT count(DISTINCT (SELECT random())) FROM t"#, r#"1"#),
+        (
+            r#"SELECT count(DISTINCT (SELECT random() + 0 * t.id)) FROM t"#,
+            r#"5"#,
+        ),
+        (
+            r#"SELECT count(DISTINCT (SELECT r FROM noise)) FROM t"#,
+            r#"1"#,
+        ),
+        (
+            r#"SELECT count(DISTINCT (WITH c AS (SELECT random() AS r) SELECT r FROM c)) FROM t"#,
+            r#"1"#,
+        ),
+        (
+            r#"SELECT count(*) FROM t WHERE id = (SELECT abs(random() % 5) + 1)"#,
+            r#"1"#,
+        ),
+        (
+            r#"SELECT count(*) FROM t WHERE id = (SELECT abs(random() % max(id)) + 1 FROM t)"#,
+            r#"1"#,
+        ),
+        (
+            r#"SELECT count(*) FROM t WHERE id + 0 = (SELECT id FROM t ORDER BY random() LIMIT 1)"#,
+            r#"1"#,
+        ),
+        (
+            r#"SELECT count(*) FROM t WHERE id IN (SELECT id FROM t ORDER BY random() LIMIT 2)"#,
+            r#"2"#,
+        ),
+        (
+            r#"SELECT count(*) FROM t WHERE +id IN (SELECT id FROM t ORDER BY random() LIMIT 2)"#,
+            r#"2"#,
+        ),
+        (
+            r#"SELECT count(DISTINCT r) FROM (SELECT x.id, (SELECT randomblob(8)) AS r FROM t x, t y)"#,
+            r#"1"#,
+        ),
+        (
+            r#"SELECT id, p - (WITH c AS (SELECT min(p) AS m FROM t) SELECT m FROM c) FROM t ORDER BY id"#,
+            r#"1,0; 2,1; 3,2; 4,3; 5,4"#,
+        ),
+        (
+            r#"SELECT id, (WITH c AS (SELECT p FROM t x WHERE x.id < t.id) SELECT sum(p) FROM c) FROM t ORDER BY id"#,
+            r#"1,NULL; 2,1; 3,3; 4,6; 5,10"#,
+        ),
+        (
+            r#"SELECT id, (WITH c(id) AS (SELECT max(p) FROM t) SELECT id FROM c) FROM t ORDER BY id"#,
+            r#"1,5; 2,5; 3,5; 4,5; 5,5"#,
+        ),
+        (
+            r#"SELECT id, (WITH c(z) AS (SELECT max(p) FROM t) SELECT z + id FROM c) FROM t ORDER BY id"#,
+            r#"1,6; 2,7; 3,8; 4,9; 5,10"#,
+        ),
+        (
+            r#"SELECT id, (SELECT sum(id) FROM (SELECT g AS id FROM t)) FROM t ORDER BY id"#,
+            r#"1,7; 2,7; 3,7; 4,7; 5,7"#,
+        ),
+        (
+            r#"SELECT id, (SELECT sum(z) FROM (SELECT g AS z FROM t) WHERE z = id) FROM t ORDER BY id"#,
+            r#"1,3; 2,4; 3,NULL; 4,NULL; 5,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(*) FROM all_t WHERE p > 2) FROM t ORDER BY id"#,
+            r#"1,3; 2,3; 3,3; 4,3; 5,3"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(*) FROM sums WHERE s > p) FROM t ORDER BY id"#,
+            r#"1,2; 2,2; 3,2; 4,2; 5,2"#,
+        ),
+        (
+            r#"SELECT id, (SELECT q AS g FROM t x WHERE x.id = 1 ORDER BY g) FROM t ORDER BY id"#,
+            r#"1,5; 2,5; 3,5; 4,5; 5,5"#,
+        ),
+        (
+            r#"SELECT id, (SELECT max(n) AS p FROM o HAVING p > 1) FROM t ORDER BY id"#,
+            r#"1,2; 2,2; 3,2; 4,2; 5,2"#,
+        ),
+        (
+            r#"SELECT id, (SELECT p + 1 AS p) FROM t ORDER BY id"#,
+            r#"1,2; 2,3; 3,4; 4,5; 5,6"#,
+        ),
+        (
+            r#"SELECT id, (SELECT value FROM json_each(json_array(t.id, 7)) LIMIT 1) FROM t ORDER BY id"#,
+            r#"1,1; 2,2; 3,3; 4,4; 5,5"#,
+        ),
+        (
+            r#"SELECT id, (SELECT sum(s) FROM (SELECT p AS s UNION ALL SELECT n FROM o)) FROM t ORDER BY id"#,
+            r#"1,4; 2,5; 3,6; 4,7; 5,8"#,
+        ),
+        (
+            r#"SELECT id, (VALUES (p)) FROM t ORDER BY id"#,
+            r#"1,1; 2,2; 3,3; 4,4; 5,5"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(*) FROM t x WHERE x.p IN (SELECT n + t.g FROM o)) FROM t ORDER BY id"#,
+            r#"1,2; 2,2; 3,2; 4,2; 5,2"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}

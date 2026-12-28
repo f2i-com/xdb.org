@@ -1187,12 +1187,13 @@ fn test_pass4_audit_and_perf_pushdown_regressions() {
     let grp_from = run(&cat, "SELECT g.id FROM (nums) AS g WHERE g.id = 2");
     assert_eq_val(&grp_from.rows[0][0], &SqlValue::Int(2), "parenthesized FROM alias");
 
-    // 5. Non-deterministic view is NOT cached across outer rows; `1 IN v_ids` view fallback works.
+    // 5. Per SQLite, all rows get the same from a subquery that does not depend on them, even with
+    // `random()` in it; `1 IN v_ids` view fallback works.
     let rnd_v = run(
         &cat,
         "SELECT count(DISTINCT (SELECT x FROM v_rand)) FROM nums",
     );
-    assert_eq_val(&rnd_v.rows[0][0], &SqlValue::Int(3), "non-deterministic view not cached");
+    assert_eq_val(&rnd_v.rows[0][0], &SqlValue::Int(1), "subquery with random() runs once");
     let in_v = run(&cat, "SELECT 2 IN v_ids, 99 IN v_ids");
     assert_eq_val(&in_v.rows[0][0], &SqlValue::Int(1), "2 IN view");
     assert_eq_val(&in_v.rows[0][1], &SqlValue::Int(0), "99 IN view");

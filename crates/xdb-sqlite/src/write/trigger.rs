@@ -153,6 +153,7 @@ impl TriggerRowCtx {
     pub fn as_eval_scope(&self) -> EvalScope<'_> {
         let mut sc = EvalScope::simple(&self.cols, &self.vals);
         sc.hidden_unqualified = Some(&self.hidden_unqualified);
+        sc.is_fixed = true;
         sc
     }
 }

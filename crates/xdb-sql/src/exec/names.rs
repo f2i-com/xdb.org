@@ -9,12 +9,15 @@
 
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use xdb_parser::{
-    Expr, FromSource, FromTable, JoinOperator, Name, ResultExpr, SelectBody, SelectCore, SelectStmt,
+    Expr, FromSource, FromTable, JoinOperator, Name, ResultExpr, SelectBody, SelectCore,
+    SelectStmt, WithClause,
 };
 
+use super::cte::CteTable;
 use super::planner::is_rowid_name;
 use super::{is_valid_schema_name, join_flag, resolve_direct_from_col, QueryExec};
 use crate::catalog::{QueryOptions, TableMeta};
@@ -125,6 +128,9 @@ impl<'q> Sources<'q> {
                 column.map(|at| (t.ipk_column != Some(at)).then_some(at))
             } else {
                 let names = s.names.get_or_init(|| {
+                    if let FromSource::Subquery(q) = s.from {
+                        return exec.names_of(&q.select);
+                    }
                     let columns = exec.star_columns(s.from)?;
                     Some(columns.into_iter().map(|(_, name)| name).collect())
                 });
@@ -324,6 +330,29 @@ impl QueryExec<'_> {
             .iter()
             .for_each(|from| sources.add(self, from, None));
         sources
+    }
+
+    /// The names of the results of `select`, if they can be told without running it.
+    fn names_of(&self, select: &SelectStmt) -> Option<Vec<String>> {
+        match &select.with {
+            Some(with) => self.with_names_of(with).output_names(&select.body),
+            None => self.output_names(&select.body),
+        }
+    }
+
+    /// To look up columns where `with` is in effect. Its tables have names, but no rows. Those whose
+    /// names are not known seem to have no columns.
+    pub(super) fn with_names_of(&self, with: &WithClause) -> Self {
+        let mut exec = self.child_with_ctes(self.ctes.clone());
+        for cte in &with.ctes {
+            let names = match &cte.columns {
+                Some(columns) => columns.iter().map(|c| c.name.name.clone()).collect(),
+                None => exec.names_of(&cte.select).unwrap_or_default(),
+            };
+            let table = Rc::new(CteTable::with_names(names));
+            exec.ctes.insert(cte.name.name.to_ascii_lowercase(), table);
+        }
+        exec
     }
 
     fn rowid_name(&self, core: &SelectCore, alias: Option<&str>) -> String {

@@ -29,7 +29,7 @@ use xdb_sql::eval::expr_structural_eq_ci;
 use xdb_sql::{
     eval_expr, execute_select_stmt_detailed, execute_select_stmt_with_scopes,
     CatalogSubqueryRunner, EvalEnv, EvalScope, FunctionLimits, FunctionRegistry, KeptSubqueries,
-    NoSubqueries, QueryOptions, QueryParams, QueryResult, ScopeColumn, SqlError,
+    NoSubqueries, Part, QueryOptions, QueryParams, QueryResult, ScopeColumn, SqlError,
 };
 
 use crate::access::{key_info_for_index, make_key_info, KeyFieldSpec, KeyInfo};
@@ -10742,6 +10742,10 @@ impl SqliteConnection {
         // Subqueries that give the same for every row run once, even if triggers change the rows.
         let mut kept_subqueries = KeptSubqueries::default();
         let mut set_is_fixed = false;
+        // Per SQLite, a subquery in `SET` sees the rows that have been updated before. This is the
+        // case from the second row on, if it depends on the row and reads what is being changed.
+        let mut set_is_live = false;
+        let mut clauses_of_copy = Vec::new();
 
         // Direct point-rowid fast path (`UPDATE t SET ... WHERE id = ?` with no FROM/WITH/subqueries):
         // bypasses `live_view()`, `SqliteDatabase`, `Pager`, and `CatalogSubqueryRunner` completely!
@@ -11080,6 +11084,18 @@ impl SqliteConnection {
                     }
                 }
             } else {
+                for sc in &stmt.set {
+                    let kept = &mut kept_subqueries;
+                    effects::exclude_live_subqueries(&sc.expr, view.schema(), None, kept);
+                }
+                let mut may_be_live = false;
+                if existing_rows.len() > 1 {
+                    let (schema, foreign_keys) = (view.schema(), self.foreign_keys);
+                    let live = live_set_clauses(stmt, &dml, schema, stmt_conflict, foreign_keys);
+                    may_be_live = live.is_some();
+                    clauses_of_copy = live.unwrap_or_default();
+                }
+                let some_of_copy = clauses_of_copy.contains(&true);
                 let mut loop_sql_err: Option<SqlError> = None;
                 for (old_rowid, old_row) in existing_rows {
                     let mut full_vals = old_row.clone();
@@ -11111,20 +11127,32 @@ impl SqliteConnection {
                             continue;
                         }
                     }
-                    let (new_rid, new_row) = match apply_set_clauses_sql_err(
-                        table,
-                        old_rowid,
-                        &old_row,
-                        &stmt.set,
-                        scope,
-                        &eval_env,
-                    ) {
-                        Ok(pair) => pair,
-                        Err(e) => {
-                            loop_sql_err = Some(e);
-                            break;
+                    let (new_rid, new_row) = if set_is_live && !some_of_copy {
+                        // `SET` is evaluated when it is the turn of this row.
+                        (old_rowid, Vec::new())
+                    } else {
+                        match apply_set_clauses_sql_err(
+                            table,
+                            old_rowid,
+                            &old_row,
+                            &stmt.set,
+                            scope,
+                            &eval_env,
+                        ) {
+                            Ok(pair) => pair,
+                            Err(e) => {
+                                loop_sql_err = Some(e);
+                                break;
+                            }
                         }
                     };
+                    if std::mem::take(&mut may_be_live) {
+                        eval_env.save_subqueries(&mut kept_subqueries);
+                        let is_kept = |sc: &SetClause| {
+                            effects::has_only_kept_subqueries(&sc.expr, &kept_subqueries)
+                        };
+                        set_is_live = !stmt.set.iter().all(is_kept);
+                    }
                     updates_mem.reserve(
                         estimate_sql_row_bytes(&old_row)
                             .saturating_add(estimate_sql_row_bytes(&new_row))
@@ -11154,10 +11182,6 @@ impl SqliteConnection {
                         )?;
                     }
                     validate_set_with_catalog(&stmt.set, scope, &catalog, stmt.with.as_ref(), &qopts)?;
-                }
-                for sc in &stmt.set {
-                    let kept = &mut kept_subqueries;
-                    effects::exclude_live_subqueries(&sc.expr, view.schema(), None, kept);
                 }
                 eval_env.save_subqueries(&mut kept_subqueries);
                 let mut values = stmt.set.iter().map(|sc| &sc.expr);
@@ -11210,9 +11234,9 @@ impl SqliteConnection {
             || fk_incoming;
         let may_replace = has_replace_conflict || table_has_replace_conflict(table);
         let moves_onto_others = may_replace
-            && updates
-                .iter()
-                .any(|(old_rid, _, new_rid, _)| table.without_rowid || old_rid != new_rid);
+            && (table.without_rowid
+                || (set_is_live && assigns_rowid(stmt, table))
+                || updates.iter().any(|(old_rid, _, new_rid, _)| old_rid != new_rid));
 
         let mut set_col_mask = vec![false; table.columns.len()];
         let updated_col_names: Vec<String> = if changes_others || moves_onto_others {
@@ -11250,13 +11274,13 @@ impl SqliteConnection {
 
         // Can rows still to be updated change before it is their turn, or what `SET` reads for them?
         let mut row_may_change = moves_onto_others;
-        let mut set_may_change = false;
+        let mut set_may_change = set_is_live;
         if changes_others || moves_onto_others {
             let schema = self.schema_arc()?;
             let written = dml.written_by_update(&schema, self.foreign_keys, has_replace_conflict);
             row_may_change |= written.contains(&table.name.to_ascii_lowercase())
                 || (self.recursive_triggers && dml.has_delete_triggers);
-            set_may_change = stmt.from.is_none()
+            set_may_change |= stmt.from.is_none()
                 && !set_is_fixed
                 && stmt
                     .set
@@ -11297,7 +11321,9 @@ impl SqliteConnection {
             t.event == TriggerEventKind::Update && t.time == TriggerTime::Before
         };
         let has_before_triggers = dml.triggers.iter().any(is_before);
+        let mut is_first = true;
         for (old_rowid, mut old_row, mut new_rowid, mut new_row) in updates {
+            let is_as_before = std::mem::take(&mut is_first);
             // Skip pending updates whose original target row was already deleted by an earlier
             // `OR REPLACE` conflict resolution in this same UPDATE statement.
             if row_may_change {
@@ -11319,8 +11345,13 @@ impl SqliteConnection {
             // Re-fetch live row when triggers, FK cascades, or `OR REPLACE` rowid moves may have
             // mutated/deleted it during earlier iterations (fixes self-referencing cascades,
             // `OR REPLACE` delete triggers, and multi-row `SET` re-evaluation).
-            if need_live_refresh {
-                match self.reload_live_row(table, &dml, old_rowid, &old_row, &qopts)? {
+            if need_live_refresh && !is_as_before {
+                let live_row = if row_may_change {
+                    self.reload_live_row(table, &dml, old_rowid, &old_row, &qopts)?
+                } else {
+                    Some(old_row.clone())
+                };
+                match live_row {
                     None => continue,
                     Some(live_row) => {
                         let row_changed = live_row.len() != old_row.len()
@@ -11333,9 +11364,20 @@ impl SqliteConnection {
                             let (cols, kept) = (&live_reval_scope_cols, &mut kept_subqueries);
                             let reval = self.eval_set_again(stmt, table, row, cols, kept, params, &qopts)?;
                             match reval {
-                                Ok((nr, nrow)) => {
+                                Ok((nr, mut nrow)) => {
                                     if !table.without_rowid && nr != old_rowid {
                                         self.invalidate_max_rowid_for(table.root_page);
+                                    }
+                                    if !row_changed && !changes_others {
+                                        // These have been given the table as it was.
+                                        let clauses = stmt.set.iter().zip(&clauses_of_copy);
+                                        for (sc, _) in clauses.filter(|(_, of_copy)| **of_copy) {
+                                            for c in &sc.columns {
+                                                if let Some(cid) = table.column_named(&c.name) {
+                                                    nrow[cid] = std::mem::replace(&mut new_row[cid], SqlValue::Null);
+                                                }
+                                            }
+                                        }
                                     }
                                     new_rowid = nr;
                                     new_row = nrow;
@@ -20552,6 +20594,63 @@ fn validate_returning_expr(expr: &Expr, table: &TableInfo) -> SqliteResult<()> {
     Ok(())
 }
 
+/// Is the rowid one of the columns that `stmt` assigns?
+fn assigns_rowid(stmt: &UpdateStmt, table: &TableInfo) -> bool {
+    let mut names = stmt.set.iter().flat_map(|sc| &sc.columns);
+    !table.without_rowid
+        && names.any(|name| {
+            let column = table.column_named(&name.name);
+            column.is_none() || column == table.ipk_column
+        })
+}
+
+/// If subqueries in `SET` see what the statement changes in other rows: which of the clauses are
+/// given the table as it was even so.
+fn live_set_clauses(
+    stmt: &UpdateStmt,
+    dml: &DmlTableState,
+    schema: &SchemaCatalog,
+    conflict: Option<ConflictAction>,
+    foreign_keys: bool,
+) -> Option<Vec<bool>> {
+    if !stmt.set.iter().any(|sc| expr_has_subquery_or_intable(&sc.expr)) {
+        return None;
+    }
+    let table = &dml.table;
+    let mut changed = vec![false; table.columns.len()];
+    for name in stmt.set.iter().flat_map(|sc| &sc.columns) {
+        if let Some(cid) = table.column_named(&name.name).or(table.ipk_column) {
+            changed[cid] = true;
+        }
+    }
+    let replaces = conflict == Some(ConflictAction::Replace) || table_has_replace_conflict(table);
+    let is_key = |cid: usize| table.ipk_column == Some(cid) || table.primary_key.get(cid).is_some_and(|&k| k > 0);
+    let condition = stmt.where_clause.as_ref();
+    let finds_by = |cid: usize| {
+        let is_named = |part: Part<'_>| matches!(part, Part::Expr(Expr::Column(c)) if table.column_named(&c.column.name) == Some(cid));
+        condition.is_some_and(|e| xdb_sql::any_in_expr(e, &is_named))
+            && table.indexes.iter().any(|ix| ix.columns.first().is_some_and(|c| c.cid == cid as i32))
+    };
+    let mut assigned = (0..changed.len()).filter(|&cid| changed[cid]);
+    let one_pass = !dml.has_update_triggers
+        && stmt.returning.is_none()
+        && !(foreign_keys && (dml.has_outgoing_fks || dml.has_incoming_fks))
+        && !replaces
+        && !condition.is_some_and(expr_has_subquery_or_intable)
+        && !assigned.any(|cid| is_key(cid) || finds_by(cid));
+    let subqueries = effects::SetSubqueries {
+        stmt,
+        schema,
+        table,
+        changed,
+        replaces,
+        one_pass,
+    };
+    let is_live = |sc: &SetClause| subqueries.read_changes(&sc.expr, false);
+    let of_copy = |sc: &SetClause| !is_live(sc) && subqueries.read_changes(&sc.expr, true);
+    (stmt.set.iter().any(is_live)).then(|| stmt.set.iter().map(of_copy).collect())
+}
+
 fn returning_column_names(table: &TableInfo, ret: &[ResultColumn]) -> SqliteResult<Vec<String>> {
     let mut names = Vec::new();
     for rc in ret {
@@ -21694,7 +21793,7 @@ fn collect_view_table_rename_spans_select(
     }
 }
 
-fn parse_view_ddl_stmt(ddl: &str) -> Option<CreateViewStmt> {
+pub(super) fn parse_view_ddl_stmt(ddl: &str) -> Option<CreateViewStmt> {
     let opts = ParseOptions {
         dialect: Dialect::Xdb,
         schema: true,

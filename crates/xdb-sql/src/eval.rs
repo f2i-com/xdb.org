@@ -80,6 +80,8 @@ pub struct EvalScope<'a> {
     pub aliases: Option<&'a [(String, SqlValue, Affinity, String)]>,
     /// True for generated column evaluation (disallows `rowid`/`_rowid_`/`oid` unless real column).
     pub no_rowid_aliases: bool,
+    /// `OLD` and `NEW` of a trigger: the same for all rows of the statement.
+    pub is_fixed: bool,
 }
 
 impl<'a> EvalScope<'a> {
@@ -99,7 +101,13 @@ impl<'a> EvalScope<'a> {
             source_ids: None,
             aliases: None,
             no_rowid_aliases: false,
+            is_fixed: false,
         }
+    }
+
+    /// The scopes that are the same for all rows, and the others.
+    pub(crate) fn split_fixed(scopes: &[Self]) -> (&[Self], &[Self]) {
+        scopes.split_at(scopes.iter().take_while(|s| s.is_fixed).count())
     }
 }
 
@@ -645,11 +653,12 @@ impl<'a> EvalEnv<'a> {
                 return Ok(entry.clone());
             }
         }
-        if !self.subqueries.is_select_uncorrelated(select, scopes) {
+        let (fixed, varying) = EvalScope::split_fixed(scopes);
+        if !self.subqueries.is_select_uncorrelated(select, varying) {
             self.subquery_cache.borrow_mut().push((key, None));
             return Ok(None);
         }
-        self.get_cached_select_verified(select, key, first_row)
+        self.get_cached_select_verified(select, fixed, key, first_row)
     }
 
     /// Adds what subqueries gave here to `kept`.
@@ -732,6 +741,7 @@ impl<'a> EvalEnv<'a> {
     fn get_cached_select_verified(
         &self,
         select: &SelectStmt,
+        fixed_scopes: &[EvalScope<'_>],
         key: (usize, usize, usize),
         first_row: bool,
     ) -> SqlResult<Option<Rc<CachedSelect<'a>>>> {
@@ -745,9 +755,9 @@ impl<'a> EvalEnv<'a> {
             }
         }
         let (cols, affs, colls, rows) = if first_row {
-            self.subqueries.run_select_first_row(select, &[])?
+            self.subqueries.run_select_first_row(select, fixed_scopes)?
         } else {
-            self.subqueries.run_select_with_meta(select, &[])?
+            self.subqueries.run_select_with_meta(select, fixed_scopes)?
         };
         let bytes = estimate_rows_bytes(&rows);
         let mut mem = MemoryGuard::new(self.fn_ctx.meter);

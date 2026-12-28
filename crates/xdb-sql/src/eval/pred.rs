@@ -920,7 +920,7 @@ impl<'ast, 'env> CompiledRowPredKind<'ast, 'env> {
                                 select.span.end,
                             );
                             let cached = env
-                                .get_cached_select_verified(select, key, false)?
+                                .get_cached_select_verified(select, &[], key, false)?
                                 .ok_or_else(|| {
                                     SqlError::runtime(
                                         "unexpected correlated subquery in compiled predicate",

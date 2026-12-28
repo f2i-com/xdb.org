@@ -121,13 +121,16 @@ pub struct TableInfo {
 }
 
 impl TableInfo {
+    pub(crate) fn column_named(&self, name: &str) -> Option<usize> {
+        let mut columns = self.columns.iter();
+        columns.position(|c| c.name.eq_ignore_ascii_case(name))
+    }
+
     /// What a result column is called that is `column` of this table, or its rowid if it has none
     /// with that name.
     pub(crate) fn result_name(&self, column: &str) -> String {
-        let named = |c: &&ColumnInfo| c.name.eq_ignore_ascii_case(column);
-        let key = || self.columns.get(self.ipk_column?);
-        let found = self.columns.iter().find(named).or_else(key);
-        found.map_or_else(|| "rowid".to_string(), |c| c.name.clone())
+        let found = self.column_named(column).or(self.ipk_column);
+        found.map_or_else(|| "rowid".to_string(), |cid| self.columns[cid].name.clone())
     }
 }
 

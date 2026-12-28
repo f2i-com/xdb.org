@@ -4,17 +4,19 @@
 //! earlier row can have changed a later one, or what its `SET` clause reads, that has to be looked
 //! at again.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use xdb_parser::{
-    Expr, ForeignKeyAction, FromSource, ResultColumn, SelectBody, SelectStmt, TriggerEventKind,
-    TriggerStep,
+    join_flag, BinaryOp, ColumnRef, CommonTableExpr, CompoundOperator, Expr, ForeignKeyAction,
+    FromSource, ResultColumn, SelectBody, SelectCore, SelectStmt, TriggerEventKind, TriggerStep,
+    UpdateStmt, WithClause,
 };
 use xdb_sql::{any_in_expr, KeptSubqueries, Part};
 
 use crate::schema::{SchemaCatalog, TableInfo};
+use crate::write::connection::parse_view_ddl_stmt;
 use crate::write::fk::{incoming_fks_for, named_parent_cids, resolve_parent_key_cids};
 use crate::write::trigger::{compile_triggers_for_target, CompiledTrigger};
 
@@ -111,6 +113,198 @@ pub(crate) fn reads_any(
         Part::From(FromSource::Function(f)) => !is_constant(&f.name.name),
         _ => false,
     })
+}
+
+/// What the subqueries in the `SET` clause of an `UPDATE` see of the rows updated before.
+pub(crate) struct SetSubqueries<'q> {
+    pub(crate) stmt: &'q UpdateStmt,
+    pub(crate) schema: &'q SchemaCatalog,
+    pub(crate) table: &'q TableInfo,
+    /// The columns that are assigned.
+    pub(crate) changed: Vec<bool>,
+    /// Rows may be deleted, too.
+    pub(crate) replaces: bool,
+    /// SQLite updates each row as soon as it is found.
+    pub(crate) one_pass: bool,
+}
+
+impl SetSubqueries<'_> {
+    /// Can a subquery in `expr` read what is changed in other rows, being run for every row (with
+    /// `copy`: once)?
+    pub(crate) fn read_changes(&self, expr: &Expr, copy: bool) -> bool {
+        any_in_expr(expr, &|part| match part {
+            Part::Expr(
+                subquery @ (Expr::Subquery { .. }
+                | Expr::Exists { .. }
+                | Expr::InSelect { .. }
+                | Expr::InTable { .. }),
+            ) => {
+                reads_any(subquery, self.schema, &self.table.name, &TableNames::new())
+                    && (self.replaces || self.reads_changed_column(subquery))
+                    && self.reads_copy(subquery) == copy
+            }
+            _ => false,
+        })
+    }
+
+    fn is_changed(&self, name: &str) -> bool {
+        let column = self.table.column_named(name);
+        let is_rowid = || ["rowid", "oid", "_rowid_"].iter().any(|r| r.eq_ignore_ascii_case(name));
+        let column = column.or_else(|| self.table.ipk_column.filter(|_| is_rowid()));
+        column.is_some_and(|cid| is_changed(self.table, cid, &self.changed))
+    }
+
+    /// Is there a column in `subquery` that is called like one that is assigned? Views and the like
+    /// are not looked into: they may have some.
+    fn reads_changed_column(&self, subquery: &Expr) -> bool {
+        // `EXISTS (SELECT * ...)` does not read the columns.
+        let unread = RefCell::new(Vec::new());
+        any_in_expr(subquery, &|part| match part {
+            Part::Expr(Expr::Column(c)) => self.is_changed(&c.column.name),
+            Part::Expr(Expr::Exists { select, .. }) => {
+                if let SelectBody::Core(core) = &select.body {
+                    let stars = core.columns.iter().filter_map(|column| match column {
+                        ResultColumn::Star(star) => Some(std::ptr::from_ref(star)),
+                        ResultColumn::Expr(_) => None,
+                    });
+                    unread.borrow_mut().extend(stars);
+                }
+                false
+            }
+            Part::Star(star) => !unread.borrow().contains(&std::ptr::from_ref(star)),
+            Part::Expr(Expr::InTable { .. }) => true,
+            Part::From(FromSource::Table(t)) => {
+                self.schema.table(&t.name.name).is_none_or(|t| t.system)
+            }
+            Part::From(FromSource::Join { operator, using, .. }) => {
+                using.is_some() || operator.flags & join_flag::NATURAL != 0
+            }
+            _ => false,
+        })
+    }
+
+    /// Does SQLite run what `subquery` reads only once, for the first row? It does so with a CTE
+    /// that is materialized, and with a query it cannot make part of `subquery` if it needs a
+    /// temporary index on it, as in `(SELECT n FROM (SELECT a, count(*) AS n FROM t GROUP BY a) AS x
+    /// WHERE x.a = t.a)`. That it does not make one after it has chosen all rows is by chance.
+    fn reads_copy<'s>(&'s self, subquery: &'s Expr) -> bool {
+        let (Expr::Subquery { select, .. }
+        | Expr::Exists { select, .. }
+        | Expr::InSelect { select, .. }) = subquery
+        else {
+            return false;
+        };
+        let SelectBody::Core(core) = &select.body else {
+            return false;
+        };
+        let of_view;
+        let (alias, query) = match &core.from {
+            Some(FromSource::Subquery(s)) => (s.alias.as_ref(), s.select.as_ref()),
+            Some(FromSource::Table(t)) if t.schema.is_none() => {
+                let name = t.name.name.as_str();
+                let is_named = |cte: &&CommonTableExpr| cte.name.name.eq_ignore_ascii_case(name);
+                let find = |with: &'s Option<WithClause>| with.iter().flat_map(|w| &w.ctes).find(is_named);
+                let own = find(&select.with);
+                let query = match own.or_else(|| find(&self.stmt.with)) {
+                    Some(cte) => {
+                        let is_shared = || own.is_none() && self.uses_of(name) > 1;
+                        if cte.materialized.unwrap_or_else(is_shared) {
+                            return !self.reads_beside_from(select, core);
+                        }
+                        &cte.select
+                    }
+                    None => {
+                        let view = self.schema.view(name);
+                        match view.and_then(|view| parse_view_ddl_stmt(&view.sql)) {
+                            Some(view) => {
+                                of_view = view.select;
+                                &of_view
+                            }
+                            None => return false,
+                        }
+                    }
+                };
+                (Some(t.alias.as_ref().unwrap_or(&t.name)), query)
+            }
+            _ => return false,
+        };
+        self.one_pass
+            && is_grouped(query)
+            && (core.where_clause.as_ref()).is_some_and(|e| has_key(e, alias.map(|a| a.name.as_str())))
+            && !self.reads_beside_from(select, core)
+    }
+
+    fn uses_of(&self, cte: &str) -> usize {
+        let count = Cell::new(0);
+        let exprs = self.stmt.set.iter().map(|sc| &sc.expr);
+        for expr in exprs.chain(&self.stmt.where_clause) {
+            any_in_expr(expr, &|part| {
+                if matches!(part, Part::From(FromSource::Table(t)) if t.name.name.eq_ignore_ascii_case(cte)) {
+                    count.set(count.get() + 1);
+                }
+                false
+            });
+        }
+        count.get()
+    }
+
+    /// Does `select` read the table elsewhere than in `FROM`?
+    fn reads_beside_from(&self, select: &SelectStmt, core: &SelectCore) -> bool {
+        let results = core.columns.iter().filter_map(|column| match column {
+            ResultColumn::Expr(e) => Some(&e.expr),
+            ResultColumn::Star(_) => None,
+        });
+        let order_by = select.order_by.iter().flatten().map(|term| &term.expr);
+        let mut exprs = (results.chain(&core.where_clause))
+            .chain(core.group_by.iter().flatten())
+            .chain(&core.having)
+            .chain(order_by);
+        exprs.any(|e| reads_any(e, self.schema, &self.table.name, &TableNames::new()))
+    }
+}
+
+/// Does `query` group rows, so that it has to be run as a query of its own?
+fn is_grouped(query: &SelectStmt) -> bool {
+    fn in_body(body: &SelectBody) -> bool {
+        let is_window = |part: Part<'_>| matches!(part, Part::Expr(Expr::Function(f)) if f.over.is_some());
+        match body {
+            SelectBody::Core(core) => {
+                core.group_by.is_some()
+                    || core.distinct.is_some()
+                    || core.columns.iter().any(|column| match column {
+                        ResultColumn::Expr(e) => any_in_expr(&e.expr, &is_window),
+                        ResultColumn::Star(_) => false,
+                    })
+            }
+            SelectBody::Compound { op, left, right, .. } => {
+                *op != CompoundOperator::UnionAll || in_body(left) || in_body(right)
+            }
+            SelectBody::Values(_) => false,
+        }
+    }
+    query.limit.is_none() && in_body(&query.body)
+}
+
+/// Has `condition` a part `column = value`, with a column of the only table, which is called
+/// `alias`, and a value from outside?
+fn has_key(condition: &Expr, alias: Option<&str>) -> bool {
+    let is_own = |c: &ColumnRef| {
+        let table = c.table.as_ref().map(|t| t.name.as_str());
+        table.is_none_or(|t| alias.is_some_and(|a| a.eq_ignore_ascii_case(t)))
+    };
+    let is_key = |column: &Expr, value: &Expr| {
+        matches!(column, Expr::Column(c) if is_own(c))
+            && !any_in_expr(value, &|part| matches!(part, Part::Expr(Expr::Column(c)) if is_own(c)))
+    };
+    match condition {
+        Expr::Binary { op: BinaryOp::And, left, right, .. } => {
+            has_key(left, alias) || has_key(right, alias)
+        }
+        Expr::Binary { op: BinaryOp::Eq, left, right, .. } => {
+            is_key(left, right) || is_key(right, left)
+        }
+        _ => false,
+    }
 }
 
 /// Is the result of every subquery in `expr` in `kept`?

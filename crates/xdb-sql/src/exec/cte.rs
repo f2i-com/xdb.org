@@ -26,8 +26,7 @@ use super::{
     expr_contains_window, flatten_compound_branches,
     integer_ordinal_with_collation, join_flag, ordinal_label,
     select_body_count_direct_table_refs, select_body_references_table,
-    select_body_references_table_in_subquery, select_stmt_is_uncorrelated,
-    select_stmt_references_table, Affinity, CommonTableExpr,
+    select_body_references_table_in_subquery, select_stmt_references_table, Affinity, CommonTableExpr,
     CompiledRowPred, CompoundBranch, CompoundOperator, EvalEnv, EvalScope, Expr, FromSource,
     ProjectedItem, QueryExec, Relation, ResultColumn, RowDedup, ScopeColumn,
     SelectBody, SelectCore, SelectStmt, SortOrder,
@@ -87,6 +86,20 @@ impl<'a> CteTable<'a> {
         }
     }
 
+    /// Only to look up columns by name.
+    pub(super) fn with_names(names: Vec<String>) -> Self {
+        let column = |name| ScopeColumn {
+            table: None,
+            name,
+            affinity: Affinity::Blob,
+            collation: String::new(),
+            is_rowid_alias: false,
+            holds_json: false,
+        };
+        let columns = names.into_iter().map(column).collect();
+        Self::new(columns, Vec::new(), Rest::Done, MemoryGuard::new(None))
+    }
+
     fn deferred(query: Deferred<'a>) -> Self {
         let mem = MemoryGuard::new(query.exec.options.meter.as_deref());
         Self {
@@ -130,7 +143,7 @@ impl<'a> CteTable<'a> {
         };
         if (pushed.is_none() && cap.is_none())
             // Another reader must see the same rows.
-            || !select_stmt_is_uncorrelated(select, &[], q.exec.catalog, &q.exec.ctes, q.exec.options)
+            || !q.exec.is_deterministic(select)
         {
             return Ok(None);
         }
@@ -610,15 +623,7 @@ impl<'a> QueryExec<'a> {
             }
         }
         let runner = self.child_with_ctes(existing.clone());
-        if outer_scopes.is_empty()
-            || select_stmt_is_uncorrelated(
-                &cte.select,
-                outer_scopes,
-                self.catalog,
-                existing,
-                self.options,
-            )
-        {
+        if !runner.is_correlated(&cte.select, outer_scopes) {
             return Ok(CteTable::deferred(Deferred {
                 exec: runner,
                 cte: cte.clone(),
@@ -931,14 +936,7 @@ impl<'a> QueryExec<'a> {
         // The rows can wait only if they do not depend on where they are read.
         let on_demand = offset == 0
             && cte.select.order_by_all.is_none()
-            && (outer_scopes.is_empty()
-                || select_stmt_is_uncorrelated(
-                    &cte.select,
-                    outer_scopes,
-                    self.catalog,
-                    &recursion.exec.ctes,
-                    self.options,
-                ));
+            && !recursion.exec.is_correlated(&cte.select, outer_scopes);
         let table = CteTable::new(columns, rows, Rest::Recursion(Box::new(recursion)), mem);
         if on_demand {
             return Ok(Some(table));

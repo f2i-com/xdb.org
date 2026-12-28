@@ -23,7 +23,7 @@ use super::aliases::rewrite_columns;
 use super::names::{unique_column_names, Naming};
 use super::{
     collect_and_conjuncts, expr_contains_aggregate, expr_contains_window,
-    expr_is_uncorrelated_depth, is_valid_schema_name, join_flag, parse_statement_metered,
+    is_valid_schema_name, join_flag, parse_statement_metered,
     Affinity, BinaryOp, CompoundOperator, EvalScope, Expr, FromSource, LimitClause, OrderingTerm, ParseOptions,
     QueryExec, ResultColumn,
     ScopeColumn, SelectBody, SelectCore, SelectStmt, SqlValue, Statement,
@@ -629,7 +629,7 @@ impl<'a> QueryExec<'a> {
     ) -> Option<(Expr, Vec<ColumnRef>)> {
         if !is_movable(cond)
             || expr_contains_aggregate(cond, self.options)
-            || !expr_is_uncorrelated_depth(cond, &[], &[], self.catalog, &self.ctes, self.options, 0)
+            || !self.is_deterministic_expr(cond)
         {
             return None;
         }
@@ -786,7 +786,7 @@ impl<'a> QueryExec<'a> {
         }
     }
 
-    fn output_names(&self, body: &SelectBody) -> Option<Vec<String>> {
+    pub(super) fn output_names(&self, body: &SelectBody) -> Option<Vec<String>> {
         match body {
             SelectBody::Core(core) => Some(self.outputs(core)?.into_iter().map(|o| o.name).collect()),
             SelectBody::Compound { left, .. } => self.output_names(left),
