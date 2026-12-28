@@ -49,6 +49,11 @@ enum Node<'ast, 'env> {
         scope: usize,
         col: usize,
     },
+    /// One that [`ScopeColumn::holds_json`].
+    JsonColumn {
+        scope: usize,
+        col: usize,
+    },
     Unary(UnaryOp, Box<Self>),
     /// An operator whose operands are always both evaluated.
     Binary(BinaryOp, Box<(Self, Self)>),
@@ -310,6 +315,11 @@ impl<'env> Node<'_, 'env> {
             Self::Column { scope, col } => {
                 let v = scopes[*scope].values.get(*col).unwrap_or(&NULL);
                 (Cow::Borrowed(v), false)
+            }
+            Self::JsonColumn { scope, col } => {
+                let scope = &scopes[*scope];
+                let v = scope.values.get(*col).unwrap_or(&NULL);
+                (Cow::Borrowed(v), scope.is_json(*col))
             }
             Self::Unary(UnaryOp::Pos, operand) => operand.eval(scopes, env)?,
             Self::Unary(op, operand) => {
@@ -749,7 +759,10 @@ impl<'e, 'ast, 'env> Compiler<'_, 'e, 'ast, 'env> {
                 scope.source_ids.unwrap_or(&[]),
             );
             if let Some(col) = found {
-                return Some(Node::Column { scope: i, col });
+                return Some(match scope.columns[col].holds_json {
+                    true => Node::JsonColumn { scope: i, col },
+                    false => Node::Column { scope: i, col },
+                });
             }
             // It may be ambiguous, or hidden here.
             if scope

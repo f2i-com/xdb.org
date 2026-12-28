@@ -32,7 +32,7 @@ use std::sync::Arc;
 
 use xdb_core::{Meter, SqlValue, TextEncoding};
 use xdb_parser::ConflictAction;
-use xdb_sql::functions::json::{parse_json_metered_with, render_json_compact_metered, JsonVal};
+use xdb_sql::functions::json::{parse_json_metered_with, render_json_compact_metered, JsonName, JsonVal};
 use xdb_sql::QueryParams;
 
 use crate::errors::{SqliteError, SqliteResult};
@@ -256,7 +256,7 @@ impl SqliteConnection {
 
     fn apply_seed_entries(
         &mut self,
-        entries: Vec<(String, JsonVal)>,
+        entries: Vec<(JsonName, JsonVal)>,
         owned_outer_tx: bool,
     ) -> SqliteResult<SeedReport> {
         let mut report = SeedReport::default();
@@ -339,7 +339,7 @@ impl SqliteConnection {
                             }
                             JsonVal::Object(spec_fields) => {
                                 self.seed_table_spec(
-                                    Some(table_name),
+                                    Some(table_name.into()),
                                     spec_fields,
                                     mode,
                                     owned_outer_tx,
@@ -388,7 +388,7 @@ impl SqliteConnection {
     fn seed_table_spec(
         &mut self,
         default_name: Option<String>,
-        fields: Vec<(String, JsonVal)>,
+        fields: Vec<(JsonName, JsonVal)>,
         default_mode: SeedInsertMode,
         owned_outer_tx: bool,
         report: &mut SeedReport,
@@ -617,7 +617,7 @@ impl SqliteConnection {
                 // Direct insertion path: moves JSON strings straight into `self.row_scratch` on
                 // the fly with zero intermediate `Vec<Vec<SqlValue>>` and avoids SQL re-parsing!
                 let col_names_owned: Vec<String> = match &rows[i] {
-                    JsonVal::Object(f) => f.iter().map(|(c, _)| c.clone()).collect(),
+                    JsonVal::Object(f) => f.iter().map(|(c, _)| c.to_string()).collect(),
                     _ => unreachable!(),
                 };
                 let col_names: Vec<&str> = col_names_owned.iter().map(String::as_str).collect();
@@ -1172,7 +1172,7 @@ impl InferredType {
     }
 }
 
-fn is_valid_blob_object(entries: &[(String, JsonVal)]) -> bool {
+fn is_valid_blob_object(entries: &[(JsonName, JsonVal)]) -> bool {
     if entries.len() != 1 {
         return false;
     }
@@ -1197,13 +1197,13 @@ fn infer_value_type(v: &JsonVal) -> InferredType {
         JsonVal::Null => InferredType::Unknown,
         JsonVal::Bool(_) | JsonVal::Int(_) => InferredType::Integer,
         JsonVal::Real(_) | JsonVal::Number { .. } => InferredType::Real,
-        JsonVal::Str(_) | JsonVal::Array(_) => InferredType::Text,
+        JsonVal::Str(_) | JsonVal::Raw(_) | JsonVal::Array(_) => InferredType::Text,
         JsonVal::Object(entries) if is_valid_blob_object(entries) => InferredType::Blob,
         JsonVal::Object(_) => InferredType::Text,
     }
 }
 
-fn is_structured_seed(entries: &[(String, JsonVal)]) -> bool {
+fn is_structured_seed(entries: &[(JsonName, JsonVal)]) -> bool {
     let mut has_structured_key = false;
     for (k, v) in entries {
         match k.as_str() {
@@ -1300,7 +1300,7 @@ fn infer_columns_from_rows(
                     } else {
                         let idx = order.len();
                         seen.insert(key, idx);
-                        order.push(k.clone());
+                        order.push(k.to_string());
                         types.push(t);
                     }
                 }
@@ -1465,6 +1465,7 @@ pub(crate) fn seed_json_to_sql_value_metered(
         JsonVal::Int(i) => Ok(SqlValue::Int(*i)),
         JsonVal::Real(r) | JsonVal::Number { value: r, .. } => Ok(SqlValue::real(*r)),
         JsonVal::Str(s) => Ok(SqlValue::text(s.as_str())),
+        JsonVal::Raw(_) => Ok(v.to_sql_extracted()),
         JsonVal::Object(entries) if entries.len() == 1 => {
             if entries[0].0 == "__blob" {
                 if let JsonVal::Array(items) = &entries[0].1 {
@@ -1524,6 +1525,7 @@ pub fn seed_json_to_sql_value(v: &JsonVal) -> SqlValue {
         JsonVal::Int(i) => SqlValue::Int(*i),
         JsonVal::Real(r) | JsonVal::Number { value: r, .. } => SqlValue::real(*r),
         JsonVal::Str(s) => SqlValue::text(s.as_str()),
+        JsonVal::Raw(_) => v.to_sql_extracted(),
         JsonVal::Object(entries) if entries.len() == 1 => {
             if entries[0].0 == "__blob" {
                 if let JsonVal::Array(items) = &entries[0].1 {

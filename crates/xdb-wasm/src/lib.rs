@@ -1154,7 +1154,9 @@ fn estimate_json_val_bytes(v: &JsonVal) -> u64 {
         total = total.saturating_add(std::mem::size_of::<JsonVal>() as u64);
         match node {
             JsonVal::Str(s) => total = total.saturating_add(s.len() as u64),
-            JsonVal::Number { text, .. } => total = total.saturating_add(text.len() as u64),
+            JsonVal::Number { text, .. } | JsonVal::Raw(text) => {
+                total = total.saturating_add(text.len() as u64);
+            }
             JsonVal::Array(items) => {
                 for it in items {
                     stack.push(it);
@@ -1318,6 +1320,7 @@ fn json_param_to_sql(v: JsonVal, meter: &BudgetMeter) -> Result<SqlValue, String
         JsonVal::Int(i) => Ok(SqlValue::Int(i)),
         JsonVal::Real(r) | JsonVal::Number { value: r, .. } => Ok(SqlValue::real(r)),
         JsonVal::Str(s) => Ok(SqlValue::from(s)),
+        JsonVal::Raw(_) => Ok(v.to_sql_extracted()),
         JsonVal::Object(ref entries) if entries.len() == 1 => {
             if entries[0].0 == "__blob" {
                 if let JsonVal::Array(ref items) = entries[0].1 {

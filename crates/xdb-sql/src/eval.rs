@@ -43,6 +43,8 @@ pub struct ScopeColumn {
     pub collation: String,
     /// True if this column is a hidden rowid alias (`rowid`, `_rowid_`, `oid`).
     pub is_rowid_alias: bool,
+    /// The `value` of `json_each`: JSON if the next column, `type`, says it is an array or object.
+    pub holds_json: bool,
 }
 
 impl ScopeColumn {
@@ -76,6 +78,12 @@ pub struct EvalScope<'a> {
 }
 
 impl<'a> EvalScope<'a> {
+    /// Is the value of a column JSON?
+    pub(crate) fn is_json(&self, col: usize) -> bool {
+        self.columns.get(col).is_some_and(|c| c.holds_json)
+            && matches!(self.values.get(col + 1), Some(SqlValue::Text(t)) if matches!(&**t, b"array" | b"object"))
+    }
+
     pub fn simple(columns: &'a [ScopeColumn], values: &'a [SqlValue]) -> Self {
         Self {
             columns,
@@ -747,11 +755,12 @@ pub fn no_such_column(name: &xdb_parser::Name) -> String {
 /// Resolve a column reference across `scopes` without allocating a collation `String`.
 /// Returns `(value, column_affinity, implicit_collation)` where `None` indicates a
 /// boolean-literal (`true`/`false`) or DQS fallback rather than a real column/alias.
+/// The value, affinity and collation of a column, and whether it is JSON.
 fn resolve_column_ref<'s>(
     col_ref: &ColumnRef,
     scopes: &[EvalScope<'s>],
     dqs: bool,
-) -> SqlResult<(SqlValue, Option<Affinity>, Option<&'s str>)> {
+) -> SqlResult<(SqlValue, Option<Affinity>, Option<&'s str>, bool)> {
     let want_schema = col_ref.schema.as_ref().map(|n| n.name.as_str());
     let want_table = col_ref.table.as_ref().map(|n| n.name.as_str());
     let want_col = col_ref.column.name.as_str();
@@ -826,6 +835,7 @@ fn resolve_column_ref<'s>(
                 scope.values.get(idx).cloned().unwrap_or(SqlValue::Null),
                 Some(c.affinity),
                 (!c.collation.is_empty()).then_some(c.collation.as_str()),
+                scope.is_json(idx),
             ));
         }
         // Check SELECT aliases (only when unqualified)
@@ -837,6 +847,7 @@ fn resolve_column_ref<'s>(
                             aval.clone(),
                             Some(*aaff),
                             (!acoll.is_empty()).then_some(acoll.as_str()),
+                            false,
                         ));
                     }
                 }
@@ -851,10 +862,10 @@ fn resolve_column_ref<'s>(
         && col_ref.column.quote == QuoteStyle::None
     {
         if want_col.eq_ignore_ascii_case("true") {
-            return Ok((SqlValue::Int(1), None, None));
+            return Ok((SqlValue::Int(1), None, None, false));
         }
         if want_col.eq_ignore_ascii_case("false") {
-            return Ok((SqlValue::Int(0), None, None));
+            return Ok((SqlValue::Int(0), None, None, false));
         }
     }
 
@@ -864,7 +875,7 @@ fn resolve_column_ref<'s>(
         && col_ref.schema.is_none()
         && col_ref.column.quote == QuoteStyle::Double
     {
-        return Ok((SqlValue::text(want_col), None, None));
+        return Ok((SqlValue::text(want_col), None, None, false));
     }
 
     let full = match (want_schema, want_table) {
@@ -882,7 +893,7 @@ pub fn resolve_column(
     scopes: &[EvalScope<'_>],
     dqs: bool,
 ) -> SqlResult<ResolvedCol> {
-    let (value, affinity, coll) = resolve_column_ref(col_ref, scopes, dqs)?;
+    let (value, affinity, coll, _) = resolve_column_ref(col_ref, scopes, dqs)?;
     let eff_aff = match affinity {
         Some(a) => a,
         None => {
@@ -1136,8 +1147,8 @@ pub fn eval_expr_tagged(
         }
         Expr::Variable(v) => Ok((env.params.resolve(v.index, &v.text), false)),
         Expr::Column(c) => {
-            let (val, _, _) = resolve_column_ref(c, scopes, env.dqs)?;
-            Ok((val, false))
+            let (val, _, _, is_json) = resolve_column_ref(c, scopes, env.dqs)?;
+            Ok((val, is_json))
         }
         Expr::Unary { op, operand, .. } => {
             // SQLite literal negation (`-9223372036854775808`, `-0x8000...`, `-1.5`):
@@ -1859,7 +1870,7 @@ fn truth_test(op: BinaryOp, right: &Expr, scopes: &[EvalScope<'_>]) -> Option<bo
     }
     let (want, name) = truth_keyword(right)?;
     let is_keyword =
-        name.is_none_or(|c| matches!(resolve_column_ref(c, scopes, false), Ok((_, None, _))));
+        name.is_none_or(|c| matches!(resolve_column_ref(c, scopes, false), Ok((_, None, _, _))));
     is_keyword.then_some(want)
 }
 
@@ -1953,7 +1964,7 @@ fn eval_compare_operand<'a>(
     match expr {
         Expr::Column(c) => {
             env.fn_ctx.charge_steps(1)?;
-            let (val, aff, coll) = resolve_column_ref(c, scopes, env.dqs)?;
+            let (val, aff, coll, _) = resolve_column_ref(c, scopes, env.dqs)?;
             let bc = BorrowedCollation {
                 name: coll,
                 explicit: false,

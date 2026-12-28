@@ -10986,6 +10986,7 @@ impl SqliteConnection {
                             affinity: Affinity::Integer,
                             collation: "BINARY".to_string(),
                             is_rowid_alias: true,
+                            holds_json: false,
                         });
                     }
                     let extra_copies = synth.len().saturating_sub(1);
@@ -14755,6 +14756,7 @@ impl SqliteConnection {
                 affinity: c.affinity,
                 collation: c.collation.clone(),
                 is_rowid_alias: false,
+                holds_json: false,
             })
             .collect();
         let mut updated_col_names = Vec::new();
@@ -14889,6 +14891,7 @@ impl SqliteConnection {
                         affinity: Affinity::Integer,
                         collation: "BINARY".to_string(),
                         is_rowid_alias: true,
+                        holds_json: false,
                     });
                 }
                 let extra_copies = synth.len().saturating_sub(1);
@@ -15207,6 +15210,7 @@ impl SqliteConnection {
                 affinity: c.affinity,
                 collation: c.collation.clone(),
                 is_rowid_alias: false,
+                holds_json: false,
             })
             .collect();
         let catalog = crate::sql::live_catalog_for(&view_db, &qopts);
@@ -17386,6 +17390,7 @@ fn collect_from_rowid_aliases(
                                 affinity: Affinity::Integer,
                                 collation: "BINARY".to_string(),
                                 is_rowid_alias: true,
+                                holds_json: false,
                             });
                         }
                     }
@@ -18225,6 +18230,7 @@ fn build_plain_scope_columns(table: &TableInfo) -> Vec<ScopeColumn> {
             affinity: c.affinity,
             collation: c.collation.clone(),
             is_rowid_alias: false,
+            holds_json: false,
         })
         .collect()
 }
@@ -19360,6 +19366,7 @@ fn build_table_scope_columns(table: &TableInfo, alias: &str) -> Vec<ScopeColumn>
             affinity: c.affinity,
             collation: c.collation.clone(),
             is_rowid_alias: false,
+            holds_json: false,
         })
         .collect();
     if !table.without_rowid {
@@ -19375,6 +19382,7 @@ fn build_table_scope_columns(table: &TableInfo, alias: &str) -> Vec<ScopeColumn>
                     affinity: Affinity::Integer,
                     collation: "BINARY".to_string(),
                     is_rowid_alias: true,
+                    holds_json: false,
                 });
             }
         }
@@ -19391,6 +19399,7 @@ fn build_upsert_scope_columns(table: &TableInfo, alias: &str) -> Vec<ScopeColumn
             affinity: c.affinity,
             collation: c.collation.clone(),
             is_rowid_alias: false,
+            holds_json: false,
         });
     }
     if !table.without_rowid {
@@ -19406,6 +19415,7 @@ fn build_upsert_scope_columns(table: &TableInfo, alias: &str) -> Vec<ScopeColumn
                     affinity: Affinity::Integer,
                     collation: "BINARY".to_string(),
                     is_rowid_alias: true,
+                    holds_json: false,
                 });
             }
         }

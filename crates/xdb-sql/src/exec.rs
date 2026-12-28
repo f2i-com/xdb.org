@@ -30,7 +30,7 @@ use crate::eval::{
 use crate::functions::{
     aggregates::{SumAcc, SumKind},
     call_builtin_tvf, compute_frame_bounds, compute_frame_rows, eval_window_only_partition,
-    is_builtin_window_only, json::call_builtin_tvf_with_limit, AggregateAcc, PartitionPeers,
+    is_builtin_window_only, json::{call_builtin_tvf_with_limit, is_each_value}, AggregateAcc, PartitionPeers,
     ResolvedFrame,
 };
 use crate::utf8::{estimate_value_bytes, MemoryGuard};
@@ -632,6 +632,7 @@ impl<'a> QueryExec<'a> {
                         affinity: Affinity::None,
                         collation: "BINARY".to_string(),
                         is_rowid_alias: false,
+                        holds_json: false,
                     })
                     .collect();
                 if let Some(b) = &mut branches {
@@ -862,6 +863,7 @@ impl<'a> QueryExec<'a> {
                                         affinity: Affinity::None,
                                         collation: "BINARY".to_string(),
                                         is_rowid_alias: false,
+                                        holds_json: false,
                                     }];
                                     let out_colls = vec![ExprCollation::none()];
                                     let out_rows = vec![vec![SqlValue::Int(cnt as i64)]];
@@ -1396,6 +1398,7 @@ impl<'a> QueryExec<'a> {
                         affinity: rc.affinity,
                         collation: coll.clone(),
                         is_rowid_alias: false,
+                        holds_json: false,
                     });
                     out_colls.push(ExprCollation::implicit(coll));
                 } else {
@@ -1427,6 +1430,7 @@ impl<'a> QueryExec<'a> {
                         affinity: aff,
                         collation: coll,
                         is_rowid_alias: false,
+                        holds_json: false,
                     });
                     out_colls.push(ec);
                 }
@@ -1652,6 +1656,7 @@ impl<'a> QueryExec<'a> {
                 affinity: col.affinity,
                 collation: col.collation.clone(),
                 is_rowid_alias: false,
+                holds_json: false,
             });
             star_hidden.push(col.is_hidden);
         }
@@ -1819,6 +1824,7 @@ impl<'a> QueryExec<'a> {
             affinity: Affinity::None,
             collation: "BINARY".to_string(),
             is_rowid_alias: false,
+            holds_json: false,
         }];
         let out_colls = vec![ExprCollation::none()];
         let out_rows = vec![vec![SqlValue::Int(count)]];
@@ -1946,6 +1952,7 @@ impl<'a> QueryExec<'a> {
                 affinity: rc.affinity,
                 collation: coll.clone(),
                 is_rowid_alias: false,
+                holds_json: false,
             });
             out_colls.push(ExprCollation::implicit(coll));
             explicit_aliases.push(p.is_named());
@@ -2205,6 +2212,7 @@ impl<'a> QueryExec<'a> {
                     affinity: rc.affinity,
                     collation: coll.clone(),
                     is_rowid_alias: false,
+                    holds_json: false,
                 });
                 out_colls.push(ExprCollation::implicit(coll));
             } else {
@@ -2214,6 +2222,7 @@ impl<'a> QueryExec<'a> {
                     affinity: Affinity::None,
                     collation: "BINARY".to_string(),
                     is_rowid_alias: false,
+                    holds_json: false,
                 });
                 out_colls.push(ExprCollation::none());
             }
@@ -2676,6 +2685,7 @@ impl<'a> QueryExec<'a> {
                 affinity: col.affinity,
                 collation: norm_coll.clone(),
                 is_rowid_alias: false,
+                holds_json: false,
             });
             out_colls.push(ExprCollation::implicit(norm_coll));
             explicit_aliases.push(re.alias.is_some());
@@ -3636,6 +3646,7 @@ impl<'a> QueryExec<'a> {
                     affinity: Affinity::Integer,
                     collation: "BINARY".to_string(),
                     is_rowid_alias: true,
+                    holds_json: false,
                 });
                 rel.star_hidden.push(true);
                 rel.using_hidden.push(false);
@@ -3930,7 +3941,7 @@ impl<'a> QueryExec<'a> {
                     row_cap.filter(|_| where_hint_expr.is_none())
                 };
                 if let Some(mut tvf) =
-                    call_builtin_tvf_with_limit(&lower, &arg_vals, &env.fn_ctx, row_cap)?
+                    call_builtin_tvf_with_limit(&lower, &arg_vals, &env.fn_ctx, row_cap, needed_col_names)?
                 {
                     if self.validate_only {
                         tvf.rows.clear();
@@ -4052,6 +4063,7 @@ impl<'a> QueryExec<'a> {
                             ff,
                             is_left,
                             on.as_deref(),
+                            needed_col_names,
                             outer_scopes,
                         );
                     }
@@ -4086,6 +4098,7 @@ impl<'a> QueryExec<'a> {
         ff: &xdb_parser::FromFunction,
         is_left: bool,
         on: Option<&Expr>,
+        needed_col_names: Option<&[&str]>,
         outer_scopes: &[EvalScope<'_>],
     ) -> SqlResult<Relation> {
         let env = self.make_env();
@@ -4121,7 +4134,9 @@ impl<'a> QueryExec<'a> {
                 self.options.meter.as_deref(),
             )? {
                 r
-            } else if let Some(r) = call_builtin_tvf(&lower, &arg_vals, &env.fn_ctx)? {
+            } else if let Some(r) =
+                call_builtin_tvf_with_limit(&lower, &arg_vals, &env.fn_ctx, None, needed_col_names)?
+            {
                 r
             } else {
                 return Err(SqlError::runtime(format!("no such table: {}", ff.name.name)));
@@ -4131,13 +4146,14 @@ impl<'a> QueryExec<'a> {
                 let mut cc = lrel.columns.clone();
                 let mut uh = lrel.using_hidden.clone();
                 let mut sids = lrel.source_ids.clone();
-                for cname in &tvf.columns {
+                for (i, cname) in tvf.columns.iter().enumerate() {
                     cc.push(ScopeColumn {
                         table: Some(alias.clone()),
                         name: cname.clone(),
                         affinity: Affinity::None,
                         collation: "BINARY".to_string(),
                         is_rowid_alias: false,
+                        holds_json: is_each_value(&tvf.columns, i),
                     });
                     uh.push(false);
                     sids.push(rhs_sid);
@@ -4207,13 +4223,14 @@ impl<'a> QueryExec<'a> {
         let mut star_hidden = lrel.star_hidden;
         let mut using_hidden = lrel.using_hidden;
         let mut source_ids = lrel.source_ids;
-        for c in r_col_names {
+        for (i, name) in r_col_names.iter().enumerate() {
             columns.push(ScopeColumn {
                 table: Some(alias.clone()),
-                name: c,
+                name: name.clone(),
                 affinity: Affinity::Blob,
                 collation: "BINARY".to_string(),
                 is_rowid_alias: false,
+                holds_json: is_each_value(&r_col_names, i),
             });
             star_hidden.push(false);
             using_hidden.push(false);
@@ -4337,6 +4354,7 @@ impl<'a> QueryExec<'a> {
                     affinity: lc.affinity,
                     collation: lc.collation.clone(),
                     is_rowid_alias: false,
+                    holds_json: false,
                 });
                 combined_star_hidden.push(false);
                 combined_using_hidden.push(false);
@@ -5342,7 +5360,9 @@ impl<'a> QueryExec<'a> {
             // Direct single-column streaming fast path (e.g. `sum(val)`, `avg(val)`, `min(val)`, `max(val)`).
             if fcall.args.len() == 1 && fcall.filter.is_none() && outer_scopes.is_empty() {
                 if let Expr::Column(c) = &fcall.args[0] {
-                    if let Some(cid) = resolve_direct_from_col(c, columns, using_hidden, source_ids) {
+                    if let Some(cid) = resolve_direct_from_col(c, columns, using_hidden, source_ids)
+                        .filter(|cid| !columns[*cid].holds_json)
+                    {
                         let mut acc_mem = self.make_mem_guard();
                         let has_meter = self.options.meter.is_some();
                         let call_ctx = env.fn_ctx.with_collation_and_json_mask(agg_coll, 0);
@@ -7988,6 +8008,7 @@ fn apply_cte_column_names(
                 affinity: c.affinity,
                 collation: c.collation.clone(),
                 is_rowid_alias: false,
+                holds_json: false,
             })
             .collect())
     } else {
@@ -7999,21 +8020,21 @@ fn apply_cte_column_names(
                 affinity: c.affinity,
                 collation: c.collation.clone(),
                 is_rowid_alias: false,
+                holds_json: false,
             })
             .collect())
     }
 }
 
 fn relation_from_tvf(alias: &str, tvf: crate::functions::TableValuedResult) -> Relation {
-    let columns = tvf
-        .columns
-        .into_iter()
-        .map(|name| ScopeColumn {
+    let columns = (tvf.columns.iter().enumerate())
+        .map(|(i, name)| ScopeColumn {
             table: Some(alias.to_string()),
-            name,
+            name: name.clone(),
             affinity: Affinity::Blob,
             collation: "BINARY".to_string(),
             is_rowid_alias: false,
+            holds_json: is_each_value(&tvf.columns, i),
         })
         .collect::<Vec<_>>();
     let star_hidden = vec![false; columns.len()];

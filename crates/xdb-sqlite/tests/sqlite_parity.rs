@@ -5577,6 +5577,406 @@ fn json_paths_match_sqlite() {
     check(&setup, &cases, None);
 }
 
+/// Strings are kept as they are spelled, and JSON5 strings are rewritten as JSON.
+#[test]
+fn json_strings_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE s(id INTEGER PRIMARY KEY, j TEXT)"#,
+        r#"INSERT INTO s VALUES (1, '"caf\u00e9"')"#,
+        r#"INSERT INTO s VALUES (2, '{"\u0061":"\ud83d\ude00","b":["\/","/"]}')"#,
+        r#"INSERT INTO s VALUES (3, '"tab	here"')"#,
+        r#"INSERT INTO s VALUES (4, '"line
+break"')"#,
+        r#"INSERT INTO s VALUES (5, '""')"#,
+        r#"INSERT INTO s VALUES (6, '"\q"')"#,
+        r#"INSERT INTO s VALUES (7, '"\u12"')"#,
+        r#"INSERT INTO s VALUES (8, '"\u12g4"')"#,
+        r#"INSERT INTO s VALUES (9, '''it"s''')"#,
+        r#"INSERT INTO s VALUES (10, '''\''''')"#,
+        r#"INSERT INTO s VALUES (11, '"\''"')"#,
+        r#"INSERT INTO s VALUES (12, '"\v\0"')"#,
+        r#"INSERT INTO s VALUES (13, '"\01"')"#,
+        r#"INSERT INTO s VALUES (14, '"\x41"')"#,
+        r#"INSERT INTO s VALUES (15, '"\x4"')"#,
+        r#"INSERT INTO s VALUES (16, '"a\
+b"')"#,
+        r#"INSERT INTO s VALUES (17, '"a\' || char(13, 10) || 'b"')"#,
+        r#"INSERT INTO s VALUES (18, '"a\ b"')"#,
+        r#"INSERT INTO s VALUES (19, '{a\u0062:1}')"#,
+        r#"INSERT INTO s VALUES (20, '{$x_1:1,é:2}')"#,
+        r#"INSERT INTO s VALUES (21, '{1a:1}')"#,
+        r#"INSERT INTO s VALUES (22, '{"a":1}')"#,
+        r#"INSERT INTO s VALUES (23, ' [1]　')"#,
+        r#"INSERT INTO s VALUES (24, '﻿[1]')"#,
+        r#"INSERT INTO s VALUES (25, '// x [1]')"#,
+        r#"INSERT INTO s VALUES (26, '[1.,.5,+2,1.e2,-.5,+1.5E3]')"#,
+        r#"INSERT INTO s VALUES (27, '[1e]')"#,
+        r#"INSERT INTO s VALUES (28, '-')"#,
+        r#"INSERT INTO s VALUES (29, '{"a":-}')"#,
+        r#"INSERT INTO s VALUES (30, '01')"#,
+        r#"INSERT INTO s VALUES (31, '-01')"#,
+        r#"INSERT INTO s VALUES (32, '[-Infinity,NaN,0x1F]')"#,
+        r#"INSERT INTO s VALUES (33, '"\ud800x"')"#,
+        r#"INSERT INTO s VALUES (34, '{"a\"b":1}')"#,
+        r#"INSERT INTO s VALUES (35, '[1]')"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT id, json_valid(j), json_valid(j, 2) FROM s ORDER BY id"#,
+            r#"1,1,1; 2,1,1; 3,0,1; 4,0,1; 5,0,1; 6,0,0; 7,0,0; 8,0,0; 9,0,1; 10,0,1; 11,0,1; 12,0,1; 13,0,0; 14,0,1; 15,0,0; 16,0,1; 17,0,1; 18,0,1; 19,0,1; 20,0,1; 21,0,0; 22,1,1; 23,0,1; 24,0,1; 25,0,1; 26,0,1; 27,0,0; 28,0,0; 29,0,0; 30,0,0; 31,0,0; 32,0,1; 33,1,1; 34,1,1; 35,0,1"#,
+        ),
+        (r#"SELECT json(j) FROM s WHERE id = 1"#, r#"'"caf\u00e9"'"#),
+        (
+            r#"SELECT json(j) FROM s WHERE id = 2"#,
+            r#"'{"\u0061":"\ud83d\ude00","b":["\/","/"]}'"#,
+        ),
+        (r#"SELECT json(j) FROM s WHERE id = 3"#, r#"'"tab\there"'"#),
+        (
+            r#"SELECT json(j) FROM s WHERE id = 4"#,
+            r#"'"line\nbreak"'"#,
+        ),
+        (
+            r#"SELECT json(j) FROM s WHERE id = 5"#,
+            r#"'"\u0001\u001f"'"#,
+        ),
+        (
+            r#"SELECT json(j) FROM s WHERE id = 6"#,
+            r#"error: malformed JSON"#,
+        ),
+        (
+            r#"SELECT json(j) FROM s WHERE id = 7"#,
+            r#"error: malformed JSON"#,
+        ),
+        (
+            r#"SELECT json(j) FROM s WHERE id = 8"#,
+            r#"error: malformed JSON"#,
+        ),
+        (r#"SELECT json(j) FROM s WHERE id = 9"#, r#"'"it\"s"'"#),
+        (r#"SELECT json(j) FROM s WHERE id = 10"#, r#"'"'"'"#),
+        (r#"SELECT json(j) FROM s WHERE id = 11"#, r#"'"'"'"#),
+        (
+            r#"SELECT json(j) FROM s WHERE id = 12"#,
+            r#"'"\u000b\u0000"'"#,
+        ),
+        (
+            r#"SELECT json(j) FROM s WHERE id = 13"#,
+            r#"error: malformed JSON"#,
+        ),
+        (r#"SELECT json(j) FROM s WHERE id = 14"#, r#"'"\u0041"'"#),
+        (
+            r#"SELECT json(j) FROM s WHERE id = 15"#,
+            r#"error: malformed JSON"#,
+        ),
+        (r#"SELECT json(j) FROM s WHERE id = 16"#, r#"'"ab"'"#),
+        (r#"SELECT json(j) FROM s WHERE id = 17"#, r#"'"ab"'"#),
+        (r#"SELECT json(j) FROM s WHERE id = 18"#, r#"'"ab"'"#),
+        (
+            r#"SELECT json(j) FROM s WHERE id = 19"#,
+            r#"'{"a\u0062":1}'"#,
+        ),
+        (
+            r#"SELECT json(j) FROM s WHERE id = 20"#,
+            r#"'{"$x_1":1,"é":2}'"#,
+        ),
+        (
+            r#"SELECT json(j) FROM s WHERE id = 21"#,
+            r#"error: malformed JSON"#,
+        ),
+        (r#"SELECT json(j) FROM s WHERE id = 22"#, r#"'{"a":1}'"#),
+        (r#"SELECT json(j) FROM s WHERE id = 23"#, r#"'[1]'"#),
+        (r#"SELECT json(j) FROM s WHERE id = 24"#, r#"'[1]'"#),
+        (r#"SELECT json(j) FROM s WHERE id = 25"#, r#"'[1]'"#),
+        (
+            r#"SELECT json(j) FROM s WHERE id = 26"#,
+            r#"'[1.0,0.5,2,1.0e2,-0.5,1.5E3]'"#,
+        ),
+        (
+            r#"SELECT json(j) FROM s WHERE id = 27"#,
+            r#"error: malformed JSON"#,
+        ),
+        (
+            r#"SELECT json(j) FROM s WHERE id = 28"#,
+            r#"error: malformed JSON"#,
+        ),
+        (
+            r#"SELECT json(j) FROM s WHERE id = 29"#,
+            r#"error: malformed JSON"#,
+        ),
+        (
+            r#"SELECT json(j) FROM s WHERE id = 30"#,
+            r#"error: malformed JSON"#,
+        ),
+        (
+            r#"SELECT json(j) FROM s WHERE id = 31"#,
+            r#"error: malformed JSON"#,
+        ),
+        (
+            r#"SELECT json(j) FROM s WHERE id = 32"#,
+            r#"'[-9e999,null,31]'"#,
+        ),
+        (r#"SELECT json(j) FROM s WHERE id = 33"#, r#"'"\ud800x"'"#),
+        (r#"SELECT json(j) FROM s WHERE id = 34"#, r#"'{"a\"b":1}'"#),
+        (r#"SELECT json(j) FROM s WHERE id = 35"#, r#"'[1]'"#),
+        (
+            r#"SELECT id, json_extract(j, '$') FROM s WHERE json_valid(j, 2) AND id <> 33 ORDER BY id"#,
+            r#"1,'café'; 2,'{"\u0061":"\ud83d\ude00","b":["\/","/"]}'; 3,'tab	here'; 4,'line
+break'; 5,''; 9,'it"s'; 10,'''; 11,'''; 12,' '; 14,'A'; 16,'ab'; 17,'ab'; 18,'ab'; 19,'{"a\u0062":1}'; 20,'{"$x_1":1,"é":2}'; 22,'{"a":1}'; 23,'[1]'; 24,'[1]'; 25,'[1]'; 26,'[1.0,0.5,2,1.0e2,-0.5,1.5E3]'; 32,'[-9e999,null,31]'; 34,'{"a\"b":1}'; 35,'[1]'"#,
+        ),
+        (
+            r#"SELECT id, json_extract(j, '$', '$.a') FROM s WHERE json_valid(j, 2) AND id <> 33 ORDER BY id"#,
+            r#"1,'["caf\u00e9",null]'; 2,'[{"\u0061":"\ud83d\ude00","b":["\/","/"]},"\ud83d\ude00"]'; 3,'["tab\there",null]'; 4,'["line\nbreak",null]'; 5,'["\u0001\u001f",null]'; 9,'["it\"s",null]'; 10,'["'",null]'; 11,'["'",null]'; 12,'["\u000b\u0000",null]'; 14,'["\u0041",null]'; 16,'["ab",null]'; 17,'["ab",null]'; 18,'["ab",null]'; 19,'[{"a\u0062":1},null]'; 20,'[{"$x_1":1,"é":2},null]'; 22,'[{"a":1},1]'; 23,'[[1],null]'; 24,'[[1],null]'; 25,'[[1],null]'; 26,'[[1.0,0.5,2,1.0e2,-0.5,1.5E3],null]'; 32,'[[-9e999,null,31],null]'; 34,'[{"a\"b":1},null]'; 35,'[[1],null]'"#,
+        ),
+        (
+            r#"SELECT id, j -> '$.b' FROM s WHERE json_valid(j, 2) AND id <> 33 ORDER BY id"#,
+            r#"1,NULL; 2,'["\/","/"]'; 3,NULL; 4,NULL; 5,NULL; 9,NULL; 10,NULL; 11,NULL; 12,NULL; 14,NULL; 16,NULL; 17,NULL; 18,NULL; 19,NULL; 20,NULL; 22,NULL; 23,NULL; 24,NULL; 25,NULL; 26,NULL; 32,NULL; 34,NULL; 35,NULL"#,
+        ),
+        (
+            r#"SELECT id, j ->> '$.a' FROM s WHERE json_valid(j, 2) AND id <> 33 ORDER BY id"#,
+            r#"1,NULL; 2,'😀'; 3,NULL; 4,NULL; 5,NULL; 9,NULL; 10,NULL; 11,NULL; 12,NULL; 14,NULL; 16,NULL; 17,NULL; 18,NULL; 19,NULL; 20,NULL; 22,1; 23,NULL; 24,NULL; 25,NULL; 26,NULL; 32,NULL; 34,NULL; 35,NULL"#,
+        ),
+        (
+            r#"SELECT id, json_type(j), json_array_length(j) FROM s WHERE json_valid(j, 2) AND id <> 33 ORDER BY id"#,
+            r#"1,'text',0; 2,'object',0; 3,'text',0; 4,'text',0; 5,'text',0; 9,'text',0; 10,'text',0; 11,'text',0; 12,'text',0; 14,'text',0; 16,'text',0; 17,'text',0; 18,'text',0; 19,'object',0; 20,'object',0; 22,'object',0; 23,'array',1; 24,'array',1; 25,'array',1; 26,'array',6; 32,'array',3; 34,'object',0; 35,'array',1"#,
+        ),
+        (
+            r#"SELECT id, json_set(j, '$."\u0061"', '\u0041') FROM s WHERE json_valid(j, 2) AND id <> 33 ORDER BY id"#,
+            r#"1,'"caf\u00e9"'; 2,'{"\u0061":"\\u0041","b":["\/","/"]}'; 3,'"tab\there"'; 4,'"line\nbreak"'; 5,'"\u0001\u001f"'; 9,'"it\"s"'; 10,'"'"'; 11,'"'"'; 12,'"\u000b\u0000"'; 14,'"\u0041"'; 16,'"ab"'; 17,'"ab"'; 18,'"ab"'; 19,'{"a\u0062":1,"\u0061":"\\u0041"}'; 20,'{"$x_1":1,"é":2,"\u0061":"\\u0041"}'; 22,'{"a":"\\u0041"}'; 23,'[1]'; 24,'[1]'; 25,'[1]'; 26,'[1.0,0.5,2,1.0e2,-0.5,1.5E3]'; 32,'[-9e999,null,31]'; 34,'{"a\"b":1,"\u0061":"\\u0041"}'; 35,'[1]'"#,
+        ),
+        (
+            r#"SELECT id, json_insert(j, '$[#]', 'x	y') FROM s WHERE json_valid(j, 2) AND id <> 33 ORDER BY id"#,
+            r#"1,'"caf\u00e9"'; 2,'{"\u0061":"\ud83d\ude00","b":["\/","/"]}'; 3,'"tab\there"'; 4,'"line\nbreak"'; 5,'"\u0001\u001f"'; 9,'"it\"s"'; 10,'"'"'; 11,'"'"'; 12,'"\u000b\u0000"'; 14,'"\u0041"'; 16,'"ab"'; 17,'"ab"'; 18,'"ab"'; 19,'{"a\u0062":1}'; 20,'{"$x_1":1,"é":2}'; 22,'{"a":1}'; 23,'[1,"x\ty"]'; 24,'[1,"x\ty"]'; 25,'[1,"x\ty"]'; 26,'[1.0,0.5,2,1.0e2,-0.5,1.5E3,"x\ty"]'; 32,'[-9e999,null,31,"x\ty"]'; 34,'{"a\"b":1}'; 35,'[1,"x\ty"]'"#,
+        ),
+        (
+            r#"SELECT id, json_remove(j, '$.b') FROM s WHERE json_valid(j, 2) AND id <> 33 ORDER BY id"#,
+            r#"1,'"caf\u00e9"'; 2,'{"\u0061":"\ud83d\ude00"}'; 3,'"tab\there"'; 4,'"line\nbreak"'; 5,'"\u0001\u001f"'; 9,'"it\"s"'; 10,'"'"'; 11,'"'"'; 12,'"\u000b\u0000"'; 14,'"\u0041"'; 16,'"ab"'; 17,'"ab"'; 18,'"ab"'; 19,'{"a\u0062":1}'; 20,'{"$x_1":1,"é":2}'; 22,'{"a":1}'; 23,'[1]'; 24,'[1]'; 25,'[1]'; 26,'[1.0,0.5,2,1.0e2,-0.5,1.5E3]'; 32,'[-9e999,null,31]'; 34,'{"a\"b":1}'; 35,'[1]'"#,
+        ),
+        (
+            r#"SELECT id, json_patch(j, '{"z":"\u0041"}') FROM s WHERE json_valid(j, 2) AND id <> 33 ORDER BY id"#,
+            r#"1,'{"z":"\u0041"}'; 2,'{"\u0061":"\ud83d\ude00","b":["\/","/"],"z":"\u0041"}'; 3,'{"z":"\u0041"}'; 4,'{"z":"\u0041"}'; 5,'{"z":"\u0041"}'; 9,'{"z":"\u0041"}'; 10,'{"z":"\u0041"}'; 11,'{"z":"\u0041"}'; 12,'{"z":"\u0041"}'; 14,'{"z":"\u0041"}'; 16,'{"z":"\u0041"}'; 17,'{"z":"\u0041"}'; 18,'{"z":"\u0041"}'; 19,'{"a\u0062":1,"z":"\u0041"}'; 20,'{"$x_1":1,"é":2,"z":"\u0041"}'; 22,'{"a":1,"z":"\u0041"}'; 23,'{"z":"\u0041"}'; 24,'{"z":"\u0041"}'; 25,'{"z":"\u0041"}'; 26,'{"z":"\u0041"}'; 32,'{"z":"\u0041"}'; 34,'{"a\"b":1,"z":"\u0041"}'; 35,'{"z":"\u0041"}'"#,
+        ),
+        (
+            r#"SELECT id, json_pretty(j) FROM s WHERE json_valid(j, 2) AND id <> 33 ORDER BY id"#,
+            r#"1,'"caf\u00e9"'; 2,'{
+    "\u0061": "\ud83d\ude00",
+    "b": [
+        "\/",
+        "/"
+    ]
+}'; 3,'"tab\there"'; 4,'"line\nbreak"'; 5,'"\u0001\u001f"'; 9,'"it\"s"'; 10,'"'"'; 11,'"'"'; 12,'"\u000b\u0000"'; 14,'"\u0041"'; 16,'"ab"'; 17,'"ab"'; 18,'"ab"'; 19,'{
+    "a\u0062": 1
+}'; 20,'{
+    "$x_1": 1,
+    "é": 2
+}'; 22,'{
+    "a": 1
+}'; 23,'[
+    1
+]'; 24,'[
+    1
+]'; 25,'[
+    1
+]'; 26,'[
+    1.0,
+    0.5,
+    2,
+    1.0e2,
+    -0.5,
+    1.5E3
+]'; 32,'[
+    -9e999,
+    null,
+    31
+]'; 34,'{
+    "a\"b": 1
+}'; 35,'[
+    1
+]'"#,
+        ),
+        (
+            r#"SELECT id, json_quote(json(j)) FROM s WHERE json_valid(j, 2) AND id <> 33 ORDER BY id"#,
+            r#"1,'"caf\u00e9"'; 2,'{"\u0061":"\ud83d\ude00","b":["\/","/"]}'; 3,'"tab\there"'; 4,'"line\nbreak"'; 5,'"\u0001\u001f"'; 9,'"it\"s"'; 10,'"'"'; 11,'"'"'; 12,'"\u000b\u0000"'; 14,'"\u0041"'; 16,'"ab"'; 17,'"ab"'; 18,'"ab"'; 19,'{"a\u0062":1}'; 20,'{"$x_1":1,"é":2}'; 22,'{"a":1}'; 23,'[1]'; 24,'[1]'; 25,'[1]'; 26,'[1.0,0.5,2,1.0e2,-0.5,1.5E3]'; 32,'[-9e999,null,31]'; 34,'{"a\"b":1}'; 35,'[1]'"#,
+        ),
+        (
+            r#"SELECT id, json_array(j, json(j)) FROM s WHERE json_valid(j, 2) AND id <> 33 ORDER BY id"#,
+            r#"1,'["\"caf\\u00e9\"","caf\u00e9"]'; 2,'["{\"\\u0061\":\"\\ud83d\\ude00\",\"b\":[\"\\/\",\"/\"]}",{"\u0061":"\ud83d\ude00","b":["\/","/"]}]'; 3,'["\"tab\there\"","tab\there"]'; 4,'["\"line\nbreak\"","line\nbreak"]'; 5,'["\"\u0001\u001f\"","\u0001\u001f"]'; 9,'["'it\"s'","it\"s"]'; 10,'["'\\''","'"]'; 11,'["\"\\'\"","'"]'; 12,'["\"\\v\\0\"","\u000b\u0000"]'; 14,'["\"\\x41\"","\u0041"]'; 16,'["\"a\\\nb\"","ab"]'; 17,'["\"a\\\r\nb\"","ab"]'; 18,'["\"a\\ b\"","ab"]'; 19,'["{a\\u0062:1}",{"a\u0062":1}]'; 20,'["{$x_1:1,é:2}",{"$x_1":1,"é":2}]'; 22,'["{\"a\":1}",{"a":1}]'; 23,'[" [1]　",[1]]'; 24,'["﻿[1]",[1]]'; 25,'["// x [1]",[1]]'; 26,'["[1.,.5,+2,1.e2,-.5,+1.5E3]",[1.0,0.5,2,1.0e2,-0.5,1.5E3]]'; 32,'["[-Infinity,NaN,0x1F]",[-9e999,null,31]]'; 34,'["{\"a\\\"b\":1}",{"a\"b":1}]'; 35,'["[\u000b1\f]",[1]]'"#,
+        ),
+        (
+            r#"SELECT id, json_object('k\', json(j)) FROM s WHERE json_valid(j, 2) AND id <> 33 ORDER BY id"#,
+            r#"1,'{"k\\":"caf\u00e9"}'; 2,'{"k\\":{"\u0061":"\ud83d\ude00","b":["\/","/"]}}'; 3,'{"k\\":"tab\there"}'; 4,'{"k\\":"line\nbreak"}'; 5,'{"k\\":"\u0001\u001f"}'; 9,'{"k\\":"it\"s"}'; 10,'{"k\\":"'"}'; 11,'{"k\\":"'"}'; 12,'{"k\\":"\u000b\u0000"}'; 14,'{"k\\":"\u0041"}'; 16,'{"k\\":"ab"}'; 17,'{"k\\":"ab"}'; 18,'{"k\\":"ab"}'; 19,'{"k\\":{"a\u0062":1}}'; 20,'{"k\\":{"$x_1":1,"é":2}}'; 22,'{"k\\":{"a":1}}'; 23,'{"k\\":[1]}'; 24,'{"k\\":[1]}'; 25,'{"k\\":[1]}'; 26,'{"k\\":[1.0,0.5,2,1.0e2,-0.5,1.5E3]}'; 32,'{"k\\":[-9e999,null,31]}'; 34,'{"k\\":{"a\"b":1}}'; 35,'{"k\\":[1]}'"#,
+        ),
+        (
+            r#"SELECT id, json_error_position(j) FROM s WHERE id IN (6, 7, 8, 13, 21, 27, 28, 29, 30, 31) ORDER BY id"#,
+            r#"6,3; 7,3; 8,3; 13,3; 21,2; 27,3; 28,1; 29,6; 30,2; 31,2"#,
+        ),
+        (r#"SELECT '[,]' -> NULL"#, r#"error: malformed JSON"#),
+        (r#"SELECT '[1]' -> NULL"#, r#"NULL"#),
+        (r#"SELECT '[1]' -> ''"#, r#"error: bad JSON path: ''"#),
+        (r#"SELECT '{"":1}' -> ''"#, r#"error: bad JSON path: ''"#),
+        (r#"SELECT '{"a b":1,"c":2}' -> 'a b'"#, r#"'1'"#),
+        (
+            r#"SELECT json_set('{}', '$."\u0061"', 1), json_set('{}', '$.a"b', 1)"#,
+            r#"'{"\u0061":1}','{"a\"b":1}'"#,
+        ),
+        (
+            r#"SELECT json_set('{}', '$.a[0].b[#]', 1), json_set('{}', '$.a[1]', 1), json_set('[]', '$[0].x', 1)"#,
+            r#"'{"a":[{"b":[1]}]}','{}','[{"x":1}]'"#,
+        ),
+        (
+            r#"SELECT json_set('{"a":1}', '$.b[2]x', 1)"#,
+            r#"'{"a":1}'"#,
+        ),
+        (
+            r#"SELECT json_set('{"a":1}', '$.b[0]x', 1)"#,
+            r#"error: bad JSON path: '$.b[0]x'"#,
+        ),
+        (r#"SELECT json_set('{"a":1}', '$.a.b.', 1)"#, r#"'{"a":1}'"#),
+        (
+            r#"SELECT json_replace('[1,2,3]', '$[#-1]', 9, '$[5]', 1, '$[0]', json('[1]'), '$[0][0]', 7)"#,
+            r#"'[[7],2,9]'"#,
+        ),
+        (
+            r#"SELECT json_remove('[1,2,3]', '$[#-1]', '$[0]'), json_remove('{"a":1}', '$', 'bad')"#,
+            r#"'[2]',NULL"#,
+        ),
+        (
+            r#"SELECT json_remove('{"a":1}', 'bad')"#,
+            r#"error: bad JSON path: 'bad'"#,
+        ),
+        (
+            r#"SELECT json_extract('{"a":1}', 'it''s')"#,
+            r#"error: bad JSON path: 'it''s'"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
+/// What json_each() gives for objects and arrays is JSON.
+#[test]
+fn json_each_values_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE t(id INTEGER PRIMARY KEY, j TEXT, k TEXT)"#,
+        r#"INSERT INTO t VALUES (1, '[{"a":1},[2],"[3]",4,null,"x"]', 'p'), (2, '{"a":{"b":[1]},"c":"{}","d e":1,"\u0066":2,"0":3,"é":4}', 'q'), (3, NULL, 'r'), (4, '[]', 'p'), (5, '7', 'q'), (6, '{"a":[1,{"b c":[[2]]}],"d":{}}', 's')"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT json_group_array(value) FROM json_each((SELECT j FROM t WHERE id = 1))"#,
+            r#"'[{"a":1},[2],"[3]",4,null,"x"]'"#,
+        ),
+        (
+            r#"SELECT json_group_array(value) FROM json_each((SELECT j FROM t WHERE id = 1)) WHERE type <> 'object'"#,
+            r#"'[[2],"[3]",4,null,"x"]'"#,
+        ),
+        (
+            r#"SELECT id, json_group_array(value) FROM t, json_each(j) GROUP BY id ORDER BY id"#,
+            r#"error: ambiguous column name: id"#,
+        ),
+        (
+            r#"SELECT id, json_group_object(key, value) FROM t JOIN json_each(t.j) GROUP BY id ORDER BY id"#,
+            r#"error: ambiguous column name: id"#,
+        ),
+        (
+            r#"SELECT json_array(value, atom), json_object('v', value), json_set('{}', '$.v', value), json_quote(value) FROM json_each((SELECT j FROM t WHERE id = 1))"#,
+            r#"'["[3]","[3]"]','{"v":"[3]"}','{"v":"[3]"}','"[3]"'; '["x","x"]','{"v":"x"}','{"v":"x"}','"x"'; '[4,4]','{"v":4}','{"v":4}','4'; '[[2],null]','{"v":[2]}','{"v":[2]}','[2]'; '[null,null]','{"v":null}','{"v":null}','null'; '[{"a":1},null]','{"v":{"a":1}}','{"v":{"a":1}}','{"a":1}'"#,
+        ),
+        (
+            r#"SELECT id, (SELECT json_group_array(value) FROM json_each(t.j) WHERE key > 0) FROM t WHERE id IN (1, 3, 4) ORDER BY id"#,
+            r#"1,'[[2],"[3]",4,null,"x"]'; 3,'[]'; 4,'[]'"#,
+        ),
+        (
+            r#"SELECT json_group_array(value ORDER BY key DESC) FROM json_each((SELECT j FROM t WHERE id = 1))"#,
+            r#"'["x",null,4,"[3]",[2],{"a":1}]'"#,
+        ),
+        (
+            r#"SELECT json_group_array(coalesce(value, 0)), json_group_array(+value), json_group_array(value || '') FROM json_each((SELECT j FROM t WHERE id = 1))"#,
+            r#"'[{"a":1},[2],"[3]",4,0,"x"]','[{"a":1},[2],"[3]",4,null,"x"]','["{\"a\":1}","[2]","[3]","4",null,"x"]'"#,
+        ),
+        (
+            r#"SELECT json_group_array(CASE WHEN key < 2 THEN value ELSE key END) FILTER (WHERE key < 3) FROM json_each((SELECT j FROM t WHERE id = 1))"#,
+            r#"'[{"a":1},[2],2]'"#,
+        ),
+        (
+            r#"SELECT json_array(max(value)) FROM json_each('[[1],[2]]')"#,
+            r#"'[[2]]'"#,
+        ),
+        (
+            r#"SELECT id, key, json_array(value) FROM t LEFT JOIN json_each(t.j) ON type = 'array' ORDER BY id, key"#,
+            r#"error: ambiguous column name: id"#,
+        ),
+        (
+            r#"SELECT json_array(a.value, b.value) FROM json_each('[[1],2]') a, json_each('[{},"[]"]') b ORDER BY a.key, b.key"#,
+            r#"'[[1],{}]'; '[[1],"[]"]'; '[2,{}]'; '[2,"[]"]'"#,
+        ),
+        (
+            r#"SELECT id, key, value, type, atom, fullkey, path FROM t, json_each(t.j) ORDER BY id, fullkey"#,
+            r#"error: ambiguous column name: id"#,
+        ),
+        (
+            r#"SELECT key, value, type, atom, fullkey, path FROM t, json_tree(t.j) WHERE id = 6"#,
+            r#"error: ambiguous column name: id"#,
+        ),
+        (
+            r#"SELECT id, fullkey FROM t, json_tree(t.j) WHERE id < 6 ORDER BY id, fullkey"#,
+            r#"error: ambiguous column name: id"#,
+        ),
+        (r#"SELECT count(*) FROM t, json_each(t.j)"#, r#"15"#),
+        (
+            r#"SELECT id, sum(value), count(atom) FROM t, json_each(t.j) GROUP BY id ORDER BY id"#,
+            r#"error: ambiguous column name: id"#,
+        ),
+        (
+            r#"SELECT id FROM t, json_each(t.j) e WHERE e.value = 'x'"#,
+            r#"error: ambiguous column name: id"#,
+        ),
+        (
+            r#"SELECT id FROM t WHERE EXISTS (SELECT 1 FROM json_each(t.j) WHERE value = 4) ORDER BY id"#,
+            r#"1; 2"#,
+        ),
+        (
+            r#"SELECT id FROM t WHERE 'x' IN (SELECT value FROM json_each(t.j))"#,
+            r#"1"#,
+        ),
+        (
+            r#"SELECT k, e.key, f.value FROM t, json_each(t.j) e, json_each(CASE WHEN e.type = 'array' THEN e.value ELSE '[]' END) f ORDER BY id, e.key, f.key"#,
+            r#"error: ambiguous column name: id"#,
+        ),
+        (
+            r#"SELECT key, value, fullkey, path FROM json_each('{"a":[5,{"b":2}]}', '$.a')"#,
+            r#"0,5,'$.a[0]','$.a'; 1,'{"b":2}','$.a[1]','$.a'"#,
+        ),
+        (
+            r#"SELECT key, value, fullkey, path FROM json_each('{"a":[5,{"b":2}]}', '$.a[#-1].b')"#,
+            r#"NULL,2,'$.a[#-1].b','$.a[#-1].b'"#,
+        ),
+        (
+            r#"SELECT value, fullkey FROM json_tree('{"a":[5,{"b":2}]}', '$.a')"#,
+            r#"'[5,{"b":2}]','$.a'; '{"b":2}','$.a[1]'; 2,'$.a[1].b'; 5,'$.a[0]'"#,
+        ),
+        (r#"SELECT count(*) FROM json_each('[1]', '$.a')"#, r#"0"#),
+        (r#"SELECT count(*) FROM json_each('[1]', NULL)"#, r#"0"#),
+        (
+            r#"SELECT count(*) FROM json_each('[1]', 'a')"#,
+            r#"error: bad JSON path: 'a'"#,
+        ),
+        (
+            r#"SELECT count(*) FROM json_each('[1', '$')"#,
+            r#"error: malformed JSON"#,
+        ),
+        (
+            r#"SELECT count(*) FROM json_each('[1,', '$[0]')"#,
+            r#"error: malformed JSON"#,
+        ),
+        (
+            r#"SELECT value FROM t, json_each(t.j) WHERE id = 1 ORDER BY type, key"#,
+            r#"error: ambiguous column name: id"#,
+        ),
+        (
+            r#"SELECT * FROM (SELECT key, value FROM json_each('[1,[2]]'))"#,
+            r#"0,1; 1,'[2]'"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
 /// Steps charged by `sql` on a database of 2,000 users and 6,000 posts.
 fn steps_for(sql: &str) -> u64 {
     let meter = Arc::new(BudgetMeter::new(ResourceLimits::default()));

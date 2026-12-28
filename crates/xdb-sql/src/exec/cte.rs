@@ -825,6 +825,7 @@ impl<'a> QueryExec<'a> {
                 affinity: Affinity::Integer,
                 collation: "BINARY".to_string(),
                 is_rowid_alias: false,
+                holds_json: false,
             });
             let mem = MemoryGuard::new(meter);
             Rc::new(CteTable::new(columns, Vec::new(), Rest::Done, mem))

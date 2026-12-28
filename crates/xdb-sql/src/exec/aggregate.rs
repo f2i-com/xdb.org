@@ -66,8 +66,8 @@ impl<'p, 'env> Input<'p, 'env> {
         env: &EvalEnv<'env>,
     ) -> Self {
         match direct_column(expr, rel) {
-            Some(index) => Self::Column(index),
-            None => Self::Expr(RowExpr::new(expr, scopes, env)),
+            Some(index) if !rel.columns[index].holds_json => Self::Column(index),
+            _ => Self::Expr(RowExpr::new(expr, scopes, env)),
         }
     }
 

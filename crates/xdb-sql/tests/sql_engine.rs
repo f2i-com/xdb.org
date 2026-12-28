@@ -1356,9 +1356,11 @@ fn test_pass5_sql_audit_json_zero_row_and_streaming_fastpaths() {
     let lim0 = run(&cat, "SELECT id FROM t ORDER BY id LIMIT 0 OFFSET 10");
     assert!(lim0.rows.is_empty());
 
-    // 3. Deep JSON path rejects cleanly instead of stack-overflowing.
+    // 3. Deep JSON paths do not overflow the stack. Only steps that are taken count, as in SQLite.
     let deep_path = format!("${}", ".a".repeat(2000));
-    let deep_sql = format!("SELECT json_extract('{{}}', '{deep_path}')");
+    let nowhere = eval_scalar(&format!("SELECT json_extract('{{}}', '{deep_path}')"));
+    assert_eq_val(&nowhere, &SqlValue::Null, "a deep path that leads nowhere");
+    let deep_sql = format!("SELECT json_set('{{}}', '{deep_path}', 1)");
     assert!(execute_query(&cat, &deep_sql, &QueryParams::empty(), &QueryOptions::default()).is_err());
 
     // 4. `json_set` / `json_insert` `$[len]` appends to array; `$[len+1]` is a no-op!

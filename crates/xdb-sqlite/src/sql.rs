@@ -2622,6 +2622,7 @@ impl<'a> VirtualColumnPlan<'a> {
                 affinity: c.affinity,
                 collation: c.collation.clone(),
                 is_rowid_alias: false,
+                holds_json: false,
             })
             .collect();
 

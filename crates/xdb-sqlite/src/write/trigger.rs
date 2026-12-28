@@ -126,6 +126,7 @@ fn push_table_qualifier(
             affinity: col.affinity,
             collation: col.collation.clone(),
             is_rowid_alias: false,
+            holds_json: false,
         });
         vals.push(row.get(cid).cloned().unwrap_or(SqlValue::Null));
     }
@@ -143,6 +144,7 @@ fn push_table_qualifier(
                     affinity: Affinity::Integer,
                     collation: "BINARY".to_string(),
                     is_rowid_alias: false,
+                    holds_json: false,
                 });
                 vals.push(rid_val.clone());
             }
@@ -164,6 +166,7 @@ fn push_view_qualifier(
             affinity: col.affinity,
             collation: col.collation.clone(),
             is_rowid_alias: false,
+            holds_json: false,
         });
         vals.push(row.get(idx).cloned().unwrap_or(SqlValue::Null));
     }
