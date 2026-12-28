@@ -1,7 +1,7 @@
 //! SQLite 3.54.1 trigger compilation, row-scope construction (`OLD.*` / `NEW.*`),
 //! and `ALTER TABLE` trigger DDL rewriting.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use xdb_core::{Affinity, SqlValue};
 use xdb_parser::{
@@ -51,28 +51,56 @@ pub(crate) enum TriggerOutcome {
 /// references resolve to this scope, matching SQLite's trigger scoping rules.
 #[derive(Debug, Clone)]
 pub(crate) struct TriggerRowCtx {
-    pub cols: Vec<ScopeColumn>,
+    pub cols: Arc<[ScopeColumn]>,
     pub vals: Vec<SqlValue>,
-    pub hidden_unqualified: Vec<bool>,
+    pub hidden_unqualified: Arc<[bool]>,
+}
+
+/// The names by which triggers of a table find the values of `OLD` and `NEW`. They are the same for
+/// every row.
+#[derive(Debug, Default)]
+pub(crate) struct TriggerNames([OnceLock<TriggerScope>; 4]);
+
+type TriggerScope = (Arc<[ScopeColumn]>, Arc<[bool]>);
+
+impl TriggerNames {
+    fn get(&self, table: &TableInfo, old: bool, new: bool) -> TriggerScope {
+        let scope = self.0[usize::from(old) + 2 * usize::from(new)].get_or_init(|| {
+            let mut cols = Vec::new();
+            for (qualifier, wanted) in [("old", old), ("new", new)] {
+                if wanted {
+                    push_table_qualifier(table, qualifier, &mut cols);
+                }
+            }
+            hidden_scope(cols)
+        });
+        scope.clone()
+    }
+}
+
+fn hidden_scope(cols: Vec<ScopeColumn>) -> TriggerScope {
+    let hidden = vec![true; cols.len()];
+    (cols.into(), hidden.into())
 }
 
 impl TriggerRowCtx {
     /// Build a trigger scope for a real table with optional `OLD` and/or `NEW` rows.
     pub fn for_table(
         table: &TableInfo,
+        names: &TriggerNames,
         old: Option<(Option<i64>, &[SqlValue])>,
         new: Option<(Option<i64>, &[SqlValue])>,
     ) -> Self {
-        let cap = (table.columns.len() + 3) * (usize::from(old.is_some()) + usize::from(new.is_some()));
-        let mut cols = Vec::with_capacity(cap);
-        let mut vals = Vec::with_capacity(cap);
-        if let Some((old_rid, old_row)) = old {
-            push_table_qualifier(table, "old", old_rid, old_row, &mut cols, &mut vals);
+        let (cols, hidden_unqualified) = names.get(table, old.is_some(), new.is_some());
+        let rowids = rowid_names(table).count();
+        let mut vals = Vec::with_capacity(cols.len());
+        for (rowid, row) in old.into_iter().chain(new) {
+            // The names of the rowid come after the columns.
+            let end = vals.len() + table.columns.len();
+            vals.extend(row.iter().take(table.columns.len()).cloned());
+            vals.resize(end, SqlValue::Null);
+            vals.resize(end + rowids, rowid.map_or(SqlValue::Null, SqlValue::Int));
         }
-        if let Some((new_rid, new_row)) = new {
-            push_table_qualifier(table, "new", new_rid, new_row, &mut cols, &mut vals);
-        }
-        let hidden_unqualified = vec![true; cols.len()];
         Self {
             cols,
             vals,
@@ -95,12 +123,26 @@ impl TriggerRowCtx {
         if let Some(new_row) = new {
             push_view_qualifier(view_cols, "new", new_row, &mut cols, &mut vals);
         }
-        let hidden_unqualified = vec![true; cols.len()];
+        let (cols, hidden_unqualified) = hidden_scope(cols);
         Self {
             cols,
             vals,
             hidden_unqualified,
         }
+    }
+
+    /// The column and its value if `expr` is `OLD.<col>` or `NEW.<col>`.
+    pub fn column_of(&self, expr: &Expr) -> Option<(&ScopeColumn, &SqlValue)> {
+        let Expr::Column(c) = expr else {
+            return None;
+        };
+        let qualifier = c.table.as_ref().filter(|_| c.schema.is_none())?;
+        let place = self.cols.iter().position(|col| {
+            let table = col.table.as_deref().unwrap_or_default();
+            table.eq_ignore_ascii_case(&qualifier.name)
+                && col.name.eq_ignore_ascii_case(&c.column.name)
+        })?;
+        Some((&self.cols[place], self.vals.get(place)?))
     }
 
     #[inline]
@@ -111,45 +153,34 @@ impl TriggerRowCtx {
     }
 }
 
-fn push_table_qualifier(
-    table: &TableInfo,
-    qual: &str,
-    rowid: Option<i64>,
-    row: &[SqlValue],
-    cols: &mut Vec<ScopeColumn>,
-    vals: &mut Vec<SqlValue>,
-) {
-    for (cid, col) in table.columns.iter().enumerate() {
-        cols.push(ScopeColumn {
-            table: Some(qual.to_string()),
-            name: col.name.clone(),
-            affinity: col.affinity,
-            collation: col.collation.clone(),
-            is_rowid_alias: false,
-            holds_json: false,
-        });
-        vals.push(row.get(cid).cloned().unwrap_or(SqlValue::Null));
+/// The names of the rowid that are not those of columns.
+fn rowid_names(table: &TableInfo) -> impl Iterator<Item = &'static str> + '_ {
+    let is_column = |name: &str| {
+        let mut columns = table.columns.iter();
+        columns.any(|c| c.name.eq_ignore_ascii_case(name))
+    };
+    let names = ["rowid", "_rowid_", "oid"].into_iter();
+    names.filter(move |name| !table.without_rowid && !is_column(name))
+}
+
+/// Per SQLite, the values of `OLD` and `NEW` have no affinity in comparisons, except for the rowid.
+fn push_table_qualifier(table: &TableInfo, qual: &str, cols: &mut Vec<ScopeColumn>) {
+    let column = |name: &str, affinity, collation: &str| ScopeColumn {
+        table: Some(qual.to_string()),
+        name: name.to_string(),
+        affinity,
+        collation: collation.to_string(),
+        is_rowid_alias: false,
+        holds_json: false,
+    };
+    for (cid, c) in table.columns.iter().enumerate() {
+        let affinity = match table.ipk_column == Some(cid) {
+            true => Affinity::Integer,
+            false => Affinity::None,
+        };
+        cols.push(column(&c.name, affinity, &c.collation));
     }
-    if !table.without_rowid {
-        let rid_val = rowid.map_or(SqlValue::Null, SqlValue::Int);
-        for alias in ["rowid", "_rowid_", "oid"] {
-            if !table
-                .columns
-                .iter()
-                .any(|c| c.name.eq_ignore_ascii_case(alias))
-            {
-                cols.push(ScopeColumn {
-                    table: Some(qual.to_string()),
-                    name: alias.to_string(),
-                    affinity: Affinity::Integer,
-                    collation: "BINARY".to_string(),
-                    is_rowid_alias: false,
-                    holds_json: false,
-                });
-                vals.push(rid_val.clone());
-            }
-        }
-    }
+    cols.extend(rowid_names(table).map(|name| column(name, Affinity::Integer, "BINARY")));
 }
 
 fn push_view_qualifier(
@@ -163,7 +194,7 @@ fn push_view_qualifier(
         cols.push(ScopeColumn {
             table: Some(qual.to_string()),
             name: col.name.clone(),
-            affinity: col.affinity,
+            affinity: Affinity::None,
             collation: col.collation.clone(),
             is_rowid_alias: false,
             holds_json: false,

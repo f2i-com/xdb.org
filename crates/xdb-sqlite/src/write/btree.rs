@@ -4625,6 +4625,129 @@ pub fn index_contains_prefix(
     }
 }
 
+/// Append the rowids (the last fields) of all entries that start with `prefix_vals` to `out`.
+/// `false` if there are more than `max`.
+pub(crate) fn index_rowids_with_prefix(
+    pager: &WritePager,
+    root_pgno: u32,
+    prefix_vals: &[SqlValue],
+    key_info: &KeyInfo,
+    max: usize,
+    out: &mut Vec<i64>,
+) -> SqliteResult<bool> {
+    let end = collect_rowids(pager, root_pgno, prefix_vals, key_info, max, out, 0)?;
+    Ok(end != PrefixEnd::TooMany)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrefixEnd {
+    /// All entries after the first match on the page have the prefix.
+    Open,
+    /// There is a greater entry.
+    Passed,
+    TooMany,
+}
+
+fn collect_rowids(
+    pager: &WritePager,
+    pgno: u32,
+    prefix_vals: &[SqlValue],
+    key_info: &KeyInfo,
+    max: usize,
+    out: &mut Vec<i64>,
+    depth: usize,
+) -> SqliteResult<PrefixEnd> {
+    if depth >= BTREE_MAX_DEPTH {
+        return Err(SqliteError::corrupt(format!(
+            "page {pgno}: index b-tree exceeds max depth"
+        )));
+    }
+    let usable = pager.usable_size();
+    let data = pager.read_page(pgno)?;
+    let bound = (usable as usize).min(data.len());
+    let hdr = if pgno == 1 { HEADER_SIZE } else { 0 };
+    if hdr + 12 > bound {
+        return Err(SqliteError::corrupt(format!(
+            "page {pgno}: truncated index header"
+        )));
+    }
+    let is_leaf = match BtreePageType::from_byte(data[hdr]) {
+        Some(BtreePageType::IndexLeaf) => true,
+        Some(BtreePageType::IndexInterior) => false,
+        _ => {
+            return Err(SqliteError::corrupt(format!(
+                "invalid index page type on page {pgno}"
+            )));
+        }
+    };
+    let n_cell = usize::from(read_u16_be(data, hdr + 3));
+    let ptr_off = hdr + if is_leaf { 8 } else { 12 };
+    if ptr_off + 2 * n_cell > bound {
+        return Err(SqliteError::corrupt(format!(
+            "page {pgno}: index cell pointer array runs past page end"
+        )));
+    }
+    let order = |cell: usize| {
+        compare_key_to_page_index_cell(
+            pager,
+            data,
+            pgno,
+            is_leaf,
+            ptr_off,
+            cell,
+            usable,
+            prefix_vals,
+            key_info,
+            true,
+        )
+    };
+    let (mut first, mut end) = (0, n_cell);
+    while first < end {
+        let middle = first.midpoint(end);
+        if order(middle)? == Ordering::Greater {
+            first = middle + 1;
+        } else {
+            end = middle;
+        }
+    }
+    for cell in first..=n_cell {
+        if !is_leaf {
+            let at = match cell < n_cell {
+                true => usize::from(read_u16_be(data, ptr_off + 2 * cell)),
+                false => hdr + 8,
+            };
+            if at + 4 > bound {
+                return Err(SqliteError::corrupt(format!(
+                    "page {pgno}: index interior cell {cell} truncated"
+                )));
+            }
+            let child = read_u32_be(data, at);
+            let end =
+                collect_rowids(pager, child, prefix_vals, key_info, max, out, depth + 1)?;
+            if end != PrefixEnd::Open {
+                return Ok(end);
+            }
+        }
+        if cell == n_cell {
+            break;
+        }
+        if order(cell)? != Ordering::Equal {
+            return Ok(PrefixEnd::Passed);
+        }
+        if out.len() >= max {
+            return Ok(PrefixEnd::TooMany);
+        }
+        let fields = decode_page_index_cell_fields(
+            pager, data, pgno, is_leaf, ptr_off, cell, usable, key_info,
+        )?;
+        let Some(rowid) = fields.last().and_then(SqlValue::as_i64) else {
+            return Err(SqliteError::corrupt("index entry without a rowid"));
+        };
+        out.push(rowid);
+    }
+    Ok(PrefixEnd::Open)
+}
+
 /// Insert (or replace if `replace == true`) a full index record `payload` into an index B-tree,
 /// decoding `key_vals` from `payload`.
 pub fn index_insert(

@@ -8292,12 +8292,9 @@ fn collect_unqualified_col_names_from(src: &FromSource, out: &mut HashSet<String
     }
 }
 
-/// Dry-run validation of all column references inside `expr` for 0-row queries so
-/// `SELECT nonexistent FROM empty_t`, `WHERE nonexistent = 1`, `GROUP BY nonexistent`, etc.
-/// still raise SQLite's exact `"no such column"` / `"ambiguous column name"` errors.
 /// Can evaluating `e` for a row leave part of it unevaluated, so that an error there, like the name
 /// of an unknown column, may go unnoticed?
-fn may_leave_parts_out(e: &Expr) -> bool {
+pub fn may_leave_parts_out(e: &Expr) -> bool {
     let lazy = match e {
         Expr::Binary { op, .. } => matches!(op, BinaryOp::And | BinaryOp::Or),
         Expr::Case { .. } => true,
@@ -8309,6 +8306,9 @@ fn may_leave_parts_out(e: &Expr) -> bool {
     lazy || xdb_parser::expr_children(e).into_iter().any(may_leave_parts_out)
 }
 
+/// Dry-run validation of all column references inside `expr` for 0-row queries so
+/// `SELECT nonexistent FROM empty_t`, `WHERE nonexistent = 1`, `GROUP BY nonexistent`, etc.
+/// still raise SQLite's exact `"no such column"` / `"ambiguous column name"` errors.
 fn validate_expr_columns(expr: &Expr, scopes: &[EvalScope<'_>], dqs: bool) -> SqlResult<()> {
     match expr {
         Expr::Column(c) => {

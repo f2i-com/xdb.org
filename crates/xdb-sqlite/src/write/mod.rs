@@ -6,6 +6,7 @@ pub mod connection;
 mod effects;
 pub(crate) mod fast_scans;
 pub(crate) mod fk;
+mod keyed_rows;
 mod leaf_space;
 mod messages;
 mod nesting;

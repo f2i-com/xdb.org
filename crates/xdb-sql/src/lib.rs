@@ -26,7 +26,8 @@ pub use eval::{
 };
 pub use exec::{
     execute_query, execute_select_stmt, execute_select_stmt_detailed,
-    execute_select_stmt_with_outer_with, execute_select_stmt_with_scopes, validate_assignment, validate_expr_schema,
+    execute_select_stmt_with_outer_with, execute_select_stmt_with_scopes, may_leave_parts_out,
+    validate_assignment, validate_expr_schema,
     validate_select_stmt_schema, CatalogSubqueryRunner,
 };
 pub use explain::explain_query_plan;

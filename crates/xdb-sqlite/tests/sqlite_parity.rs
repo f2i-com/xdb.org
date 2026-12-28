@@ -8911,6 +8911,1098 @@ fn different_values_of_indexed_columns_match_sqlite() {
     check(&setup, &cases, None);
 }
 
+/// `NEW.x` and `OLD.x` are compared as they are, without the type of their column, except for the rowid.
+#[test]
+fn comparisons_with_new_and_old_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE t(id INTEGER PRIMARY KEY, s TEXT, n INT, u, r REAL)"#,
+        r#"CREATE VIEW v AS SELECT * FROM t"#,
+        r#"CREATE TABLE o(s TEXT, n INT, u, k TEXT COLLATE NOCASE, hit)"#,
+        r#"CREATE INDEX o_s ON o(s)"#,
+        r#"CREATE UNIQUE INDEX o_k ON o(k)"#,
+        r#"CREATE INDEX o_u ON o(u, n)"#,
+        r#"INSERT INTO o VALUES ('5', 5, 5, '5', 0), ('05', 5, '5', '05', 0), ('5.0', 6, 5.0, '5.0', 0), (NULL, NULL, NULL, NULL, 0)"#,
+        r#"CREATE TABLE l(x)"#,
+    ];
+    let cases = [
+        (
+            r#"CREATE TRIGGER g AFTER INSERT ON t BEGIN UPDATE o SET hit = 1 WHERE s = new.s; END; INSERT INTO t VALUES (5, '5', 5, 5, 5)"#,
+            r#"-> '1,0,0,0',NULL"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER INSERT ON t BEGIN UPDATE o SET hit = 1 WHERE s = new.n; END; INSERT INTO t VALUES (5, '5', 5, 5, 5)"#,
+            r#"-> '1,0,0,0',NULL"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER INSERT ON t BEGIN UPDATE o SET hit = 1 WHERE s = new.u; END; INSERT INTO t VALUES (5, '5', 5, 5, 5)"#,
+            r#"-> '1,0,0,0',NULL"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER INSERT ON t BEGIN UPDATE o SET hit = 1 WHERE s = new.id; END; INSERT INTO t VALUES (5, '5', 5, 5, 5)"#,
+            r#"-> '1,1,1,0',NULL"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER INSERT ON t BEGIN UPDATE o SET hit = 1 WHERE s = new.r; END; INSERT INTO t VALUES (5, '5', 5, 5, 5)"#,
+            r#"-> '0,0,1,0',NULL"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER INSERT ON t BEGIN UPDATE o SET hit = 1 WHERE s = new.rowid; END; INSERT INTO t VALUES (5, '5', 5, 5, 5)"#,
+            r#"-> '1,1,1,0',NULL"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER INSERT ON t BEGIN UPDATE o SET hit = 1 WHERE n = new.s; END; INSERT INTO t VALUES (5, '5', 5, 5, 5)"#,
+            r#"-> '1,1,0,0',NULL"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER INSERT ON t BEGIN UPDATE o SET hit = 1 WHERE n = new.n; END; INSERT INTO t VALUES (5, '5', 5, 5, 5)"#,
+            r#"-> '1,1,0,0',NULL"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER INSERT ON t BEGIN UPDATE o SET hit = 1 WHERE n = new.u; END; INSERT INTO t VALUES (5, '5', 5, 5, 5)"#,
+            r#"-> '1,1,0,0',NULL"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER INSERT ON t BEGIN UPDATE o SET hit = 1 WHERE n = new.id; END; INSERT INTO t VALUES (5, '5', 5, 5, 5)"#,
+            r#"-> '1,1,0,0',NULL"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER INSERT ON t BEGIN UPDATE o SET hit = 1 WHERE n = new.r; END; INSERT INTO t VALUES (5, '5', 5, 5, 5)"#,
+            r#"-> '1,1,0,0',NULL"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER INSERT ON t BEGIN UPDATE o SET hit = 1 WHERE n = new.rowid; END; INSERT INTO t VALUES (5, '5', 5, 5, 5)"#,
+            r#"-> '1,1,0,0',NULL"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER INSERT ON t BEGIN UPDATE o SET hit = 1 WHERE u = new.s; END; INSERT INTO t VALUES (5, '5', 5, 5, 5)"#,
+            r#"-> '0,1,0,0',NULL"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER INSERT ON t BEGIN UPDATE o SET hit = 1 WHERE u = new.n; END; INSERT INTO t VALUES (5, '5', 5, 5, 5)"#,
+            r#"-> '1,0,1,0',NULL"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER INSERT ON t BEGIN UPDATE o SET hit = 1 WHERE u = new.u; END; INSERT INTO t VALUES (5, '5', 5, 5, 5)"#,
+            r#"-> '1,0,1,0',NULL"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER INSERT ON t BEGIN UPDATE o SET hit = 1 WHERE u = new.id; END; INSERT INTO t VALUES (5, '5', 5, 5, 5)"#,
+            r#"-> '1,1,1,0',NULL"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER INSERT ON t BEGIN UPDATE o SET hit = 1 WHERE u = new.r; END; INSERT INTO t VALUES (5, '5', 5, 5, 5)"#,
+            r#"-> '1,0,1,0',NULL"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER INSERT ON t BEGIN UPDATE o SET hit = 1 WHERE u = new.rowid; END; INSERT INTO t VALUES (5, '5', 5, 5, 5)"#,
+            r#"-> '1,1,1,0',NULL"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER INSERT ON t BEGIN UPDATE o SET hit = 1 WHERE k = new.s; END; INSERT INTO t VALUES (5, '5', 5, 5, 5)"#,
+            r#"-> '1,0,0,0',NULL"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER INSERT ON t BEGIN UPDATE o SET hit = 1 WHERE k = new.n; END; INSERT INTO t VALUES (5, '5', 5, 5, 5)"#,
+            r#"-> '1,0,0,0',NULL"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER INSERT ON t BEGIN UPDATE o SET hit = 1 WHERE k = new.u; END; INSERT INTO t VALUES (5, '5', 5, 5, 5)"#,
+            r#"-> '1,0,0,0',NULL"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER INSERT ON t BEGIN UPDATE o SET hit = 1 WHERE k = new.id; END; INSERT INTO t VALUES (5, '5', 5, 5, 5)"#,
+            r#"-> '1,1,1,0',NULL"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER INSERT ON t BEGIN UPDATE o SET hit = 1 WHERE k = new.r; END; INSERT INTO t VALUES (5, '5', 5, 5, 5)"#,
+            r#"-> '0,0,1,0',NULL"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER INSERT ON t BEGIN UPDATE o SET hit = 1 WHERE k = new.rowid; END; INSERT INTO t VALUES (5, '5', 5, 5, 5)"#,
+            r#"-> '1,1,1,0',NULL"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER INSERT ON t WHEN new.s = 5 BEGIN INSERT INTO l VALUES ('when'); END; INSERT INTO t VALUES (5, '5', 5, 5, 5)"#,
+            r#"-> '0,0,0,0',NULL"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER INSERT ON t WHEN new.n = '5' BEGIN INSERT INTO l VALUES ('when'); END; INSERT INTO t VALUES (5, '5', 5, 5, 5)"#,
+            r#"-> '0,0,0,0',NULL"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER INSERT ON t WHEN new.id = '5' BEGIN INSERT INTO l VALUES ('when'); END; INSERT INTO t VALUES (5, '5', 5, 5, 5)"#,
+            r#"-> '0,0,0,0','when'"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER INSERT ON t WHEN new.rowid = '5' BEGIN INSERT INTO l VALUES ('when'); END; INSERT INTO t VALUES (5, '5', 5, 5, 5)"#,
+            r#"-> '0,0,0,0','when'"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER INSERT ON t WHEN new.s = new.n BEGIN INSERT INTO l VALUES ('when'); END; INSERT INTO t VALUES (5, '5', 5, 5, 5)"#,
+            r#"-> '0,0,0,0',NULL"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER INSERT ON t WHEN new.s IN (5, 6) BEGIN INSERT INTO l VALUES ('when'); END; INSERT INTO t VALUES (5, '5', 5, 5, 5)"#,
+            r#"-> '0,0,0,0',NULL"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER INSERT ON t WHEN new.n BETWEEN '1' AND '9' BEGIN INSERT INTO l VALUES ('when'); END; INSERT INTO t VALUES (5, '5', 5, 5, 5)"#,
+            r#"-> '0,0,0,0',NULL"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER INSERT ON t WHEN new.s = 'x' OR new.r = '5.0' BEGIN INSERT INTO l VALUES ('when'); END; INSERT INTO t VALUES (5, '5', 5, 5, 5)"#,
+            r#"-> '0,0,0,0',NULL"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO l SELECT o.rowid FROM o WHERE o.s = new.n; END; INSERT INTO t VALUES (5, '5', 5, 5, 5)"#,
+            r#"-> '0,0,0,0','1'"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO l SELECT new.s = 5; END; INSERT INTO t VALUES (5, '5', 5, 5, 5)"#,
+            r#"-> '0,0,0,0','0'"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER INSERT ON t BEGIN DELETE FROM o WHERE new.n = s; END; INSERT INTO t VALUES (5, '5', 5, 5, 5)"#,
+            r#"-> '0,0,0',NULL"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER INSERT ON t BEGIN DELETE FROM o WHERE new.s = k; END; INSERT INTO t VALUES (5, '5', 5, 5, 5)"#,
+            r#"-> '0,0,0',NULL"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER INSERT ON t BEGIN UPDATE o SET hit = 1 WHERE s = new.s AND n = new.n; END; INSERT INTO t VALUES (5, '5', 5, 5, 5)"#,
+            r#"-> '1,0,0,0',NULL"#,
+        ),
+        (
+            r#"CREATE TRIGGER g INSTEAD OF INSERT ON v WHEN new.s = 5 BEGIN INSERT INTO l VALUES ('when'); END; INSERT INTO v VALUES (5, '5', 5, 5, 5)"#,
+            r#"-> '0,0,0,0',NULL"#,
+        ),
+        (
+            r#"CREATE TRIGGER g INSTEAD OF INSERT ON v BEGIN UPDATE o SET hit = 1 WHERE s = new.n; END; INSERT INTO v VALUES (5, '5', 5, 5, 5)"#,
+            r#"-> '1,0,0,0',NULL"#,
+        ),
+    ];
+    check(
+        &setup,
+        &cases,
+        Some(r#"SELECT (SELECT group_concat(hit) FROM o), (SELECT group_concat(x) FROM l)"#),
+    );
+}
+
+/// An unknown name is an error before any row changes, also where evaluating the rows would not reach it.
+#[test]
+fn wrong_names_in_writes_are_reported_like_sqlite() {
+    let setup = [
+        r#"CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, c INT)"#,
+        r#"CREATE TABLE u(id TEXT PRIMARY KEY, a INT, c INT)"#,
+        r#"INSERT INTO t VALUES (1, 1, 1), (2, 2, 2)"#,
+        r#"INSERT INTO u VALUES ('1', 1, 1), ('2', 2, 2)"#,
+        r#"CREATE INDEX t_a ON t(a)"#,
+    ];
+    let cases = [
+        (
+            r#"DELETE FROM t WHERE a = 1 OR nosuch = 2"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = 5 WHERE a = 1 AND nosuch = 2"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"DELETE FROM t WHERE a = 99 AND nosuch = 2"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = 5 WHERE id = '1' OR nosuch"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"DELETE FROM t WHERE id = '99' AND nosuch"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = 5 WHERE coalesce(a, nosuch)"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"DELETE FROM t WHERE a IN (1, nosuch)"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = CASE WHEN a = 1 THEN 1 ELSE nosuch END WHERE id = '1'"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = coalesce(1, nosuch) WHERE id = '99'"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = nosuch WHERE a = 1"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = CASE WHEN a = 1 THEN 1 ELSE nosuch END WHERE c = 1"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = 5 WHERE a = 1 OR nosuch(1) = 2"#,
+            r#"error: no such function: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"DELETE FROM t WHERE a = 1 AND nosuch(1) = 2"#,
+            r#"error: no such function: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = 5 WHERE a = 99 AND nosuch(1) = 2"#,
+            r#"error: no such function: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"DELETE FROM t WHERE id = '1' OR nosuch(1)"#,
+            r#"error: no such function: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = 5 WHERE id = '99' AND nosuch(1)"#,
+            r#"error: no such function: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"DELETE FROM t WHERE coalesce(a, nosuch(1))"#,
+            r#"error: no such function: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = 5 WHERE a IN (1, nosuch(1))"#,
+            r#"error: no such function: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = nosuch(1) WHERE id = '1'"#,
+            r#"error: no such function: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = CASE WHEN a = 1 THEN 1 ELSE nosuch(1) END WHERE id = '99'"#,
+            r#"error: no such function: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = coalesce(1, nosuch(1)) WHERE a = 1"#,
+            r#"error: no such function: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = nosuch(1) WHERE c = 1"#,
+            r#"error: no such function: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"DELETE FROM t WHERE a = 1 OR abs(1, 2) = 2"#,
+            r#"error: wrong number of arguments to function abs() -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = 5 WHERE a = 1 AND abs(1, 2) = 2"#,
+            r#"error: wrong number of arguments to function abs() -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"DELETE FROM t WHERE a = 99 AND abs(1, 2) = 2"#,
+            r#"error: wrong number of arguments to function abs() -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = 5 WHERE id = '1' OR abs(1, 2)"#,
+            r#"error: wrong number of arguments to function abs() -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"DELETE FROM t WHERE id = '99' AND abs(1, 2)"#,
+            r#"error: wrong number of arguments to function abs() -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = 5 WHERE coalesce(a, abs(1, 2))"#,
+            r#"error: wrong number of arguments to function abs() -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"DELETE FROM t WHERE a IN (1, abs(1, 2))"#,
+            r#"error: wrong number of arguments to function abs() -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = coalesce(1, abs(1, 2)) WHERE id = '1'"#,
+            r#"error: wrong number of arguments to function abs() -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = abs(1, 2) WHERE id = '99'"#,
+            r#"error: wrong number of arguments to function abs() -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = CASE WHEN a = 1 THEN 1 ELSE abs(1, 2) END WHERE a = 1"#,
+            r#"error: wrong number of arguments to function abs() -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = coalesce(1, abs(1, 2)) WHERE c = 1"#,
+            r#"error: wrong number of arguments to function abs() -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = 5 WHERE a = 1 OR zz.a = 2"#,
+            r#"error: no such column: zz.a -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"DELETE FROM t WHERE a = 1 AND zz.a = 2"#,
+            r#"error: no such column: zz.a -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = 5 WHERE a = 99 AND zz.a = 2"#,
+            r#"error: no such column: zz.a -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"DELETE FROM t WHERE id = '1' OR zz.a"#,
+            r#"error: no such column: zz.a -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = 5 WHERE id = '99' AND zz.a"#,
+            r#"error: no such column: zz.a -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"DELETE FROM t WHERE coalesce(a, zz.a)"#,
+            r#"error: no such column: zz.a -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = 5 WHERE a IN (1, zz.a)"#,
+            r#"error: no such column: zz.a -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = CASE WHEN a = 1 THEN 1 ELSE zz.a END WHERE id = '1'"#,
+            r#"error: no such column: zz.a -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = coalesce(1, zz.a) WHERE id = '99'"#,
+            r#"error: no such column: zz.a -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = zz.a WHERE a = 1"#,
+            r#"error: no such column: zz.a -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = CASE WHEN a = 1 THEN 1 ELSE zz.a END WHERE c = 1"#,
+            r#"error: no such column: zz.a -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"DELETE FROM t WHERE a = 1 OR (SELECT nosuch) = 2"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = 5 WHERE a = 1 AND (SELECT nosuch) = 2"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"DELETE FROM t WHERE a = 99 AND (SELECT nosuch) = 2"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = 5 WHERE id = '1' OR (SELECT nosuch)"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"DELETE FROM t WHERE id = '99' AND (SELECT nosuch)"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = 5 WHERE coalesce(a, (SELECT nosuch))"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"DELETE FROM t WHERE a IN (1, (SELECT nosuch))"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = (SELECT nosuch) WHERE id = '1'"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = CASE WHEN a = 1 THEN 1 ELSE (SELECT nosuch) END WHERE id = '99'"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = coalesce(1, (SELECT nosuch)) WHERE a = 1"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = (SELECT nosuch) WHERE c = 1"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = 5 WHERE a = 1 OR (SELECT 1, 2) = 2"#,
+            r#"error: row value misused -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = 5 WHERE a = 99 AND (SELECT 1, 2) = 2"#,
+            r#"error: row value misused -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"DELETE FROM t WHERE id = '1' OR (SELECT 1, 2)"#,
+            r#"error: sub-select returns 2 columns - expected 1 -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = 5 WHERE id = '99' AND (SELECT 1, 2)"#,
+            r#"error: sub-select returns 2 columns - expected 1 -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"DELETE FROM t WHERE coalesce(a, (SELECT 1, 2))"#,
+            r#"error: sub-select returns 2 columns - expected 1 -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = 5 WHERE a IN (1, (SELECT 1, 2))"#,
+            r#"error: sub-select returns 2 columns - expected 1 -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = coalesce(1, (SELECT 1, 2)) WHERE id = '1'"#,
+            r#"error: sub-select returns 2 columns - expected 1 -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = (SELECT 1, 2) WHERE id = '99'"#,
+            r#"error: sub-select returns 2 columns - expected 1 -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = CASE WHEN a = 1 THEN 1 ELSE (SELECT 1, 2) END WHERE a = 1"#,
+            r#"error: sub-select returns 2 columns - expected 1 -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = coalesce(1, (SELECT 1, 2)) WHERE c = 1"#,
+            r#"error: sub-select returns 2 columns - expected 1 -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"DELETE FROM u WHERE a = 1 OR nosuch = 2"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = 5 WHERE a = 1 AND nosuch = 2"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"DELETE FROM u WHERE a = 99 AND nosuch = 2"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = 5 WHERE id = '1' OR nosuch"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"DELETE FROM u WHERE id = '99' AND nosuch"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = 5 WHERE coalesce(a, nosuch)"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"DELETE FROM u WHERE a IN (1, nosuch)"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = CASE WHEN a = 1 THEN 1 ELSE nosuch END WHERE id = '1'"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = coalesce(1, nosuch) WHERE id = '99'"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = nosuch WHERE a = 1"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = CASE WHEN a = 1 THEN 1 ELSE nosuch END WHERE c = 1"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = 5 WHERE a = 1 OR nosuch(1) = 2"#,
+            r#"error: no such function: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"DELETE FROM u WHERE a = 1 AND nosuch(1) = 2"#,
+            r#"error: no such function: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = 5 WHERE a = 99 AND nosuch(1) = 2"#,
+            r#"error: no such function: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"DELETE FROM u WHERE id = '1' OR nosuch(1)"#,
+            r#"error: no such function: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = 5 WHERE id = '99' AND nosuch(1)"#,
+            r#"error: no such function: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"DELETE FROM u WHERE coalesce(a, nosuch(1))"#,
+            r#"error: no such function: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = 5 WHERE a IN (1, nosuch(1))"#,
+            r#"error: no such function: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = nosuch(1) WHERE id = '1'"#,
+            r#"error: no such function: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = CASE WHEN a = 1 THEN 1 ELSE nosuch(1) END WHERE id = '99'"#,
+            r#"error: no such function: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = coalesce(1, nosuch(1)) WHERE a = 1"#,
+            r#"error: no such function: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = nosuch(1) WHERE c = 1"#,
+            r#"error: no such function: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"DELETE FROM u WHERE a = 1 OR abs(1, 2) = 2"#,
+            r#"error: wrong number of arguments to function abs() -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = 5 WHERE a = 1 AND abs(1, 2) = 2"#,
+            r#"error: wrong number of arguments to function abs() -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"DELETE FROM u WHERE a = 99 AND abs(1, 2) = 2"#,
+            r#"error: wrong number of arguments to function abs() -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = 5 WHERE id = '1' OR abs(1, 2)"#,
+            r#"error: wrong number of arguments to function abs() -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"DELETE FROM u WHERE id = '99' AND abs(1, 2)"#,
+            r#"error: wrong number of arguments to function abs() -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = 5 WHERE coalesce(a, abs(1, 2))"#,
+            r#"error: wrong number of arguments to function abs() -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"DELETE FROM u WHERE a IN (1, abs(1, 2))"#,
+            r#"error: wrong number of arguments to function abs() -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = coalesce(1, abs(1, 2)) WHERE id = '1'"#,
+            r#"error: wrong number of arguments to function abs() -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = abs(1, 2) WHERE id = '99'"#,
+            r#"error: wrong number of arguments to function abs() -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = CASE WHEN a = 1 THEN 1 ELSE abs(1, 2) END WHERE a = 1"#,
+            r#"error: wrong number of arguments to function abs() -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = coalesce(1, abs(1, 2)) WHERE c = 1"#,
+            r#"error: wrong number of arguments to function abs() -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = 5 WHERE a = 1 OR zz.a = 2"#,
+            r#"error: no such column: zz.a -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"DELETE FROM u WHERE a = 1 AND zz.a = 2"#,
+            r#"error: no such column: zz.a -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = 5 WHERE a = 99 AND zz.a = 2"#,
+            r#"error: no such column: zz.a -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"DELETE FROM u WHERE id = '1' OR zz.a"#,
+            r#"error: no such column: zz.a -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = 5 WHERE id = '99' AND zz.a"#,
+            r#"error: no such column: zz.a -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"DELETE FROM u WHERE coalesce(a, zz.a)"#,
+            r#"error: no such column: zz.a -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = 5 WHERE a IN (1, zz.a)"#,
+            r#"error: no such column: zz.a -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = CASE WHEN a = 1 THEN 1 ELSE zz.a END WHERE id = '1'"#,
+            r#"error: no such column: zz.a -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = coalesce(1, zz.a) WHERE id = '99'"#,
+            r#"error: no such column: zz.a -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = zz.a WHERE a = 1"#,
+            r#"error: no such column: zz.a -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = CASE WHEN a = 1 THEN 1 ELSE zz.a END WHERE c = 1"#,
+            r#"error: no such column: zz.a -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"DELETE FROM u WHERE a = 1 OR (SELECT nosuch) = 2"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = 5 WHERE a = 1 AND (SELECT nosuch) = 2"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"DELETE FROM u WHERE a = 99 AND (SELECT nosuch) = 2"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = 5 WHERE id = '1' OR (SELECT nosuch)"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"DELETE FROM u WHERE id = '99' AND (SELECT nosuch)"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = 5 WHERE coalesce(a, (SELECT nosuch))"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"DELETE FROM u WHERE a IN (1, (SELECT nosuch))"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = (SELECT nosuch) WHERE id = '1'"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = CASE WHEN a = 1 THEN 1 ELSE (SELECT nosuch) END WHERE id = '99'"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = coalesce(1, (SELECT nosuch)) WHERE a = 1"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = (SELECT nosuch) WHERE c = 1"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = 5 WHERE a = 1 OR (SELECT 1, 2) = 2"#,
+            r#"error: row value misused -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = 5 WHERE a = 99 AND (SELECT 1, 2) = 2"#,
+            r#"error: row value misused -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"DELETE FROM u WHERE id = '1' OR (SELECT 1, 2)"#,
+            r#"error: sub-select returns 2 columns - expected 1 -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = 5 WHERE id = '99' AND (SELECT 1, 2)"#,
+            r#"error: sub-select returns 2 columns - expected 1 -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"DELETE FROM u WHERE coalesce(a, (SELECT 1, 2))"#,
+            r#"error: sub-select returns 2 columns - expected 1 -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = 5 WHERE a IN (1, (SELECT 1, 2))"#,
+            r#"error: sub-select returns 2 columns - expected 1 -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = coalesce(1, (SELECT 1, 2)) WHERE id = '1'"#,
+            r#"error: sub-select returns 2 columns - expected 1 -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = (SELECT 1, 2) WHERE id = '99'"#,
+            r#"error: sub-select returns 2 columns - expected 1 -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = CASE WHEN a = 1 THEN 1 ELSE (SELECT 1, 2) END WHERE a = 1"#,
+            r#"error: sub-select returns 2 columns - expected 1 -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE u SET c = coalesce(1, (SELECT 1, 2)) WHERE c = 1"#,
+            r#"error: sub-select returns 2 columns - expected 1 -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = CASE WHEN a = 1 THEN 1 ELSE count(*) END"#,
+            r#"error: misuse of aggregate function count() -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = coalesce(c, 0) + 1 WHERE id = 1; UPDATE t SET c = coalesce(c, 0) + 1 WHERE id = 1"#,
+            r#"-> '1:3,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET (a, c) = (1, coalesce(1, nosuch)) WHERE id = 2"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t AS z SET c = 5 WHERE z.a = 1 OR t.a = 2"#,
+            r#"error: no such column: t.a -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"UPDATE t SET c = 5 WHERE main.t.a = 1 OR main.t.nosuch = 2"#,
+            r#"error: no such column: main.t.nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"WITH w AS (SELECT 1 AS k) UPDATE t SET c = 5 WHERE a = 1 OR a IN (SELECT nosuch FROM w)"#,
+            r#"error: no such column: nosuch -> '1:1,2:2','1:1,2:2'"#,
+        ),
+        (
+            r#"WITH w AS (SELECT 1 AS k) UPDATE t SET c = 5 WHERE a = 2 OR a IN (SELECT k FROM w)"#,
+            r#"-> '1:5,2:5','1:1,2:2'"#,
+        ),
+    ];
+    check(
+        &setup,
+        &cases,
+        Some(
+            r#"SELECT (SELECT group_concat(id || ':' || c) FROM t), (SELECT group_concat(id || ':' || c) FROM u)"#,
+        ),
+    );
+}
+
+/// `UPDATE` and `DELETE` that look up their rows in an index, also from triggers.
+#[test]
+fn writes_by_key_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE k(id INTEGER PRIMARY KEY, a TEXT UNIQUE, b TEXT COLLATE NOCASE, n INT, r REAL, x, hit INT DEFAULT 0)"#,
+        r#"INSERT INTO k(a, b, n, r, x) VALUES ('a', 'a', 1, 1, 'a'), ('A', 'A', 1, 2.5, 'A'), ('a ', 'a ', 2, 2.5, 1), ('1', '1', 3, 9007199254740993, '1'), ('01', '01', 1, 0, 1.0), (NULL, NULL, NULL, NULL, NULL), ('9007199254740993', 'b', 9007199254740993, 9007199254740992.0, x'61'), ('1.0', 'B', '01', '1', 2.5)"#,
+        r#"CREATE INDEX k_b ON k(b)"#,
+        r#"CREATE INDEX k_nr ON k(n DESC, r)"#,
+        r#"CREATE INDEX k_r ON k(r)"#,
+        r#"CREATE INDEX k_x ON k(x)"#,
+        r#"CREATE UNIQUE INDEX k_ab ON k(a, b)"#,
+    ];
+    let cases = [
+        (
+            r#"DELETE FROM k WHERE 'a' = a"#,
+            r#"-> 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"UPDATE k SET hit = hit + 1 WHERE a = 'A'"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,1; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"UPDATE k SET hit = hit + 1 WHERE a = 'a '"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,1; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"DELETE FROM k WHERE 1 = a"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"UPDATE k SET hit = hit + 1 WHERE a = 1.0"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,1"#,
+        ),
+        (
+            r#"UPDATE k SET hit = hit + 1 WHERE a = '1'"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,1; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"DELETE FROM k WHERE '01' = a"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"UPDATE k SET hit = hit + 1 WHERE a = 2.5"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"UPDATE k SET hit = hit + 1 WHERE a = NULL"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"DELETE FROM k WHERE x'61' = a"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"UPDATE k SET hit = hit + 1 WHERE a = 9007199254740993"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,1; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"UPDATE k SET hit = hit + 1 WHERE a = '9007199254740993'"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,1; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"DELETE FROM k WHERE 'a' = b"#,
+            r#"-> 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"UPDATE k SET hit = hit + 1 WHERE b = 'A'"#,
+            r#"-> 1,'a','a',1,1; 2,'A','A',1,1; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"UPDATE k SET hit = hit + 1 WHERE b = 'a '"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,1; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"DELETE FROM k WHERE 1 = b"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"UPDATE k SET hit = hit + 1 WHERE b = 1.0"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"UPDATE k SET hit = hit + 1 WHERE b = '1'"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,1; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"DELETE FROM k WHERE '01' = b"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"UPDATE k SET hit = hit + 1 WHERE b = 2.5"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"UPDATE k SET hit = hit + 1 WHERE b = NULL"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"DELETE FROM k WHERE x'61' = b"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"UPDATE k SET hit = hit + 1 WHERE b = 9007199254740993"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"UPDATE k SET hit = hit + 1 WHERE b = '9007199254740993'"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"DELETE FROM k WHERE 'a' = n"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"UPDATE k SET hit = hit + 1 WHERE n = 'A'"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"UPDATE k SET hit = hit + 1 WHERE n = 'a '"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"DELETE FROM k WHERE 1 = n"#,
+            r#"-> 3,'a ','a ',2,0; 4,'1','1',3,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0"#,
+        ),
+        (
+            r#"UPDATE k SET hit = hit + 1 WHERE n = 1.0"#,
+            r#"-> 1,'a','a',1,1; 2,'A','A',1,1; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,1; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,1"#,
+        ),
+        (
+            r#"UPDATE k SET hit = hit + 1 WHERE n = '1'"#,
+            r#"-> 1,'a','a',1,1; 2,'A','A',1,1; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,1; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,1"#,
+        ),
+        (
+            r#"DELETE FROM k WHERE '01' = n"#,
+            r#"-> 3,'a ','a ',2,0; 4,'1','1',3,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0"#,
+        ),
+        (
+            r#"UPDATE k SET hit = hit + 1 WHERE n = 2.5"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"UPDATE k SET hit = hit + 1 WHERE n = NULL"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"DELETE FROM k WHERE x'61' = n"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"UPDATE k SET hit = hit + 1 WHERE n = 9007199254740993"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,1; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"UPDATE k SET hit = hit + 1 WHERE n = '9007199254740993'"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,1; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"DELETE FROM k WHERE 'a' = r"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"UPDATE k SET hit = hit + 1 WHERE r = 'A'"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"UPDATE k SET hit = hit + 1 WHERE r = 'a '"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"DELETE FROM k WHERE 1 = r"#,
+            r#"-> 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0"#,
+        ),
+        (
+            r#"UPDATE k SET hit = hit + 1 WHERE r = 1.0"#,
+            r#"-> 1,'a','a',1,1; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,1"#,
+        ),
+        (
+            r#"UPDATE k SET hit = hit + 1 WHERE r = '1'"#,
+            r#"-> 1,'a','a',1,1; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,1"#,
+        ),
+        (
+            r#"DELETE FROM k WHERE '01' = r"#,
+            r#"-> 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0"#,
+        ),
+        (
+            r#"UPDATE k SET hit = hit + 1 WHERE r = 2.5"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,1; 3,'a ','a ',2,1; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"UPDATE k SET hit = hit + 1 WHERE r = NULL"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"DELETE FROM k WHERE x'61' = r"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"UPDATE k SET hit = hit + 1 WHERE r = 9007199254740993"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"UPDATE k SET hit = hit + 1 WHERE r = '9007199254740993'"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"DELETE FROM k WHERE 'a' = x"#,
+            r#"-> 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"UPDATE k SET hit = hit + 1 WHERE x = 'A'"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,1; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"UPDATE k SET hit = hit + 1 WHERE x = 'a '"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"DELETE FROM k WHERE 1 = x"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 4,'1','1',3,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"UPDATE k SET hit = hit + 1 WHERE x = 1.0"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,1; 4,'1','1',3,0; 5,'01','01',1,1; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"UPDATE k SET hit = hit + 1 WHERE x = '1'"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,1; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"DELETE FROM k WHERE '01' = x"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"UPDATE k SET hit = hit + 1 WHERE x = 2.5"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,1"#,
+        ),
+        (
+            r#"UPDATE k SET hit = hit + 1 WHERE x = NULL"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"DELETE FROM k WHERE x'61' = x"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"UPDATE k SET hit = hit + 1 WHERE x = 9007199254740993"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"UPDATE k SET hit = hit + 1 WHERE x = '9007199254740993'"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"UPDATE k SET hit = 1 WHERE a = 'a' AND b = 'A'"#,
+            r#"-> 1,'a','a',1,1; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"UPDATE k SET hit = 1 WHERE n = 1 AND r = 2.5"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,1; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"UPDATE k SET hit = 1 WHERE r = 2.5 AND n = '1' AND x IS NOT NULL"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,1; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"DELETE FROM k WHERE n = 1 AND n = 2"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"UPDATE k SET hit = 1 WHERE a = 'a' COLLATE NOCASE"#,
+            r#"-> 1,'a','a',1,1; 2,'A','A',1,1; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"UPDATE k AS z SET hit = 1 WHERE z.a = 'a'"#,
+            r#"-> 1,'a','a',1,1; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"UPDATE k SET a = 'zz', b = 'new' WHERE a = 'a'"#,
+            r#"-> 1,'zz','new',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"UPDATE k SET n = n + 1 WHERE n = 1"#,
+            r#"-> 1,'a','a',2,0; 2,'A','A',2,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',2,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',2,0"#,
+        ),
+        (
+            r#"DELETE FROM k WHERE b = 'a' RETURNING id"#,
+            r#"1; 2 -> 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"UPDATE k SET hit = 1 WHERE a = 1 AND b = 1 AND id > 3"#,
+            r#"-> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,1; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER UPDATE ON k BEGIN UPDATE k SET hit = hit + 10 WHERE id = new.id; END; UPDATE k SET hit = hit + 1 WHERE n = 1"#,
+            r#"-> 1,'a','a',1,11; 2,'A','A',1,11; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,11; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,11"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER UPDATE ON k BEGIN UPDATE k SET hit = hit + new.id WHERE a = new.a; END; UPDATE k SET hit = hit + 1 WHERE n = 1"#,
+            r#"-> 1,'a','a',1,2; 2,'A','A',1,3; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,6; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,9"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER UPDATE ON k BEGIN UPDATE k SET hit = hit + 1 WHERE n = new.n; END; UPDATE k SET hit = hit + 1 WHERE n = 1"#,
+            r#"-> 1,'a','a',1,5; 2,'A','A',1,5; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,5; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,5"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER UPDATE ON k BEGIN UPDATE k SET hit = hit + 1 WHERE id = new.n AND hit < 5; END; UPDATE k SET hit = hit + 1 WHERE n = 1"#,
+            r#"-> 1,'a','a',1,5; 2,'A','A',1,1; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,1; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,1"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER UPDATE ON k BEGIN DELETE FROM k WHERE id = old.id + 1; END; UPDATE k SET hit = hit + 1 WHERE n = 1"#,
+            r#"-> 1,'a','a',1,1; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,1; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,1"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER UPDATE ON k BEGIN DELETE FROM k WHERE id = new.n; END; UPDATE k SET hit = hit + 1 WHERE n = 1"#,
+            r#"-> 2,'A','A',1,1; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,1; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,1"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER UPDATE ON k BEGIN UPDATE k SET a = a || 'x' WHERE id = 3; END; UPDATE k SET hit = hit + 1 WHERE n = 1"#,
+            r#"-> 1,'a','a',1,1; 2,'A','A',1,1; 3,'a xxxx','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,1; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,1"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER DELETE ON k BEGIN UPDATE k SET hit = 7 WHERE n = old.n; END; DELETE FROM k WHERE id IN (2, 4)"#,
+            r#"-> 1,'a','a',1,7; 3,'a ','a ',2,0; 5,'01','01',1,7; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,7"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER DELETE ON k BEGIN DELETE FROM k WHERE r = old.r; END; DELETE FROM k WHERE id IN (2, 4)"#,
+            r#"-> 1,'a','a',1,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER DELETE ON k BEGIN UPDATE k SET id = id + 100 WHERE id = old.n; END; DELETE FROM k WHERE id IN (2, 4)"#,
+            r#"-> 101,'a','a',1,0; 103,'a ','a ',2,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER DELETE ON k BEGIN UPDATE k SET hit = nosuch(1) WHERE id = old.id; END; DELETE FROM k WHERE id IN (2, 4)"#,
+            r#"error: no such function: nosuch -> 1,'a','a',1,0; 2,'A','A',1,0; 3,'a ','a ',2,0; 4,'1','1',3,0; 5,'01','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+        (
+            r#"CREATE TRIGGER g AFTER DELETE ON k BEGIN UPDATE OR REPLACE k SET a = old.a WHERE id = 5; END; DELETE FROM k WHERE id IN (2, 4)"#,
+            r#"-> 1,'a','a',1,0; 3,'a ','a ',2,0; 5,'1','01',1,0; 6,NULL,NULL,NULL,0; 7,'9007199254740993','b',9007199254740993,0; 8,'1.0','B',1,0"#,
+        ),
+    ];
+    check(&setup, &cases, Some(r#"SELECT id, a, b, n, hit FROM k"#));
+}
+
 /// Steps charged by `sql` on a database of 2,000 users and 6,000 posts.
 fn steps_for(sql: &str) -> u64 {
     let meter = Arc::new(BudgetMeter::new(ResourceLimits::default()));

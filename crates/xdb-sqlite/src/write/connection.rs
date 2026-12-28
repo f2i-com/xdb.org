@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 
 use xdb_core::value::{
@@ -65,6 +66,7 @@ use crate::write::fk::{
     parent_key_unchanged, resolve_parent_key_cids, rewrite_fk_parent_column_in_ddl,
     rewrite_fk_table_name_in_ddl, RowAndId,
 };
+use crate::write::keyed_rows::{self, KnownValue};
 use crate::write::messages::{
     name_missing_table, raised_by_prepare, unique_violation, value_count_error, ConflictKey,
     DeferredTypeError,
@@ -80,7 +82,7 @@ use crate::write::record::{
 use crate::write::schema_functions::{self, Place};
 use crate::write::trigger::{
     compile_triggers_for_target, rewrite_trigger_column_name, rewrite_trigger_table_name,
-    CompiledTrigger, TriggerOutcome, TriggerRowCtx,
+    CompiledTrigger, TriggerNames, TriggerOutcome, TriggerRowCtx,
 };
 
 /// Options for opening a read-write [`SqliteConnection`].
@@ -198,6 +200,8 @@ struct CachedParsedStmt {
     raw_start: usize,
     raw_end: usize,
     param_count: usize,
+    /// One more than the number of the schema that all its names were found in, or 0.
+    checked_in: Arc<AtomicU64>,
 }
 
 #[derive(Debug, Clone)]
@@ -416,6 +420,8 @@ pub struct SqliteConnection {
     trigger_ctx: Option<Arc<TriggerRowCtx>>,
     /// Set when a trigger body step directly evaluates `RAISE(IGNORE)`.
     trigger_ignore_signaled: bool,
+    /// All names in the current statement are known to exist.
+    names_checked: bool,
     /// True while `VACUUM` replays existing `sqlite_schema` table DDL into a fresh database.
     in_vacuum_replay: bool,
     cached_schema: std::sync::Mutex<Option<(u64, Arc<SchemaCatalog>)>>,
@@ -532,6 +538,7 @@ impl SqliteConnection {
             active_triggers: Vec::new(),
             trigger_ctx: None,
             trigger_ignore_signaled: false,
+            names_checked: false,
             in_vacuum_replay: false,
             cached_schema: std::sync::Mutex::new(None),
             cached_view: std::sync::Mutex::new(None),
@@ -3359,13 +3366,18 @@ impl SqliteConnection {
                             };
                             &shifted_params
                         };
-                    last = self.exec_one_stmt(
+                    let schema = self.pager.schema_gen().wrapping_add(1);
+                    self.names_checked = item.checked_in.load(Relaxed) == schema;
+                    let result = self.exec_one_stmt(
                         &item.stmt,
                         sql,
                         raw_stmt_sql,
                         effective_params,
                         dialect,
-                    )?;
+                    );
+                    self.names_checked = false;
+                    last = result?;
+                    item.checked_in.store(schema, Relaxed);
                     if !params.positional.is_empty() {
                         anon_param_offset = anon_param_offset.saturating_add(item.param_count);
                     }
@@ -3434,6 +3446,7 @@ impl SqliteConnection {
                         raw_start,
                         raw_end,
                         param_count: pcount,
+                        checked_in: Arc::default(),
                     });
                 }
                 last = self.exec_one_stmt(&stmt_arc, sql, raw_stmt_sql, effective_params, dialect)?;
@@ -9587,6 +9600,7 @@ impl SqliteConnection {
                 self.apply_affinities_and_generated(table, &dml, &mut pre_row, &qopts)?;
                 let tctx = Arc::new(TriggerRowCtx::for_table(
                     table,
+                    &dml.trigger_names,
                     None,
                     Some((before_rid, &pre_row)),
                 ));
@@ -9816,6 +9830,7 @@ impl SqliteConnection {
                         }
                         let tctx = Arc::new(TriggerRowCtx::for_table(
                             table,
+                            &dml.trigger_names,
                             None,
                             Some((final_rowid, &final_row)),
                         ));
@@ -9847,6 +9862,7 @@ impl SqliteConnection {
                         }
                         let tctx = Arc::new(TriggerRowCtx::for_table(
                             table,
+                            &dml.trigger_names,
                             Some((old_rid, &orig_old_row)),
                             Some((final_rowid, &final_row)),
                         ));
@@ -10804,8 +10820,40 @@ impl SqliteConnection {
         } else {
             None
         };
+        let is_lazy = |sc: &SetClause| xdb_sql::may_leave_parts_out(&sc.expr);
+        if stmt.from.is_none()
+            && self.has_to_check_names()
+            && (stmt.where_clause.as_ref().is_some_and(where_leaves_parts_out)
+                || stmt.set.iter().any(is_lazy))
+        {
+            let (condition, with) = (stmt.where_clause.as_ref(), stmt.with.as_ref());
+            self.check_names(table, target_alias, &stmt.set, condition, with, &qopts)?;
+        }
+        let from_trigger = match &stmt.where_clause {
+            Some(w) if stmt.from.is_none() && stmt.with.is_none() => {
+                let is_simple = |sc: &SetClause| {
+                    !expr_has_subquery_or_intable(&sc.expr) && !xdb_sql::expr_contains_raise(&sc.expr)
+                };
+                match stmt.set.iter().all(is_simple) {
+                    true => self.trigger_target(w, table, target_alias, &qopts)?,
+                    false => None,
+                }
+            }
+            _ => None,
+        };
 
-        if let Some((target_rid, exact_where_only)) = direct_rid {
+        if let Some((rowid, old_row)) = from_trigger {
+            let row_ctx = self.trigger_ctx.clone();
+            let cols = build_table_scope_columns(table, target_alias);
+            let mut vals = old_row.clone();
+            vals.resize(cols.len(), SqlValue::Int(rowid));
+            let own = EvalScope::simple(&cols, &vals);
+            let scope: Vec<_> = (row_ctx.iter().map(|c| c.as_eval_scope())).chain([own]).collect();
+            let env = EvalEnv::new(&qopts, params, &NoSubqueries);
+            let (new_rowid, new_row) =
+                apply_set_clauses(table, Some(rowid), &old_row, &stmt.set, &scope, &env)?;
+            updates.push((Some(rowid), old_row, new_rowid, new_row));
+        } else if let Some((target_rid, exact_where_only)) = direct_rid {
             if let Some(old_row) = self.fetch_rowid_row_direct(table, target_rid, &qopts)? {
                 let fast_applied = if exact_where_only {
                     try_apply_simple_set_clauses(table, &old_row, &stmt.set, params, &qopts)?
@@ -10842,38 +10890,18 @@ impl SqliteConnection {
                         )?;
                         updates.push((Some(target_rid), old_row, new_rid, new_row));
                     } else {
-                        for value in assigned_values(&stmt.set)? {
-                            validate_single_table_expr_columns(
-                                value,
-                                table,
-                                target_alias,
-                                stmt.table.alias.is_some(),
-                                self.trigger_ctx.as_deref(),
-                            )?;
-                        }
+                        let condition = stmt.where_clause.as_ref();
+                        self.check_names(table, target_alias, &stmt.set, condition, None, &qopts)?;
                     }
                 }
             } else {
-                // Validate column references upfront even when the direct point-rowid lookup misses.
-                if !exact_where_only {
-                    if let Some(ref we) = stmt.where_clause {
-                        validate_single_table_expr_columns(
-                            we,
-                            table,
-                            target_alias,
-                            stmt.table.alias.is_some(),
-                            self.trigger_ctx.as_deref(),
-                        )?;
-                    }
-                }
-                for value in assigned_values(&stmt.set)? {
-                    validate_single_table_expr_columns(
-                        value,
-                        table,
-                        target_alias,
-                        stmt.table.alias.is_some(),
-                        self.trigger_ctx.as_deref(),
-                    )?;
+                // There is no such row, so that nothing was evaluated.
+                let condition = stmt.where_clause.as_ref().filter(|_| !exact_where_only);
+                let is_constant =
+                    |sc: &SetClause| Ok(try_eval_simple_const_expr(&sc.expr, params)?.is_some());
+                let constant: SqliteResult<Vec<bool>> = stmt.set.iter().map(is_constant).collect();
+                if condition.is_some() || constant?.contains(&false) {
+                    self.check_names(table, target_alias, &stmt.set, condition, None, &qopts)?;
                 }
             }
         } else {
@@ -10889,7 +10917,7 @@ impl SqliteConnection {
             let existing_rows = if stmt.from.is_none() {
                 self.read_candidate_table_rows(
                     &view,
-                    table,
+                    &dml,
                     target_alias,
                     stmt.where_clause.as_ref(),
                     &sub_runner,
@@ -11231,7 +11259,6 @@ impl SqliteConnection {
                 }
             } else {
                 let mut loop_sql_err: Option<SqlError> = None;
-                let had_existing = !existing_rows.is_empty();
                 for (old_rowid, old_row) in existing_rows {
                     let mut full_vals = old_row.clone();
                     if !table.without_rowid {
@@ -11294,16 +11321,15 @@ impl SqliteConnection {
                         scope_single = [EvalScope::simple(&base_scope_cols, &[])];
                         &scope_single
                     };
-                    if !had_existing {
-                        if let Some(ref we) = stmt.where_clause {
-                            validate_dml_expr_with_catalog(
-                                we,
-                                scope,
-                                &catalog,
-                                stmt.with.as_ref(),
-                                &qopts,
-                            )?;
-                        }
+                    // Not all of it was evaluated if part of it was enough to reject the rows.
+                    if let Some(ref we) = stmt.where_clause {
+                        validate_dml_expr_with_catalog(
+                            we,
+                            scope,
+                            &catalog,
+                            stmt.with.as_ref(),
+                            &qopts,
+                        )?;
                     }
                     validate_set_with_catalog(&stmt.set, scope, &catalog, stmt.with.as_ref(), &qopts)?;
                 }
@@ -11579,6 +11605,7 @@ impl SqliteConnection {
                 self.apply_affinities_and_generated(table, &dml, &mut pre_new, &qopts)?;
                 let tctx = Arc::new(TriggerRowCtx::for_table(
                     table,
+                    &dml.trigger_names,
                     Some((old_rowid, &orig_old_row)),
                     Some((new_rowid, &pre_new)),
                 ));
@@ -11715,6 +11742,7 @@ impl SqliteConnection {
                     if dml.has_update_triggers {
                         let tctx = Arc::new(TriggerRowCtx::for_table(
                             table,
+                            &dml.trigger_names,
                             Some((old_rowid, &orig_old_row)),
                             Some((new_rowid, &new_row)),
                         ));
@@ -11913,6 +11941,7 @@ impl SqliteConnection {
                     if dml.has_update_triggers {
                         let tctx = Arc::new(TriggerRowCtx::for_table(
                             table,
+                            &dml.trigger_names,
                             Some((old_rowid, &orig_old_row)),
                             Some((final_rowid, &final_row)),
                         ));
@@ -12216,8 +12245,20 @@ impl SqliteConnection {
         } else {
             None
         };
+        if self.has_to_check_names()
+            && (stmt.where_clause.as_ref()).is_some_and(where_leaves_parts_out)
+        {
+            let (condition, with) = (stmt.where_clause.as_ref(), stmt.with.as_ref());
+            self.check_names(table, alias, &[], condition, with, &qopts)?;
+        }
+        let from_trigger = match &stmt.where_clause {
+            Some(w) if stmt.with.is_none() => self.trigger_target(w, table, alias, &qopts)?,
+            _ => None,
+        };
 
-        if let Some((target_rid, exact_where_only)) = direct_rid {
+        if let Some((rowid, row)) = from_trigger {
+            to_delete.push((Some(rowid), row));
+        } else if let Some((target_rid, exact_where_only)) = direct_rid {
             let simple_sparse_delete = exact_where_only
                 && stmt.returning.is_none()
                 && !table.has_virtual_columns
@@ -12299,16 +12340,10 @@ impl SqliteConnection {
                 if matched {
                     to_delete.push((Some(target_rid), row));
                 }
-            } else if !exact_where_only {
-                if let Some(ref we) = stmt.where_clause {
-                    validate_single_table_expr_columns(
-                        we,
-                        table,
-                        alias,
-                        stmt.table.alias.is_some(),
-                        self.trigger_ctx.as_deref(),
-                    )?;
-                }
+            }
+            if to_delete.is_empty() && !exact_where_only {
+                let condition = stmt.where_clause.as_ref();
+                self.check_names(table, alias, &[], condition, None, &qopts)?;
             }
         } else {
             let view = self.live_view()?;
@@ -12320,7 +12355,7 @@ impl SqliteConnection {
             let eval_env = EvalEnv::new(&qopts, params, &sub_runner).with_subquery_cache(true);
             let existing_rows = self.read_candidate_table_rows(
                 &view,
-                table,
+                &dml,
                 alias,
                 stmt.where_clause.as_ref(),
                 &sub_runner,
@@ -12329,7 +12364,6 @@ impl SqliteConnection {
             )?;
             let scope_cols = build_table_scope_columns(table, alias);
 
-            let had_existing = !existing_rows.is_empty();
             let mut loop_sql_err: Option<SqlError> = None;
             for (rid, row) in existing_rows {
                 if let Some(ref we) = stmt.where_clause {
@@ -12363,7 +12397,7 @@ impl SqliteConnection {
                 }
                 to_delete.push((rid, row));
             }
-            if !had_existing && loop_sql_err.is_none() {
+            if to_delete.is_empty() && loop_sql_err.is_none() {
                 if let Some(ref we) = stmt.where_clause {
                     let t_scope_opt = self.trigger_ctx.as_ref().map(|t| t.as_eval_scope());
                     let scope_storage: [EvalScope<'_>; 2];
@@ -12427,7 +12461,7 @@ impl SqliteConnection {
             // Preserve pre-`BEFORE`-trigger row for `DELETE ... RETURNING` and `AFTER DELETE` `OLD.*`!
             let before_triggers = dml.has_delete_triggers.then(|| row.clone());
             if let Some(orig_row) = &before_triggers {
-                let tctx = Arc::new(TriggerRowCtx::for_table(table, Some((rid, orig_row)), None));
+                let tctx = Arc::new(TriggerRowCtx::for_table(table, &dml.trigger_names, Some((rid, orig_row)), None));
                 let outcome = match self.fire_triggers(
                     &dml.triggers,
                     TriggerTime::Before,
@@ -12489,7 +12523,7 @@ impl SqliteConnection {
                 returning_rows.push(ret_row);
             }
             if dml.has_delete_triggers {
-                let tctx = Arc::new(TriggerRowCtx::for_table(table, Some((rid, orig_row)), None));
+                let tctx = Arc::new(TriggerRowCtx::for_table(table, &dml.trigger_names, Some((rid, orig_row)), None));
                 if let Err(e) = self.fire_triggers(
                     &dml.triggers,
                     TriggerTime::After,
@@ -13125,6 +13159,7 @@ impl SqliteConnection {
                 *ran_replace_side_effects = true;
                 let tctx = Arc::new(TriggerRowCtx::for_table(
                     table,
+                    &dml.trigger_names,
                     Some((Some(rid), &orig_crow)),
                     None,
                 ));
@@ -13170,6 +13205,7 @@ impl SqliteConnection {
                 *ran_replace_side_effects = true;
                 let tctx = Arc::new(TriggerRowCtx::for_table(
                     table,
+                    &dml.trigger_names,
                     Some((Some(rid), &orig_crow)),
                     None,
                 ));
@@ -13192,7 +13228,7 @@ impl SqliteConnection {
             if fire_replace_del_triggers {
                 *ran_replace_side_effects = true;
                 let tctx =
-                    Arc::new(TriggerRowCtx::for_table(table, Some((None, &orig_crow)), None));
+                    Arc::new(TriggerRowCtx::for_table(table, &dml.trigger_names, Some((None, &orig_crow)), None));
                 if self.fire_triggers(
                     &dml.triggers,
                     TriggerTime::Before,
@@ -13234,7 +13270,7 @@ impl SqliteConnection {
             if fire_replace_del_triggers {
                 *ran_replace_side_effects = true;
                 let tctx =
-                    Arc::new(TriggerRowCtx::for_table(table, Some((None, &orig_crow)), None));
+                    Arc::new(TriggerRowCtx::for_table(table, &dml.trigger_names, Some((None, &orig_crow)), None));
                 let _ = self.fire_triggers(
                     &dml.triggers,
                     TriggerTime::After,
@@ -13571,6 +13607,7 @@ impl SqliteConnection {
                                         )?;
                                         let tctx = Arc::new(TriggerRowCtx::for_table(
                                             table,
+                                            &dml.trigger_names,
                                             Some((old_rid, &orig_old_row)),
                                             Some((upd_rid, &pre_upd)),
                                         ));
@@ -14219,6 +14256,79 @@ impl SqliteConnection {
         Ok(out)
     }
 
+    /// Statements in triggers run too often for it.
+    fn has_to_check_names(&self) -> bool {
+        !self.names_checked && self.trigger_ctx.is_none()
+    }
+
+    /// Look up all names in an `UPDATE` or `DELETE` of one table without evaluating anything.
+    fn check_names(
+        &self,
+        table: &TableInfo,
+        alias: &str,
+        sets: &[SetClause],
+        where_clause: Option<&Expr>,
+        with: Option<&xdb_parser::WithClause>,
+        qopts: &QueryOptions,
+    ) -> SqliteResult<()> {
+        let view = self.live_view()?;
+        let catalog = crate::sql::live_catalog_for(&view, qopts);
+        let cols = build_table_scope_columns(table, alias);
+        let of_trigger = self.trigger_ctx.iter().map(|c| c.as_eval_scope());
+        let scopes: Vec<_> = of_trigger.chain([EvalScope::simple(&cols, &[])]).collect();
+        validate_set_with_catalog(sets, &scopes, &catalog, with, qopts)?;
+        match where_clause {
+            Some(w) => validate_dml_expr_with_catalog(w, &scopes, &catalog, with, qopts),
+            None => Ok(()),
+        }
+    }
+
+    /// The row that a statement in a trigger changes, with its rowid, if its `WHERE` is just the
+    /// rowid and a value of the trigger's row or a constant. `None` also if there is no such row.
+    fn trigger_target(
+        &self,
+        where_expr: &Expr,
+        table: &TableInfo,
+        alias: &str,
+        qopts: &QueryOptions,
+    ) -> SqliteResult<Option<(i64, Vec<SqlValue>)>> {
+        let Some(row_ctx) = self.trigger_ctx.as_deref().filter(|_| !table.without_rowid) else {
+            return Ok(None);
+        };
+        let Expr::Binary {
+            op: BinaryOp::Eq,
+            left,
+            right,
+            ..
+        } = where_expr
+        else {
+            return Ok(None);
+        };
+        // The table's own name hides the row of the trigger.
+        if ["old", "new"].iter().any(|n| n.eq_ignore_ascii_case(alias)) {
+            return Ok(None);
+        }
+        let key = if is_dml_rowid_ref(left, table, alias) {
+            right
+        } else if is_dml_rowid_ref(right, table, alias) {
+            left
+        } else {
+            return Ok(None);
+        };
+        let constant = match key.as_ref() {
+            Expr::Column(_) => None,
+            e => try_eval_literal_const_expr(e)?,
+        };
+        let Some(value) = constant.as_ref().or_else(|| Some(row_ctx.column_of(key)?.1)) else {
+            return Ok(None);
+        };
+        let RowidEqLookup::Exact(rowid) = coerce_rowid_eq_lookup(value) else {
+            return Ok(None);
+        };
+        let row = self.fetch_rowid_row_direct(table, rowid, qopts)?;
+        Ok(row.map(|row| (rowid, row)))
+    }
+
     fn fetch_rowid_row_direct(
         &self,
         table: &TableInfo,
@@ -14339,20 +14449,77 @@ impl SqliteConnection {
         Ok(out)
     }
 
+    /// [`Self::read_candidate_table_rows`] for a few rows that an index finds by values known here.
+    fn rows_by_index(
+        &self,
+        dml: &DmlTableState,
+        alias: &str,
+        where_expr: &Expr,
+        env: &EvalEnv<'_>,
+        mem: &mut ConnMemGuard,
+    ) -> SqliteResult<Option<Vec<RowAndId>>> {
+        let table = &dml.table;
+        if table.has_virtual_columns {
+            return Ok(None);
+        }
+        let known = |e: &Expr| match e {
+            // The table's own name hides the row of the trigger.
+            Expr::Column(_) if alias.eq_ignore_ascii_case("old") => None,
+            Expr::Column(_) if alias.eq_ignore_ascii_case("new") => None,
+            Expr::Column(_) => {
+                let (column, value) = self.trigger_ctx.as_ref()?.column_of(e)?;
+                Some(KnownValue {
+                    value: value.clone(),
+                    column: Some((column.affinity, column.collation.clone())),
+                })
+            }
+            _ => {
+                let value = try_eval_simple_const_expr(e, env.params).ok()??;
+                Some(KnownValue {
+                    value,
+                    column: None,
+                })
+            }
+        };
+        let key_infos = &dml.index_key_infos;
+        let Some(rowids) =
+            keyed_rows::rowids_by_index(&self.pager, table, key_infos, alias, where_expr, &known)?
+        else {
+            return Ok(None);
+        };
+        let mut rows = Vec::with_capacity(rowids.len());
+        for rowid in rowids {
+            if let Some(ref m) = env.options.meter {
+                m.charge_steps(1)?;
+            }
+            if let Some(row) = self.fetch_rowid_row_direct(table, rowid, env.options)? {
+                if mem.meter.is_some() {
+                    mem.reserve(estimate_sql_row_bytes(&row))?;
+                }
+                rows.push((Some(rowid), row));
+            }
+        }
+        Ok(Some(rows))
+    }
+
     /// Rows that an `UPDATE`/`DELETE` has to test against its `WHERE` clause, in table order.
     /// Uses the query planner to avoid reading the whole table where possible.
     #[allow(clippy::too_many_arguments)]
     fn read_candidate_table_rows(
         &self,
         view: &SqliteDatabase,
-        table: &TableInfo,
+        dml: &DmlTableState,
         alias: &str,
         where_clause: Option<&Expr>,
         runner: &CatalogSubqueryRunner<'_>,
         env: &EvalEnv<'_>,
         mem: &mut ConnMemGuard,
     ) -> SqliteResult<Vec<(Option<i64>, Vec<SqlValue>)>> {
+        let table = &dml.table;
         if let Some(where_expr) = where_clause {
+            if let Some(rows) = self.rows_by_index(dml, alias, where_expr, env, mem)? {
+                return Ok(rows);
+            }
             let outer: Vec<EvalScope<'_>> =
                 self.trigger_ctx.iter().map(|c| c.as_eval_scope()).collect();
             if let Some(found) =
@@ -17056,6 +17223,7 @@ impl SqliteConnection {
                 );
                 TriggerRowCtx::for_table(
                     tbl,
+                    &TriggerNames::default(),
                     has_old.then_some((None, dummy.as_slice())),
                     has_new.then_some((None, dummy.as_slice())),
                 )
@@ -17458,30 +17626,6 @@ fn validate_set_with_catalog(
             })?;
     }
     Ok(())
-}
-
-/// The single values assigned in clauses without subqueries.
-fn assigned_values(sets: &[SetClause]) -> SqliteResult<Vec<&Expr>> {
-    let mut values = Vec::with_capacity(sets.len());
-    for set in sets {
-        match (&set.expr, set.columns.len()) {
-            (Expr::Vector { .. }, 1) => {
-                return Err(SqliteError::Sql("row value misused".to_string()));
-            }
-            (value, 1) => values.push(value),
-            (Expr::Vector { items, .. }, n) if items.len() == n => values.extend(items),
-            (value, n) => {
-                let given = match value {
-                    Expr::Vector { items, .. } => items.len(),
-                    _ => 1,
-                };
-                return Err(SqliteError::Sql(format!(
-                    "{n} columns assigned {given} values"
-                )));
-            }
-        }
-    }
-    Ok(values)
 }
 
 fn validate_returning_clauses(
@@ -18142,6 +18286,7 @@ struct DmlTableState {
     index_expr_scope_cols: Vec<ScopeColumn>,
     index_where_scope_cols: Vec<ScopeColumn>,
     triggers: Vec<Arc<CompiledTrigger>>,
+    trigger_names: TriggerNames,
     has_insert_triggers: bool,
     has_update_triggers: bool,
     has_delete_triggers: bool,
@@ -18318,6 +18463,7 @@ impl DmlTableState {
             index_expr_scope_cols,
             index_where_scope_cols,
             triggers,
+            trigger_names: TriggerNames::default(),
             has_insert_triggers,
             has_update_triggers,
             has_delete_triggers,
@@ -18657,6 +18803,19 @@ fn is_dml_rowid_ref(expr: &Expr, table: &TableInfo, alias: &str) -> bool {
             .columns
             .iter()
             .any(|col| col.name.eq_ignore_ascii_case(cname))
+}
+
+/// Can a `WHERE` accept a row without all of it being evaluated?
+fn where_leaves_parts_out(expr: &Expr) -> bool {
+    match expr {
+        Expr::Binary {
+            op: BinaryOp::And,
+            left,
+            right,
+            ..
+        } => where_leaves_parts_out(left) || where_leaves_parts_out(right),
+        _ => xdb_sql::may_leave_parts_out(expr),
+    }
 }
 
 fn expr_has_subquery_or_intable(expr: &Expr) -> bool {
@@ -19571,77 +19730,6 @@ fn validate_dml_indexed_by(
                 return Err(SqliteError::Sql(format!("cannot use index: {}", ix.name)));
             }
         }
-    }
-    Ok(())
-}
-
-fn validate_single_table_expr_columns(
-    expr: &Expr,
-    table: &TableInfo,
-    alias: &str,
-    has_explicit_alias: bool,
-    trigger_ctx: Option<&TriggerRowCtx>,
-) -> SqliteResult<()> {
-    match expr {
-        Expr::Subquery { .. } | Expr::Exists { .. } => return Ok(()),
-        Expr::InSelect { operand, .. } => {
-            return validate_single_table_expr_columns(
-                operand,
-                table,
-                alias,
-                has_explicit_alias,
-                trigger_ctx,
-            );
-        }
-        Expr::Column(c) => {
-            if let Some(ref sc) = c.schema {
-                if has_explicit_alias || !sc.name.eq_ignore_ascii_case("main") {
-                    return Err(SqliteError::Sql(format!(
-                        "no such column: {}.{}.{}",
-                        sc.name,
-                        c.table.as_ref().map_or("", |t| t.name.as_str()),
-                        c.column.name
-                    )));
-                }
-            }
-            if let Some(ref tbl) = c.table {
-                if let Some(tctx) = trigger_ctx {
-                    if c.schema.is_none()
-                        && tctx.cols.iter().any(|tc| {
-                            tc.table
-                                .as_deref()
-                                .is_some_and(|tt| tt.eq_ignore_ascii_case(&tbl.name))
-                                && tc.name.eq_ignore_ascii_case(&c.column.name)
-                        })
-                    {
-                        return Ok(());
-                    }
-                }
-                if !tbl.name.eq_ignore_ascii_case(alias) {
-                    return Err(SqliteError::Sql(format!(
-                        "no such column: {}.{}",
-                        tbl.name, c.column.name
-                    )));
-                }
-            }
-            let name = &c.column.name;
-            let exists = table
-                .columns
-                .iter()
-                .any(|col| col.name.eq_ignore_ascii_case(name))
-                || (!table.without_rowid
-                    && matches!(
-                        name.to_ascii_lowercase().as_str(),
-                        "rowid" | "_rowid_" | "oid"
-                    ));
-            if !exists {
-                return Err(SqliteError::Sql(xdb_sql::no_such_column(&c.column)));
-            }
-        }
-        _ => {}
-    }
-    for ch in xdb_parser::expr_children(expr) {
-        validate_single_table_expr_columns(ch, table, alias, has_explicit_alias, trigger_ctx)?;
     }
     Ok(())
 }
