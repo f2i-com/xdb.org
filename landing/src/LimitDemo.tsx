@@ -11,7 +11,7 @@ export function LimitDemo({ engine }: { engine: Engine }) {
   const { limit, phase } = engine
   return (
     <div className="limit-demo">
-      <pre className="code">
+      <pre className="code" tabIndex={0}>
         <Sql code={endless} />
       </pre>
       <fieldset>

@@ -146,6 +146,7 @@ a.button:hover {
 
 /* Bands: colour to the edges, content in the middle */
 
+.bar,
 .top,
 body section:not(.bench),
 footer {
@@ -162,6 +163,7 @@ body section:not(.bench) {
 }
 
 .bar {
+  background: var(--aqua);
   display: flex;
   align-items: center;
   gap: clamp(14px, 3vw, 34px);
@@ -180,8 +182,13 @@ body section:not(.bench) {
   text-decoration-color: transparent;
 }
 
-.bar nav a:hover {
+.bar nav a:hover,
+.bar nav a[aria-current] {
   text-decoration-color: currentColor;
+}
+
+.bar nav a[aria-current] {
+  text-decoration-thickness: 2px;
 }
 
 .brand {
@@ -209,7 +216,11 @@ body section:not(.bench) {
 }
 
 .intro .facts {
-  margin-top: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 22px;
+  align-items: center;
+  margin-top: 16px;
   font-size: 1rem;
 }
 
@@ -230,13 +241,118 @@ body section:not(.bench) {
   grid-area: examples;
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 10px 32px;
   padding: 16px 20px;
   background: var(--deep);
 }
 
-.examples p {
-  padding-block: 9px;
+.examples > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.examples span {
+  margin-right: 4px;
+}
+
+.link {
+  min-height: 24px;
+  padding: 0 2px;
+  border: 0;
+  background: none;
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+
+.link:hover {
+  text-decoration-thickness: 2px;
+}
+
+.hidden-text {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.share,
+.asking {
+  margin-top: 14px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+
+.share .notice {
+  margin-block: 8px;
+}
+
+.share pre {
+  max-height: 180px;
+  padding: 10px 14px;
+  border-radius: 9px;
+  background: var(--deep);
+  font-size: 14px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.share label {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 12px;
+  align-items: center;
+  margin-top: 10px;
+}
+
+.share input {
+  width: 100%;
+  min-height: 40px;
+  padding: 4px 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--deep);
+  font: 500 14px/1.4 var(--mono);
+}
+
+.asking {
+  border-color: var(--changed);
+}
+
+.work {
+  margin-top: 12px;
+}
+
+.work summary,
+.plan summary {
+  width: fit-content;
+  cursor: pointer;
+}
+
+.work table {
+  width: 100%;
+  margin-top: 8px;
+  border-collapse: collapse;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+
+.work th,
+.work td {
+  padding: 5px 12px 5px 0;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  font-weight: 400;
+}
+
+.work p {
+  margin-top: 8px;
+  font-size: 14px;
 }
 
 .examples button,
@@ -429,11 +545,38 @@ body section:not(.bench) {
   padding: 12px 16px;
   border-radius: 12px;
   background: var(--deep);
-  font: 500 14px/1.7 var(--mono);
 }
 
 .plan ul ul {
-  padding-left: 1.6em;
+  margin-left: 6px;
+  padding-left: 1.3em;
+  border-left: 1px solid var(--line);
+}
+
+.plan .step {
+  padding-block: 5px;
+}
+
+.plan code {
+  color: #fff;
+  font-size: 14px;
+}
+
+.plan .step > span {
+  display: block;
+  font-size: 14px;
+}
+
+.plan > details {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.plan pre {
+  margin-top: 6px;
+  font-size: 14px;
+  overflow-x: auto;
 }
 
 /* The map of the file */
@@ -467,7 +610,7 @@ body section:not(.bench) {
   width: 100%;
   height: auto;
   max-height: 380px;
-  touch-action: pan-y;
+  touch-action: manipulation;
 }
 
 .map .slot { fill: #0a2233; }
@@ -486,8 +629,10 @@ body section:not(.bench) {
 .map .fill { fill: var(--tint); }
 
 .map .changed .slot { stroke: var(--changed); stroke-width: 0.7; }
-/* Comes last, so that the page under the pointer stands out. */
+/* Come last, so that the page under the pointer and the chosen one stand out. */
 .map .at .slot { stroke: #fff; stroke-width: 1.2; }
+.map .selected .slot { stroke: #fff; stroke-width: 1.8; }
+.map [data-page] { cursor: pointer; }
 
 .map .changed .fill {
   fill: var(--changed);
@@ -502,6 +647,26 @@ body section:not(.bench) {
   min-height: 3.1em;
   margin-top: 10px;
   font-size: 14px;
+}
+
+.page-facts {
+  display: grid;
+  gap: 4px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--navy);
+  font-size: 14px;
+}
+
+.page-facts > div {
+  display: grid;
+  grid-template-columns: 6em minmax(0, 1fr);
+  gap: 12px;
+}
+
+.page-facts dd {
+  color: #fff;
+  overflow-wrap: anywhere;
 }
 
 .owners {
@@ -581,6 +746,7 @@ button.rows {
 
 .swatch.changed { background: var(--changed); }
 .swatch.free { background: none; border: 1px solid #8fb4c6; }
+.swatch.gone { background: none; border: 1px dashed var(--changed); }
 
 /* Below the playground */
 
@@ -607,6 +773,15 @@ section:not(.bench) > div > p {
   background: var(--navy);
   color: var(--pale);
   font-size: 15px;
+}
+
+.header-bytes.at {
+  outline: 3px solid var(--changed);
+  outline-offset: 3px;
+}
+
+.header-bytes {
+  --focus: var(--changed);
 }
 
 .bytes {
@@ -893,8 +1068,9 @@ footer p {
 
   .bar nav {
     order: 1;
+    flex-wrap: wrap;
     width: 100%;
-    gap: 26px;
+    gap: 0 20px;
     margin: 0;
   }
 
@@ -903,12 +1079,18 @@ footer p {
   }
 
   .examples {
-    flex-wrap: nowrap;
-    overflow-x: auto;
     padding: 12px 14px;
   }
 
-  .examples button {
+  .examples > div {
+    flex-wrap: nowrap;
+    margin-inline: -14px;
+    padding: 4px 14px;
+    overflow-x: auto;
+  }
+
+  .examples button,
+  .examples span {
     flex: none;
   }
 

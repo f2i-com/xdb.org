@@ -1,0 +1,456 @@
+.benchmarks {
+  --xdb: #0284c7;
+  --sqlite: #d97706;
+}
+
+.waiting {
+  min-height: 60vh;
+}
+
+/* Running it */
+
+.console {
+  --focus: var(--changed);
+  padding: 20px;
+  border-radius: 22px;
+  background: var(--navy);
+  color: var(--pale);
+}
+
+.console .controls {
+  margin-top: 0;
+}
+
+.console .quiet {
+  min-height: 44px;
+}
+
+.console-note,
+.progress,
+.choice,
+.console .error {
+  margin-top: 16px;
+}
+
+.console-note,
+.choice p {
+  max-width: 44em;
+}
+
+.choice .run {
+  margin-top: 14px;
+}
+
+.progress progress {
+  display: block;
+  width: 100%;
+  height: 10px;
+  border: 0;
+  border-radius: 5px;
+  background: var(--panel);
+  overflow: hidden;
+  appearance: none;
+}
+
+.progress ::-webkit-progress-bar {
+  background: var(--panel);
+}
+
+.progress ::-webkit-progress-value {
+  border-radius: 5px;
+  background: var(--aqua);
+}
+
+.progress ::-moz-progress-bar {
+  border-radius: 5px;
+  background: var(--aqua);
+}
+
+.progress p {
+  margin-top: 10px;
+  color: #fff;
+  font-variant-numeric: tabular-nums;
+}
+
+/* One workload */
+
+.benchmarks section > p {
+  max-width: 44em;
+  margin-top: 16px;
+}
+
+.entry {
+  display: grid;
+  grid-template-columns: minmax(0, 4fr) minmax(0, 7fr);
+  gap: 14px clamp(24px, 4vw, 64px);
+  padding-block: 26px;
+  border-bottom: 1px solid #c4dbe5;
+}
+
+section > .entry:first-of-type {
+  margin-top: 20px;
+}
+
+.entry h3,
+.family {
+  font-size: 1.25rem;
+  font-weight: 680;
+  letter-spacing: -0.015em;
+}
+
+.entry-about p {
+  margin-top: 4px;
+}
+
+.entry-more {
+  grid-column: 1 / -1;
+}
+
+.benchmarks summary {
+  width: fit-content;
+  padding-block: 8px;
+  cursor: pointer;
+  font-weight: 600;
+  text-decoration: underline;
+  text-decoration-color: #7ba3b5;
+  text-underline-offset: 0.2em;
+}
+
+.benchmarks summary:hover {
+  text-decoration-color: currentColor;
+}
+
+.heavier {
+  margin-top: 34px;
+}
+
+.heavier > summary {
+  font-size: 1.25rem;
+}
+
+.family {
+  margin-top: 36px;
+  font-size: 1.6rem;
+}
+
+.benchmarks section .quiet {
+  border-color: #7ba3b5;
+  color: var(--navy);
+}
+
+.benchmarks section .quiet:hover:enabled {
+  border-color: var(--navy);
+}
+
+.now {
+  padding-block: 8px;
+  font-weight: 600;
+}
+
+.pair-row {
+  display: grid;
+  grid-template-columns: 4.2em minmax(0, 1fr) 5.4em;
+  gap: 12px;
+  align-items: center;
+  min-height: 30px;
+  font-variant-numeric: tabular-nums;
+}
+
+.pair-time {
+  font-weight: 650;
+}
+
+.track {
+  position: relative;
+  height: 20px;
+  border-left: 1px solid var(--navy);
+}
+
+.bar-fill {
+  position: absolute;
+  inset-block: 0;
+  left: 0;
+  min-width: 2px;
+  border-radius: 0 4px 4px 0;
+  background: var(--xdb);
+}
+
+.sqlite .bar-fill {
+  background: var(--sqlite);
+}
+
+/* Where the middle half of the samples lies: a line with two ends, readable
+   on the bar and past it. */
+.half {
+  position: absolute;
+  top: 5px;
+  height: 10px;
+  min-width: 2px;
+  border-inline: 2px solid var(--navy);
+  background: linear-gradient(var(--navy), var(--navy)) center / 100% 2px no-repeat;
+}
+
+.scale {
+  display: flex;
+  justify-content: space-between;
+  margin-inline: calc(4.2em + 12px) calc(5.4em + 12px);
+  color: var(--soft);
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+
+.verdict {
+  margin-top: 8px;
+}
+
+.trouble {
+  padding: 14px 18px;
+  border-left: 4px solid #b3261e;
+  background: #fdf0ee;
+}
+
+.difference {
+  margin-top: 8px;
+}
+
+.difference dl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 2px 16px;
+  margin-block: 8px;
+}
+
+.difference dt {
+  font-weight: 650;
+}
+
+.difference dd {
+  font-family: var(--mono);
+  overflow-wrap: anywhere;
+}
+
+.entry-more h4 {
+  margin: 22px 0 4px;
+  font-weight: 650;
+}
+
+.entry-more h5 {
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 600;
+}
+
+.entry-more p {
+  max-width: 46em;
+}
+
+.entry-more .code {
+  max-width: 62em;
+  margin-top: 8px;
+}
+
+.entry-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 24px;
+  align-items: center;
+  margin-top: 20px;
+}
+
+.plans {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px 32px;
+  margin-top: 10px;
+}
+
+.plans ul ul {
+  padding-left: 1.4em;
+}
+
+.plans pre {
+  font-size: 14px;
+  overflow-x: auto;
+}
+
+.plans code {
+  font-size: 14px;
+}
+
+/* Tables */
+
+.scroll {
+  overflow-x: auto;
+  margin-top: 14px;
+}
+
+.results,
+.samples {
+  border-collapse: collapse;
+  font-size: 15px;
+  font-variant-numeric: tabular-nums;
+}
+
+.results {
+  width: 100%;
+}
+
+.results th,
+.results td,
+.samples th,
+.samples td {
+  padding: 9px 18px 9px 0;
+  border-bottom: 1px solid #c4dbe5;
+  text-align: left;
+  vertical-align: top;
+}
+
+.results tbody th {
+  min-width: 11em;
+  font-weight: 600;
+}
+
+.results tbody td {
+  white-space: nowrap;
+}
+
+.results tbody td:last-child {
+  min-width: 11em;
+  white-space: normal;
+}
+
+.numbers h3 {
+  margin-top: 48px;
+  font-size: 1.25rem;
+  font-weight: 680;
+}
+
+.numbers h3 + p {
+  margin-top: 4px;
+}
+
+section.numbers:not(.bench),
+section.entries:not(.bench) + section.method:not(.bench) {
+  padding-top: 0;
+}
+
+.method:not(.bench) {
+  background: var(--mint);
+  padding-top: clamp(56px, 8vw, 112px) !important;
+}
+
+.method dl {
+  margin-top: 28px;
+}
+
+.method dl > div {
+  display: grid;
+  grid-template-columns: minmax(0, 4fr) minmax(0, 8fr);
+  gap: 4px 32px;
+  padding-block: 16px;
+  border-top: 1px solid #5fbf9d;
+}
+
+.method dt {
+  font-weight: 650;
+}
+
+.method dd {
+  max-width: 44em;
+}
+
+.keys-of-lines {
+  display: flex;
+  gap: 24px;
+  margin-top: 16px;
+}
+
+.keys-of-lines .swatch {
+  margin-right: 8px;
+  background: var(--xdb);
+  vertical-align: -2px;
+}
+
+.keys-of-lines .swatch.sqlite {
+  background: var(--sqlite);
+}
+
+.trends {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 28px;
+  margin-top: 24px;
+}
+
+.trend figcaption {
+  font-weight: 600;
+}
+
+.trend svg {
+  display: block;
+  width: 100%;
+  overflow: visible;
+}
+
+.trend polyline {
+  fill: none;
+  stroke: var(--xdb);
+  stroke-width: 2;
+}
+
+.trend circle {
+  fill: var(--xdb);
+  stroke: #fff;
+  stroke-width: 2;
+}
+
+.trend .sqlite polyline {
+  stroke: var(--sqlite);
+}
+
+.trend .sqlite circle {
+  fill: var(--sqlite);
+}
+
+.trend .base {
+  stroke: #c4dbe5;
+}
+
+.trend p {
+  font-size: 15px;
+}
+
+@media (max-width: 960px) {
+  .entry,
+  .plans,
+  .method dl > div {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 700px) {
+  .console {
+    padding: 14px;
+  }
+
+  .pair-row {
+    grid-template-columns: 3.6em minmax(0, 1fr) 4.8em;
+    gap: 8px;
+  }
+
+  .scale {
+    margin-inline: calc(3.6em + 8px) calc(4.8em + 8px);
+  }
+}
+
+@media (forced-colors: active) {
+  .bar-fill {
+    border: 1px solid CanvasText;
+    background: CanvasText;
+    forced-color-adjust: none;
+  }
+
+  .sqlite .bar-fill {
+    background: Canvas;
+  }
+}

@@ -11,6 +11,8 @@
     "dev": "npm run engine && vite",
     "typecheck": "tsc --noEmit",
     "test": "npm run engine && node --test tests/*.test.mjs",
+    "test:browser": "node tests/browser.mjs",
+    "capture": "node scripts/capture.mjs",
     "build": "npm run engine && tsc --noEmit && vite build && vite build --ssr src/prerender.tsx --outDir build-ssr && node scripts/finish-build.mjs",
     "preview": "vite preview"
   },
@@ -21,9 +23,11 @@
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
+    "@sqlite.org/sqlite-wasm": "3.54.1-build1",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.4.0",
+    "playwright-core": "1.66.1",
     "typescript": "^7.1.2",
     "vite": "^8.4.6"
   }

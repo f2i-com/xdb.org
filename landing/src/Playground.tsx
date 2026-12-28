@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { FileMap } from './FileMap.tsx'
 import { count, plural, size, time } from './format.ts'
-import { examples, sampleName } from './marina.ts'
-import type { Cell, Reply } from './session.ts'
+import { examples, sampleName, type Example } from './marina.ts'
+import { Plan } from './Plan.tsx'
+import { memoryLimit, type Cell, type Reply, type Usage } from './reply.ts'
+import { Share } from './Share.tsx'
 import { Sql } from './Sql.tsx'
 import { quoteName } from './tokens.ts'
 import type { Engine } from './useEngine.ts'
@@ -28,22 +30,47 @@ function summary({ result, error, touched, added, removed, map }: Reply, isPlan:
   return `${rows}${took}.${cut}${pages}${less}`
 }
 
-function Plan({ rows }: { rows: Cell[][] }) {
-  const number = (cell: Cell) => (isNumber(cell) ? Number(cell.n) : 0)
-  const under = (parent: number) => {
-    const steps = rows.filter((row) => number(row[1]) === parent && number(row[0]) !== parent)
-    return steps.length ? (
-      <ul>
-        {steps.map((row) => (
-          <li key={number(row[0])}>
-            {String(row[3])}
-            {under(number(row[0]))}
-          </li>
-        ))}
-      </ul>
-    ) : null
-  }
-  return <div className="plan">{under(0)}</div>
+/** XDB's counters: for this run, and for as long as the database is open. */
+function Work({ usage }: { usage: Usage }) {
+  const { run, total, memory, peak } = usage
+  return (
+    <details className="work">
+      <summary>
+        {plural(run.steps, 'step')}, {plural(run.pageReads, 'page')} read
+      </summary>
+      <table>
+        <thead>
+          <tr>
+            <th scope="col">XDB counted</th>
+            <th scope="col">This run</th>
+            <th scope="col">Since it was opened</th>
+            <th scope="col">Limit here</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <th scope="row">Steps</th>
+            <td>{count(run.steps)}</td>
+            <td>{count(total.steps)}</td>
+            <td>none</td>
+          </tr>
+          <tr>
+            <th scope="row">Pages read</th>
+            <td>{count(run.pageReads)}</td>
+            <td>{count(total.pageReads)}</td>
+            <td>none</td>
+          </tr>
+          <tr>
+            <th scope="row">Memory</th>
+            <td>{size(memory)} held now</td>
+            <td>{size(peak)} at most</td>
+            <td>{memoryLimit / 1024 / 1024} MB</td>
+          </tr>
+        </tbody>
+      </table>
+      <p>Pages already in memory aren’t read again, so a second run often reads none. The totals include the page’s own look at the tables.</p>
+    </details>
+  )
 }
 
 function Output({ reply, isPlan }: { reply: Reply; isPlan: boolean }) {
@@ -79,17 +106,33 @@ function Output({ reply, isPlan }: { reply: Reply; isPlan: boolean }) {
   )
 }
 
-export function Playground({ engine }: { engine: Engine }) {
-  const { sql, setSql, phase, reply, isPlan, notice } = engine
+interface Props {
+  engine: Engine
+  /** The page selected in the map, or 0. */
+  page: number
+  onPage: (page: number) => void
+}
+
+export function Playground({ engine, page, onPage }: Props) {
+  const { sql, setSql, phase, reply, isPlan, isSample, notice, asking } = engine
   const file = useRef<HTMLInputElement>(null)
-  const isSample = reply.name === sampleName
-  const [slow, setSlow] = useState(false)
+  const keep = useRef<HTMLButtonElement>(null)
+  /** How long the run has taken so far, once that is worth showing. */
+  const [elapsed, setElapsed] = useState(0)
+  const [sharing, setSharing] = useState(false)
+  const slow = elapsed > 0
 
   useEffect(() => {
-    if (phase !== 'running') return setSlow(false)
-    const timer = setTimeout(() => setSlow(true), 300)
-    return () => clearTimeout(timer)
+    if (phase !== 'running') return setElapsed(0)
+    const start = performance.now()
+    const timer = setInterval(() => setElapsed(performance.now() - start), 300)
+    return () => clearInterval(timer)
   }, [phase])
+
+  useEffect(() => onPage(0), [reply.name, onPage])
+  useEffect(() => {
+    if (asking) keep.current?.focus()
+  }, [asking])
 
   const runNow = (text: string) => {
     setSql(text)
@@ -105,19 +148,40 @@ export function Playground({ engine }: { engine: Engine }) {
 
   const busy = phase !== 'ready'
 
+  const example = (example: Example) => (
+    <button
+      key={example.name}
+      type="button"
+      aria-pressed={sql === example.sql}
+      disabled={phase === 'running'}
+      onClick={() => (isSample ? runNow(example.sql) : setSql(example.sql))}
+    >
+      {example.name}
+    </button>
+  )
+
   return (
     <section className="bench" id="playground" aria-label="Playground">
-      <div className="examples" role="group" aria-label="Examples">
+      <div className="examples">
         {isSample ? (
-          examples.map((example) => (
-            <button key={example.name} type="button" aria-pressed={sql === example.sql} disabled={phase === 'running'} onClick={() => runNow(example.sql)}>
-              {example.name}
-            </button>
-          ))
+          <>
+            <div role="group" aria-labelledby="run-reads">
+              <span id="run-reads">Run a query</span>
+              {examples.filter((e) => !e.writes).map(example)}
+            </div>
+            <div role="group" aria-labelledby="run-writes">
+              <span id="run-writes">Run a change</span>
+              {examples.filter((e) => e.writes).map(example)}
+            </div>
+          </>
         ) : (
-          <p>
-            {reply.name} is open in this tab only. It isn’t uploaded, and your copy on disk doesn’t change.
-          </p>
+          <>
+            <p>{reply.name} is open in this tab only. It isn’t uploaded, and your copy on disk doesn’t change.</p>
+            <div role="group" aria-labelledby="fill-in">
+              <span id="fill-in">Fill in an example for {sampleName}. It won’t run by itself.</span>
+              {examples.map(example)}
+            </div>
+          </>
         )}
       </div>
 
@@ -154,9 +218,14 @@ export function Playground({ engine }: { engine: Engine }) {
           <button type="button" className="quiet" disabled={busy || !sql.trim()} onClick={() => engine.explain(sql)}>
             Show the plan
           </button>
+          <button type="button" className="quiet" aria-expanded={sharing} onClick={() => setSharing(!sharing)}>
+            Share
+          </button>
           <span className="keys">Ctrl or ⌘ + Enter runs it</span>
         </div>
-        <div className="output" aria-live="polite">
+        {sharing && <Share key={sql} sql={sql} isSample={isSample} onClose={() => setSharing(false)} />}
+        <div className="output">
+          <div aria-live="polite">
           {notice && <p className="notice">{notice}</p>}
           {phase === 'failed' ? (
             <p className="error">
@@ -165,11 +234,14 @@ export function Playground({ engine }: { engine: Engine }) {
           ) : (
             <p className="summary">
               {phase === 'loading' && 'The engine is loading. '}
-              {slow ? 'Running…' : summary(reply, isPlan)}
+              {slow ? 'Running. ' : summary(reply, isPlan)}
+              {slow && <span aria-hidden="true">{(elapsed / 1000).toFixed(1)} s so far.</span>}
               {reply.inTransaction && ' A transaction is open: COMMIT keeps its changes and ROLLBACK undoes them.'}
             </p>
           )}
+          </div>
           <Output reply={reply} isPlan={isPlan} />
+          {reply.usage && !isPlan && !slow && <Work usage={reply.usage} />}
         </div>
       </div>
 
@@ -183,8 +255,26 @@ export function Playground({ engine }: { engine: Engine }) {
         <FileMap
           key={reply.name}
           reply={reply}
+          page={page}
+          onPage={onPage}
           onShow={(table) => !busy && runNow(`FROM ${quoteName(table)}\nLIMIT 100;`)}
         />
+        {asking && (
+          <div className="asking" role="group" aria-labelledby="asking">
+            <p id="asking">The changes to {reply.name} haven’t been downloaded. They will be lost.</p>
+            <div className="controls">
+              <button type="button" className="quiet" ref={keep} onClick={engine.keep}>
+                Keep them
+              </button>
+              <button type="button" className="quiet" onClick={() => (engine.save(), asking.go())}>
+                Download, then go on
+              </button>
+              <button type="button" className="quiet" onClick={asking.go}>
+                Discard them
+              </button>
+            </div>
+          </div>
+        )}
         <div className="controls">
           <button type="button" className="quiet" disabled={busy} onClick={() => file.current?.click()}>
             Open a .db file
@@ -192,13 +282,8 @@ export function Playground({ engine }: { engine: Engine }) {
           <button type="button" className="quiet" disabled={busy} onClick={engine.save}>
             Download
           </button>
-          <button
-            type="button"
-            className="quiet"
-            disabled={busy}
-            onClick={() => engine.reset(isSample ? undefined : examples[0].sql)}
-          >
-            {isSample ? 'Start over' : `Back to ${sampleName}`}
+          <button type="button" className="quiet" disabled={busy} onClick={() => engine.reset(isSample ? undefined : examples[0].sql)}>
+            {isSample ? 'Start over' : `Open a new ${sampleName}`}
           </button>
           <input
             ref={file}

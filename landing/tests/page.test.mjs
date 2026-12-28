@@ -7,7 +7,10 @@ import { before, test } from 'node:test'
 import init from '../src/engine/index.js'
 import { mapFile } from '../src/filemap.ts'
 import { examples } from '../src/marina.ts'
-import { memoryLimit, runEndless, Session } from '../src/session.ts'
+import { planTree } from '../src/plan.ts'
+import { memoryLimit } from '../src/reply.ts'
+import { runEndless, Session } from '../src/session.ts'
+import { longest, makeLink, readLink } from '../src/share.ts'
 import { lastStatement, tokens } from '../src/tokens.ts'
 
 before(async () => {
@@ -142,4 +145,72 @@ test('plans are asked for the last statement only', () => {
     const reply = session.run(`EXPLAIN QUERY PLAN ${lastStatement(sql)}`)
     assert.equal(reply.touched.length, 0, name)
   }
+})
+
+test('plans become trees, and odd ones are left alone', () => {
+  const row = (id, parent, detail) => ({ id, parent, detail })
+  const [scan, sort] = planTree([row(3, 0, 'SCAN stays USING INDEX stays_by_day'), row(9, 0, 'USE TEMP B-TREE FOR ORDER BY')])
+  assert.match(scan.meaning, /in the order of the index stays_by_day/)
+  assert.match(sort.meaning, /Sorts the rows/)
+  const nested = planTree([row(2, 0, 'MATERIALIZE n'), row(5, 2, 'SCAN t'), row(7, 5, 'something new')])
+  assert.equal(nested[0].steps[0].steps[0].detail, 'something new')
+  assert.equal(nested[0].steps[0].steps[0].meaning, '')
+  for (const rows of [
+    [row(1, 0, 'a'), row(1, 0, 'b')],
+    [row(1, 4, 'a')],
+    [row(1, 2, 'a'), row(2, 1, 'b')],
+    [row(1, 1, 'a')],
+    [row(NaN, 0, 'a')],
+  ])
+    assert.equal(planTree(rows), null)
+
+  // Every plan of the examples forms a tree, and every step is explained.
+  const session = Session.sample()
+  const steps = (list) => list.flatMap((step) => [step, ...steps(step.steps)])
+  for (const { name, sql } of examples) {
+    const { result } = session.run(`EXPLAIN QUERY PLAN ${lastStatement(sql)}`)
+    if (!result) continue
+    const tree = planTree(result.rows.map(([id, parent, , detail]) => row(Number(id.n), Number(parent.n), detail)))
+    assert.ok(tree, name)
+    for (const step of steps(tree)) assert.ok(step.meaning, `${name}: ${step.detail}`)
+  }
+  session.close()
+})
+
+test('links carry SQL for the sample and nothing else', () => {
+  const sql = "SELECT 'a+b & 100% #1', 'é🙂'\n-- done"
+  const { url } = makeLink(sql, 'https://xdb.org')
+  assert.match(url, /^https:\/\/xdb\.org\/#share=1&db=marina-1&sql=/)
+  assert.deepEqual(readLink(new URL(url).hash), { sql })
+  assert.equal(readLink('#files'), null)
+  assert.equal(readLink(''), null)
+  for (const hash of ['#share=2&db=marina-1&sql=x', '#share=1&db=other&sql=x', '#share=1&db=marina-1', '#share=1&db=marina-1&sql=%20', `#share=1&db=marina-1&sql=${'x'.repeat(longest + 1)}`, `#share=1&sql=${'x'.repeat(longest * 20)}`])
+    assert.ok(readLink(hash).problem, hash.slice(0, 60))
+  // Text that would look different from what runs.
+  assert.ok(readLink(`#share=1&db=marina-1&sql=${encodeURIComponent('SELECT 1 \u202e DROP')}`).problem)
+  assert.ok(readLink('#share=1&db=marina-1&sql=%FF').problem)
+  assert.ok(makeLink('x'.repeat(longest + 1), '').problem)
+  assert.ok(makeLink('  ', '').problem)
+})
+
+test('the map knows cells, parents, and what a run changed', () => {
+  const session = Session.sample()
+  const { map } = session.state()
+  assert.equal(map.declared, map.pages.length)
+  for (const [i, [, kind, , cells, parent]] of map.pages.entries()) {
+    if (kind === 'leaf') assert.ok(cells > 0 || parent === 0, `page ${i + 1}`)
+    if (parent) assert.equal(map.pages[parent - 1][1], kind === 'overflow' ? 'leaf' : 'branch', `page ${i + 1}`)
+  }
+  const stays = map.owners.findIndex((owner) => owner.name === 'stays')
+  const cells = (pages) => pages.filter(([owner, kind]) => owner === stays && kind === 'leaf').reduce((n, page) => n + page[3], 0)
+  assert.equal(cells(map.pages), 1800)
+  const read = session.run('SELECT count(*) FROM stays')
+  assert.deepEqual([read.before, read.touched], [null, []])
+  assert.ok(read.usage.run.steps > 0 && read.usage.total.steps > read.usage.run.steps && read.usage.peak >= read.usage.memory)
+  const wrote = session.run('DELETE FROM stays WHERE id > 1000')
+  assert.deepEqual([cells(wrote.before), cells(wrote.map.pages)], [1800, 1000])
+  // The header still names every page when the end of the file is cut off.
+  const cut = mapFile(session.bytes.slice(0, 20 * 1024), [])
+  assert.deepEqual([cut.pages.length, cut.declared], [20, wrote.map.pages.length])
+  session.close()
 })

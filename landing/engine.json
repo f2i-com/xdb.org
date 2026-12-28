@@ -4,5 +4,14 @@
     "js": "d45586de72522148f64daef472b8d446effc9071d3abafc99167cdd2f5537978",
     "d.ts": "120c10e766fbd52af658634cd4357175f29ae42458e93764bdcf0bf22aafe581",
     "wasm": "473d7fd2062c2a883c71099ebe3db6d155c518f03470c1231ec5e840ec048dde"
+  },
+  "sqlite": {
+    "package": "@sqlite.org/sqlite-wasm",
+    "version": "3.54.1-build1",
+    "library": "3.54.1",
+    "sha256": {
+      "index.mjs": "0dcdd860e6ec672623b13b8b8e41bb6c78be7a5df80ec553fc4f69160161c8af",
+      "sqlite3.wasm": "b8a92a19f441a90ff2339fe988fbe317c4adf3ed844096f12aee04aa72d58257"
+    }
   }
 }

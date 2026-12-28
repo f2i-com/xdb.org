@@ -2,6 +2,8 @@
 // comes from arithmetic on the row number, so it is the same on each visit.
 
 export const sampleName = 'marina.db'
+/** Changes when the data does, so that a shared link never meets other data. */
+export const sampleId = 'marina-1'
 
 const boats = [
   ['Kittiwake', 'sloop', 9.4], ['Osprey', 'ketch', 14.2], ['Saltgrass', 'cutter', 11.8],
@@ -63,6 +65,7 @@ COMMIT;`
 
 export interface Example {
   name: string
+  writes?: true
   sql: string
 }
 
@@ -113,22 +116,26 @@ GROUP BY pier;`,
   },
   {
     name: 'Rename a boat',
+    writes: true,
     sql: `-- Two pages change: the one with this row, and the file header
 UPDATE boats SET name = 'Second Wind' WHERE id = 7
 RETURNING *;`,
   },
   {
     name: 'Add 300 stays',
+    writes: true,
     sql: `-- New rows go at the end. Index entries go where they sort.
 ${stays(1801, 2100)}`,
   },
   {
     name: 'Delete 2024',
+    writes: true,
     sql: `-- Emptied pages stay in the file, ready to be used again
 DELETE FROM stays WHERE arrived < '2025-01-01';`,
   },
   {
     name: 'Tidy the file',
+    writes: true,
     sql: `-- Rewrites the file without the empty pages
 VACUUM;`,
   },

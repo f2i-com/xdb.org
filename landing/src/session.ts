@@ -1,51 +1,13 @@
 import { WasmConnection } from './engine/index.js'
-import { changedPages, mapFile, type FileMap, type Root } from './filemap.ts'
+import { changedPages, mapFile, type FileMap, type FilePage, type Root } from './filemap.ts'
 import { sampleName, setup } from './marina.ts'
 import { endless } from './endless.ts'
-
-export type Cell = null | string | { n: string } | { hex: string }
-
-export interface Result {
-  columns: string[]
-  /** At most `shownRows` of them. */
-  rows: Cell[][]
-  total: number
-  /** Rows inserted, updated or deleted. */
-  written: number
-  ms: number | null
-}
-
-export interface Reply {
-  result?: Result
-  error?: string
-  name: string
-  map: FileMap
-  /** Pages the last run changed or added, by number. */
-  touched: number[]
-  added: number
-  removed: number
-  inTransaction: boolean
-}
-
-export interface LimitReply {
-  steps: number
-  ms: number
-  message: string
-}
-
-export const shownRows = 200
-export const memoryLimit = 512 * 1024 * 1024
+import { parseLossless } from './lossless.ts'
+import { memoryLimit, shownRows, type Cell, type LimitReply, type Reply, type Usage } from './reply.ts'
 
 const connect = (bytes?: Uint8Array, steps = 0) =>
   // The sample has 1 KB pages, so that the map has plenty to show.
   new WasmConnection(bytes, undefined, undefined, bytes ? 0 : 1024, BigInt(steps), BigInt(memoryLimit), 0n)
-
-// Numbers keep the engine's own digits: 2.0 stays 2.0, and integers above
-// 2^53 are not rounded. Browsers without `context` show the parsed number.
-const readCells = (json: string) =>
-  JSON.parse(json, function (this: unknown, _key: string, value: unknown, context?: { source?: string }) {
-    return typeof value === 'number' ? { n: context?.source ?? String(value) } : value
-  } as (key: string, value: unknown) => unknown) as { columns: string[]; rows: Cell[][] }
 
 export class Session {
   name: string
@@ -87,34 +49,52 @@ export class Session {
     return mapFile(this.bytes, roots)
   }
 
-  state(before?: Uint8Array): Reply {
+  #meter() {
+    const { steps, page_reads, memory_bytes, peak_memory_bytes } = JSON.parse(this.#db.meter_usage_json()) as Record<string, number>
+    return { steps, pageReads: page_reads, memory: memory_bytes, peak: peak_memory_bytes }
+  }
+
+  state(before?: Uint8Array, oldPages: FilePage[] = [], usage: Usage | null = null): Reply {
     const pages = this.#map.pages.length
     const old = before ? before.length / this.#map.pageSize : pages
+    const touched = before ? changedPages(before, this.bytes, this.#map.pageSize) : []
     return {
       name: this.name,
       map: this.#map,
-      touched: before ? changedPages(before, this.bytes, this.#map.pageSize) : [],
+      touched,
+      before: touched.length || old > pages ? oldPages : null,
+      usage,
       added: Math.max(0, pages - old),
       removed: Math.max(0, old - pages),
       inTransaction: this.#db.in_transaction(),
     }
   }
 
+  #used(before: { steps: number; pageReads: number }): Usage {
+    const { steps, pageReads, memory, peak } = this.#meter()
+    return { run: { steps: steps - before.steps, pageReads: pageReads - before.pageReads }, total: { steps, pageReads }, memory, peak }
+  }
+
   run(sql: string): Reply {
     const before = this.bytes
+    const oldPages = this.#map.pages
     const writtenBefore = this.#db.total_changes()
+    const meterBefore = this.#meter()
+    let usage: Usage | null = null
     let outcome: Pick<Reply, 'result' | 'error'>
     const start = performance.now()
     try {
       const json = this.#db.execute_xdb_json(sql)
       const ms = performance.now() - start
-      const { columns, rows } = readCells(json)
+      usage = this.#used(meterBefore)
+      const { columns, rows } = parseLossless(json) as { columns: string[]; rows: Cell[][] }
       const written = Number(this.#db.total_changes() - writtenBefore)
       outcome = { result: { columns, rows: rows.slice(0, shownRows), total: rows.length, written, ms } }
     } catch (error) {
       if (error instanceof WebAssembly.RuntimeError) throw error
       outcome = { error: String(error) }
-      if (outcome.error!.startsWith('resource limit exceeded')) {
+      if (!outcome.error!.startsWith('resource limit exceeded')) usage = this.#used(meterBefore)
+      else {
         // A connection that has hit its limit stays stopped.
         this.#db.free()
         this.#db = connect(before)
@@ -123,7 +103,7 @@ export class Session {
     }
     this.bytes = this.#db.export_bytes()
     this.#map = this.#look()
-    return { ...outcome, ...this.state(before) }
+    return { ...outcome, ...this.state(before, oldPages, usage) }
   }
 
   close() {

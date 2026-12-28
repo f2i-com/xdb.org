@@ -2,7 +2,15 @@ import { count } from './format.ts'
 
 const encodings = ['not set', 'UTF-8', 'UTF-16le', 'UTF-16be']
 
-export function HeaderBytes({ header, name }: { header: number[]; name: string }) {
+interface Props {
+  header: number[]
+  name: string
+  /** The page selected in the map. */
+  page: number
+  onPage: (page: number) => void
+}
+
+export function HeaderBytes({ header, name, page, onPage }: Props) {
   const read = (from: number, length: number) => header.slice(from, from + length).reduce((sum, byte) => sum * 256 + byte, 0)
   const version = read(96, 4)
   const pageSize = read(16, 2)
@@ -17,8 +25,14 @@ export function HeaderBytes({ header, name }: { header: number[]; name: string }
   const field = (at: number) => fields.findIndex(([from, to]) => at >= from && at < to)
 
   return (
-    <figure className="header-bytes">
-      <figcaption>The first 100 bytes of {name}</figcaption>
+    <figure className={page === 1 ? 'header-bytes at' : 'header-bytes'}>
+      <figcaption>
+        The first 100 bytes of {name}, at the start of{' '}
+        <button type="button" className="link" aria-pressed={page === 1} onClick={() => onPage(page === 1 ? 0 : 1)}>
+          page 1
+        </button>
+        {page === 1 && ', which is selected in the map'}
+      </figcaption>
       <div className="bytes" aria-hidden="true">
         {header.map((byte, i) => (
           <span key={i} className={field(i) >= 0 ? `field-${field(i)}` : undefined}>
