@@ -2,6 +2,8 @@
 
 **A pure safe Rust (`#![forbid(unsafe_code)]`) SQLite 3-compatible database engine for native Rust and WebAssembly.**
 
+Website and playground: [xdb.org](https://xdb.org) (source in [`landing`](landing))
+
 XDB implements the SQLite 3 binary file format, B-tree storage engine, rollback-journal ACID transactions, full SQLite 3.54.1 SQL engine, and XDB ergonomic SQL extensions in 100% safe Rust — with **zero C toolchain**, **zero `unsafe` code**, **zero external runtime dependencies** in its core crates, and **built-in deterministic sandbox metering**.
 
 Designed to run standalone (native Rust library, browser/Node/Bun/Deno WebAssembly) and as the sandboxed SQLite storage engine for [ZIPP](https://github.com/f2i-com/zipp.org) and [SoftN](https://github.com/f2i-com/softn.com).

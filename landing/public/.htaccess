@@ -1,0 +1,43 @@
+# Apache settings for xdb.org. Each block does nothing on a server without
+# its module.
+Options -Indexes
+ErrorDocument 404 /404.html
+
+<IfModule mod_mime.c>
+  AddType application/wasm .wasm
+  AddType font/woff2 .woff2
+</IfModule>
+
+<IfModule mod_headers.c>
+  # Files in /assets/ carry a hash of their contents in their name, so they can
+  # be kept for good. Everything else is checked with this server before use.
+  Header set Cache-Control "no-cache"
+  <If "%{REQUEST_URI} =~ m#^/assets/#">
+    Header set Cache-Control "public, max-age=31536000, immutable"
+  </If>
+  Header always set Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://static.cloudflareinsights.com; connect-src 'self' https://cloudflareinsights.com; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+  Header always set X-Content-Type-Options "nosniff"
+  Header always set Referrer-Policy "strict-origin-when-cross-origin"
+  <FilesMatch "\.wasm(\.br)?$">
+    Header merge Vary Accept-Encoding
+  </FilesMatch>
+</IfModule>
+
+# The engine has a Brotli copy beside it, a third of the size. A browser that
+# accepts Brotli gets that copy when it asks for the .wasm.
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+  RewriteCond %{HTTP:Accept-Encoding} (^|[\s,])br([\s,;]|$) [NC]
+  RewriteCond %{REQUEST_FILENAME}.br -f
+  RewriteRule ^(.+\.wasm)$ $1.br [L]
+</IfModule>
+<FilesMatch "\.wasm\.br$">
+  <IfModule mod_mime.c>
+    ForceType application/wasm
+    AddEncoding br .br
+  </IfModule>
+  <IfModule mod_env.c>
+    SetEnv no-gzip 1
+    SetEnv no-brotli 1
+  </IfModule>
+</FilesMatch>

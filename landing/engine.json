@@ -1,0 +1,8 @@
+{
+  "version": "0.1.5",
+  "sha256": {
+    "js": "d45586de72522148f64daef472b8d446effc9071d3abafc99167cdd2f5537978",
+    "d.ts": "120c10e766fbd52af658634cd4357175f29ae42458e93764bdcf0bf22aafe581",
+    "wasm": "473d7fd2062c2a883c71099ebe3db6d155c518f03470c1231ec5e840ec048dde"
+  }
+}

@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" role="img" aria-labelledby="title desc">
+  <title id="title">XDB — local-first peer database</title>
+  <desc id="desc">A data core connected by two crossing synchronization paths.</desc>
+  <defs>
+    <linearGradient id="xdbBg" x1="128" y1="96" x2="896" y2="928" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#071426"/>
+      <stop offset="1" stop-color="#0b2638"/>
+    </linearGradient>
+    <linearGradient id="xdbCyan" x1="250" y1="250" x2="770" y2="770" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#67e8f9"/>
+      <stop offset="1" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="xdbMint" x1="250" y1="770" x2="770" y2="250" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#2dd4bf"/>
+      <stop offset="1" stop-color="#6ee7b7"/>
+    </linearGradient>
+    <marker id="xdbCyanArrow" markerWidth="150" markerHeight="150" refX="126" refY="75" orient="auto" markerUnits="userSpaceOnUse" viewBox="0 0 150 150">
+      <path d="M18 12 136 75 18 138 45 75Z" fill="#38bdf8"/>
+    </marker>
+    <marker id="xdbMintArrow" markerWidth="150" markerHeight="150" refX="126" refY="75" orient="auto" markerUnits="userSpaceOnUse" viewBox="0 0 150 150">
+      <path d="M18 12 136 75 18 138 45 75Z" fill="#6ee7b7"/>
+    </marker>
+  </defs>
+
+  <rect width="1024" height="1024" rx="224" fill="url(#xdbBg)"/>
+  <rect x="24" y="24" width="976" height="976" rx="202" fill="none" stroke="#dff8ff" stroke-opacity=".08" stroke-width="20"/>
+
+  <path d="M264 274 752 762" fill="none" stroke="url(#xdbCyan)" stroke-width="112" stroke-linecap="round" marker-end="url(#xdbCyanArrow)"/>
+  <path d="M264 750 752 262" fill="none" stroke="url(#xdbMint)" stroke-width="112" stroke-linecap="round" marker-end="url(#xdbMintArrow)"/>
+
+  <path d="M512 286 696 392v240L512 738 328 632V392Z" fill="#f8fcff" stroke="#071426" stroke-width="38" stroke-linejoin="round"/>
+  <g fill="#0b2638">
+    <rect x="408" y="420" width="208" height="42" rx="21"/>
+    <rect x="432" y="493" width="160" height="42" rx="21" opacity=".84"/>
+    <rect x="456" y="566" width="112" height="42" rx="21" opacity=".68"/>
+  </g>
+</svg>
