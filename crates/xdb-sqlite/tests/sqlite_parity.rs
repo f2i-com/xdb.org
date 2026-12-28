@@ -14228,3 +14228,188 @@ fn rows_found_through_an_index_match_sqlite() {
     ];
     check(&setup, &cases, None);
 }
+
+/// Joins with conditions on one table, which are checked while it is read if they cannot fail: of all
+/// kinds, in WHERE and ON, with LEFT JOIN, USING, generated columns, rowids and enclosing queries.
+#[test]
+fn joins_check_conditions_of_a_table_as_they_read_it_like_sqlite() {
+    let setup = [
+        r#"CREATE TABLE a(id INTEGER PRIMARY KEY, k INT, s TEXT, r REAL, d, g AS (k % 7))"#,
+        r#"CREATE TABLE b(id INTEGER PRIMARY KEY, a INT, s TEXT COLLATE NOCASE, n INT)"#,
+        r#"CREATE TABLE c(p TEXT, q INT, s TEXT, PRIMARY KEY(p, q)) WITHOUT ROWID"#,
+        r#"INSERT INTO a(id, k, s, r, d) WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300) SELECT i * 3, i % 23, CASE i % 9 WHEN 0 THEN NULL ELSE '20' || (20 + i % 6) || '-x' END, i / 8.0, CASE i % 5 WHEN 0 THEN NULL WHEN 1 THEN i WHEN 2 THEN 't' || i WHEN 3 THEN x'31' ELSE i / 2.0 END FROM n"#,
+        r#"INSERT INTO b WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400) SELECT i, i * 7 % 900, substr('aBcAbC', 1 + i % 5, 2), i % 11 FROM n"#,
+        r#"INSERT INTO c SELECT DISTINCT s, n, 'v' || n FROM b WHERE n < 8"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT count(*), sum(a.id), sum(b.id), max(a.s) FROM a JOIN b ON b.a = a.id WHERE a.s LIKE '2023%'"#,
+            r#"15,5949,2907,'2023-x'"#,
+        ),
+        (
+            r#"SELECT count(*), sum(a.id), sum(b.id), max(a.s) FROM b JOIN a ON a.id = b.a WHERE a.s LIKE '2023%'"#,
+            r#"15,5949,2907,'2023-x'"#,
+        ),
+        (
+            r#"SELECT count(*), sum(a.id), sum(b.id), max(a.s) FROM b LEFT JOIN a ON a.id = b.a WHERE a.s LIKE '2023%'"#,
+            r#"15,5949,2907,'2023-x'"#,
+        ),
+        (
+            r#"SELECT count(*), sum(a.id), sum(b.id), max(a.s) FROM a JOIN b ON b.a = a.id WHERE a.s LIKE '%x' AND a.r > 20"#,
+            r#"53,36405,12015,'2025-x'"#,
+        ),
+        (
+            r#"SELECT count(*), sum(a.id), sum(b.id), max(a.s) FROM b JOIN a ON a.id = b.a WHERE a.s LIKE '%x' AND a.r > 20"#,
+            r#"53,36405,12015,'2025-x'"#,
+        ),
+        (
+            r#"SELECT count(*), sum(a.id), sum(b.id), max(a.s) FROM b LEFT JOIN a ON a.id = b.a WHERE a.s LIKE '%x' AND a.r > 20"#,
+            r#"53,36405,12015,'2025-x'"#,
+        ),
+        (
+            r#"SELECT count(*), sum(a.id), sum(b.id), max(a.s) FROM a JOIN b ON b.a = a.id WHERE a.k BETWEEN 3 AND 9 AND b.n <> 4"#,
+            r#"37,15030,7290,'2025-x'"#,
+        ),
+        (
+            r#"SELECT count(*), sum(a.id), sum(b.id), max(a.s) FROM b JOIN a ON a.id = b.a WHERE a.k BETWEEN 3 AND 9 AND b.n <> 4"#,
+            r#"37,15030,7290,'2025-x'"#,
+        ),
+        (
+            r#"SELECT count(*), sum(a.id), sum(b.id), max(a.s) FROM b LEFT JOIN a ON a.id = b.a WHERE a.k BETWEEN 3 AND 9 AND b.n <> 4"#,
+            r#"37,15030,7290,'2025-x'"#,
+        ),
+        (
+            r#"SELECT count(*), sum(a.id), sum(b.id), max(a.s) FROM a JOIN b ON b.a = a.id WHERE a.k IN (1, 5, 22, NULL) AND b.s = 'AB'"#,
+            r#"7,3339,1377,'2025-x'"#,
+        ),
+        (
+            r#"SELECT count(*), sum(a.id), sum(b.id), max(a.s) FROM b JOIN a ON a.id = b.a WHERE a.k IN (1, 5, 22, NULL) AND b.s = 'AB'"#,
+            r#"7,3339,1377,'2025-x'"#,
+        ),
+        (
+            r#"SELECT count(*), sum(a.id), sum(b.id), max(a.s) FROM b LEFT JOIN a ON a.id = b.a WHERE a.k IN (1, 5, 22, NULL) AND b.s = 'AB'"#,
+            r#"7,3339,1377,'2025-x'"#,
+        ),
+        (
+            r#"SELECT count(*), sum(a.id), sum(b.id), max(a.s) FROM b JOIN a ON a.id = b.a WHERE a.d > 100"#,
+            r#"79,39375,16425,'2025-x'"#,
+        ),
+        (
+            r#"SELECT count(*), sum(a.id), sum(b.id), max(a.s) FROM b LEFT JOIN a ON a.id = b.a WHERE a.d IS NULL AND b.id < 200"#,
+            r#"146,5055,14632,'2025-x'"#,
+        ),
+        (
+            r#"SELECT count(*), sum(a.id), sum(b.id), max(a.s) FROM a JOIN b ON b.a = a.id WHERE a.s IS NOT NULL AND a.g = 3"#,
+            r#"16,6345,3735,'2025-x'"#,
+        ),
+        (
+            r#"SELECT count(*), sum(a.id), sum(b.id), max(a.s) FROM b JOIN a ON a.id = b.a WHERE a.rowid > 300 AND a.k < 12"#,
+            r#"40,23994,8442,'2025-x'"#,
+        ),
+        (
+            r#"SELECT count(*), sum(a.id), sum(b.id), max(a.s) FROM b LEFT JOIN a ON a.id = b.a WHERE a.k = 4 OR a.r < 3"#,
+            r#"19,2910,3630,'2025-x'"#,
+        ),
+        (
+            r#"SELECT count(*), sum(a.id), sum(b.id), max(a.s) FROM a JOIN b ON b.a = a.id WHERE NOT a.k"#,
+            r#"5,2139,1077,'2025-x'"#,
+        ),
+        (
+            r#"SELECT count(*), sum(a.id), sum(b.id), max(a.s) FROM b JOIN a ON a.id = b.a WHERE a.d = '1'"#,
+            r#"0,NULL,NULL,NULL"#,
+        ),
+        (
+            r#"SELECT count(*), sum(a.id), sum(b.id), max(a.s) FROM b LEFT JOIN a ON a.id = b.a WHERE length(a.s) = 6 AND abs(a.k) > 20"#,
+            r#"11,4572,2196,'2025-x'"#,
+        ),
+        (
+            r#"SELECT count(*), sum(a.id), sum(b.id), max(a.s) FROM a JOIN b ON b.a = a.id WHERE a.s || 'y' = '2021-xy'"#,
+            r#"23,9861,4623,'2021-x'"#,
+        ),
+        (
+            r#"SELECT count(*), sum(a.id), sum(b.id), max(a.s) FROM b JOIN a ON a.id = b.a WHERE b.s LIKE 'a_' AND b.n % 2"#,
+            r#"24,9882,4626,'2025-x'"#,
+        ),
+        (
+            r#"SELECT count(*), sum(a.id), sum(b.id), max(a.s) FROM b LEFT JOIN a ON a.id = b.a WHERE b.s > 'B' AND a.k > 15"#,
+            r#"24,10965,4395,'2025-x'"#,
+        ),
+        (
+            r#"SELECT count(*), sum(a.id), sum(b.id), max(a.s) FROM a JOIN b ON b.a = a.id WHERE CASE a.k WHEN 1 THEN b.n ELSE a.r > 30 END"#,
+            r#"26,19689,6027,'2025-x'"#,
+        ),
+        (
+            r#"SELECT count(*), sum(a.id), sum(b.id), max(a.s) FROM b JOIN a ON a.id = b.a WHERE a.d + 0 > 50 AND a.id <= 600"#,
+            r#"22,8823,4089,'2025-x'"#,
+        ),
+        (
+            r#"SELECT count(*), sum(a.id), sum(b.id), max(a.s) FROM b LEFT JOIN a ON a.id = b.a WHERE a.k = a.g"#,
+            r#"40,16578,8154,'2025-x'"#,
+        ),
+        (
+            r#"SELECT count(*), sum(a.id), sum(b.id), max(a.s) FROM a JOIN b ON b.a = a.id WHERE a.s GLOB '202[45]*'"#,
+            r#"44,19170,8910,'2025-x'"#,
+        ),
+        (
+            r#"SELECT count(*), sum(a.id), sum(b.id), max(a.s) FROM b JOIN a ON a.id = b.a WHERE a.r = 12.5 OR b.n IS NULL"#,
+            r#"1,300,300,'2024-x'"#,
+        ),
+        (
+            r#"SELECT a.id, b.id, a.s FROM a JOIN b ON b.a = a.id AND a.s LIKE '2022%' WHERE b.n = 3"#,
+            r#"276,168,'2022-x'; 762,366,'2022-x'"#,
+        ),
+        (
+            r#"SELECT count(*), count(a.id) FROM b LEFT JOIN a ON a.id = b.a AND a.s LIKE '2022%'"#,
+            r#"400,22"#,
+        ),
+        (
+            r#"SELECT count(*), count(a.id) FROM b LEFT JOIN a ON a.id = b.a AND a.s LIKE '2022%' AND b.n > 2 WHERE b.s <> 'ab'"#,
+            r#"240,10"#,
+        ),
+        (
+            r#"SELECT count(*), sum(b.n) FROM c JOIN b ON b.s = c.p WHERE c.q > 2 AND c.s <> 'v5'"#,
+            r#"1600,7960"#,
+        ),
+        (
+            r#"SELECT c.p, c.q, b.id FROM b JOIN c ON c.p = b.s AND c.q = b.n WHERE c.s LIKE 'V%' AND b.id < 30"#,
+            r#"'Ab',1,23; 'Ab',2,13; 'Ab',3,3; 'Ab',6,28; 'Ab',7,18; 'Bc',0,11; 'Bc',1,1; 'Bc',5,16; 'Bc',6,6; 'aB',4,15; 'aB',5,5; 'bC',2,24; 'bC',3,14; 'bC',4,4; 'bC',7,29; 'cA',0,22; 'cA',1,12; 'cA',2,2; 'cA',5,27; 'cA',6,17; 'cA',7,7"#,
+        ),
+        (
+            r#"SELECT count(*) FROM a JOIN b USING (id) WHERE s LIKE '2%'"#,
+            r#"error: ambiguous column name: s"#,
+        ),
+        (
+            r#"SELECT count(*), sum(id) FROM a JOIN b USING (id) WHERE id % 2 AND a.s LIKE '2%'"#,
+            r#"60,12144"#,
+        ),
+        (
+            r#"SELECT k, (SELECT count(*) FROM a x JOIN b ON b.a = x.id WHERE x.k = o.k AND x.s LIKE '202' || (o.k % 5) || '%') FROM a o WHERE id < 40"#,
+            r#"1,1; 10,1; 11,0; 12,0; 13,1; 2,2; 3,2; 4,2; 5,1; 6,2; 7,1; 8,0; 9,0"#,
+        ),
+        (
+            r#"SELECT o.id FROM b o WHERE EXISTS (SELECT 1 FROM a JOIN b ON b.a = a.id WHERE a.k + o.n = 25 AND a.r < o.id) AND o.id < 60"#,
+            r#"10; 14; 15; 16; 17; 18; 19; 20; 21; 25; 26; 27; 28; 29; 3; 30; 31; 32; 36; 37; 38; 39; 4; 40; 41; 42; 43; 47; 48; 49; 50; 51; 52; 53; 54; 58; 59; 6; 8; 9"#,
+        ),
+        (
+            r#"SELECT a.s, count(*), sum(b.n) FROM a JOIN b ON b.a = a.id WHERE a.s LIKE '202%' GROUP BY a.s"#,
+            r#"'2020-x',15,77; '2021-x',23,113; '2022-x',22,110; '2023-x',15,69; '2024-x',22,110; '2025-x',22,110"#,
+        ),
+        (
+            r#"SELECT a.rowid, b.rowid, a.k FROM a JOIN b ON b.a = a.id WHERE a.k > 20 AND b.n > 5"#,
+            r#"273,39,22; 342,306,22; 549,207,22; 63,9,21; 66,138,22; 756,108,22"#,
+        ),
+        (
+            r#"SELECT x.id, y.id FROM a x JOIN a y ON y.id = x.id + 3 WHERE x.k = 3 AND y.s LIKE '2024%'"#,
+            r#"423,426; 837,840; 9,12"#,
+        ),
+        (
+            r#"SELECT count(*) FROM a JOIN b ON b.a = a.id WHERE a.s LIKE '2023%' AND nosuch(a.k)"#,
+            r#"error: no such function: nosuch"#,
+        ),
+        (
+            r#"SELECT count(*) FROM a JOIN b ON b.a = a.id WHERE a.s LIKE '2023%' AND a.nosuch"#,
+            r#"error: no such column: a.nosuch"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}

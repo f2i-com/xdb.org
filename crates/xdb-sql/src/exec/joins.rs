@@ -7,6 +7,7 @@
 //!    then narrow the others: `u.id = p.user_id` with one surviving `u` row becomes an index
 //!    lookup on `p.user_id`. A view, subquery or CTE is filtered inside, by its own predicates and
 //!    by those that follow from a constant: `WHERE u.id = 5` means `v.user_id = 5` as well.
+//!    Conditions on one table that cannot fail are checked while it is read.
 //! 2. Tables are joined with hash tables over every available equality, whether it was written in
 //!    `ON`, `USING` or `WHERE`. If one side is an expression over a single table (`b.id = a.id + 1`),
 //!    its value is added to that table's rows first. Results are kept as tuples of row numbers until the end, so inner
@@ -38,6 +39,7 @@ use super::pushdown::{freeze, is_comparison, is_constant, stand_in};
 use super::{
     apply_numeric_affinity, collect_and_conjuncts, compare_op, comparison_affinity,
     comparison_collation_name, estimate_row_bytes, eval_expr, expr_affinity, expr_collation, is_valid_schema_name, join_flag,
+    CompiledRowPred,
     resolve_direct_from_col, Affinity, BinaryOp, BuiltinCollation, Collation, CompareOp, EvalEnv,
     EvalScope, Expr, FromSource, LikeOperator, MemoryGuard, OperandCollation, OrderingTerm,
     QueryExec, Relation, RowExpr, RowOrder, ScopeColumn, SelectCore, SelectStmt,
@@ -1306,19 +1308,101 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
         hint: &TableScanHint,
         prefilters: &[usize],
     ) -> SqlResult<()> {
+        let mut prefilters = prefilters;
         if let Some(t) = &self.tables[leaf] {
-            self.rows[leaf] = self.exec.scan_table_rows(
-                t.ft,
-                hint,
-                t.needed.as_deref(),
-                t.synth_rowid_slots,
-                true,
-            )?;
+            self.rows[leaf] = match self.scan_accepted(leaf, t, hint, prefilters)? {
+                Some(rows) => {
+                    prefilters = &[];
+                    rows
+                }
+                None => self.exec.scan_table_rows(
+                    t.ft,
+                    hint,
+                    t.needed.as_deref(),
+                    t.synth_rowid_slots,
+                    true,
+                )?,
+            };
         }
         self.scanned |= bit(leaf);
         self.forget_rows(leaf);
         self.prefilter(leaf, prefilters)?;
         self.compute_keys(leaf)
+    }
+
+    /// Read a table in its order and take only the rows that pass the given predicates, none of
+    /// which can fail. `None`, having read nothing, if they have to be checked on rows that are
+    /// complete.
+    fn scan_accepted(
+        &self,
+        leaf: usize,
+        t: &TableLeaf<'q>,
+        hint: &TableScanHint,
+        conjs: &[usize],
+    ) -> SqlResult<Option<Vec<Vec<SqlValue>>>> {
+        let in_table_order =
+            matches!(hint, TableScanHint::FullScan | TableScanHint::RowidRange { .. });
+        if conjs.is_empty() || !in_table_order {
+            return Ok(None);
+        }
+        let width = t.tmeta.columns.len();
+        let base = self.scope.base[leaf];
+        let columns = base..base + width;
+        let mut tests = Vec::new();
+        let mut filters = Vec::with_capacity(conjs.len());
+        for &ci in conjs {
+            let c = &self.conjs[ci];
+            let Some(expr) = c.expr.filter(|_| c.resolved) else {
+                return Ok(None);
+            };
+            if !c.refs.iter().all(|i| columns.contains(i)) {
+                return Ok(None);
+            }
+            let compiled = CompiledRowPred::try_compile_within(
+                expr,
+                &self.scope.columns[columns.clone()],
+                &self.scope.using_hidden[columns.clone()],
+                &self.scope.source_ids[columns.clone()],
+                self.outer_scopes,
+                self.env,
+            );
+            let Ok(Some(filter)) = compiled else {
+                return Ok(None);
+            };
+            tests.extend(filter.column_tests(width));
+            filters.push(filter);
+        }
+        let meter = self.exec.options.meter.as_deref();
+        let mut mem = MemoryGuard::new(meter);
+        let mut rows = Vec::new();
+        self.exec.catalog.visit_table_where(
+            t.ft.schema.as_ref().map(|n| n.name.as_str()),
+            &t.ft.name.name,
+            hint,
+            &tests,
+            t.needed.as_deref(),
+            meter,
+            &mut |rowid, values| {
+                for filter in &mut filters {
+                    self.exec.charge_steps(1)?;
+                    if !filter.eval_correlated(values, self.outer_scopes, self.env)? {
+                        return Ok(true);
+                    }
+                }
+                let mut row = Vec::with_capacity(width + t.synth_rowid_slots);
+                row.extend_from_slice(values);
+                if t.synth_rowid_slots > 0 {
+                    let rowid = rowid.map_or(SqlValue::Null, SqlValue::Int);
+                    row.extend(std::iter::repeat_n(rowid, t.synth_rowid_slots));
+                }
+                if meter.is_some() {
+                    mem.reserve(estimate_row_bytes(&row))?;
+                }
+                rows.push(row);
+                Ok(true)
+            },
+        )?;
+        Ok(Some(rows))
     }
 
     /// Claim the predicates that involve `leaf` alone.
