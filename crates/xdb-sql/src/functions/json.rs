@@ -179,7 +179,15 @@ impl<'a, 'm> JsonParser<'a, 'm> {
         self.src.get(self.pos).copied()
     }
 
+    #[inline]
     fn skip_ws(&mut self) -> Result<(), usize> {
+        match self.peek() {
+            Some(b) if b > b' ' && b != b'/' => Ok(()),
+            _ => self.skip_ws_and_comments(),
+        }
+    }
+
+    fn skip_ws_and_comments(&mut self) -> Result<(), usize> {
         loop {
             while let Some(b) = self.peek() {
                 match b {
@@ -263,6 +271,183 @@ impl<'a, 'm> JsonParser<'a, 'm> {
                 }
             }
             _ => Err(self.pos + 1),
+        }
+    }
+
+    /// Accept what [`Self::parse_value`] does, without building it.
+    fn skip_value(&mut self) -> Result<(), usize> {
+        self.skip_ws()?;
+        match self.peek() {
+            Some(b'{') => self.skip_members(b'}', |p| {
+                p.skip_key()?;
+                p.skip_value()
+            }),
+            Some(b'[') => self.skip_members(b']', Self::skip_value),
+            Some(b'"') => self.skip_string(b'"').map(drop),
+            Some(b'-' | b'0'..=b'9') if self.skip_plain_number() => Ok(()),
+            _ => {
+                let keep = std::mem::replace(&mut self.keep_number_text, false);
+                let parsed = self.parse_value().map(drop);
+                self.keep_number_text = keep;
+                parsed
+            }
+        }
+    }
+
+    /// Go through the members of an object or array, from its opening bracket to the closing one.
+    fn skip_members(
+        &mut self,
+        close: u8,
+        mut member: impl FnMut(&mut Self) -> Result<(), usize>,
+    ) -> Result<(), usize> {
+        self.depth += 1;
+        if self.depth > JSON_MAX_DEPTH {
+            return Err(self.pos + 1);
+        }
+        self.pos += 1;
+        self.skip_ws()?;
+        if self.peek() == Some(close) {
+            self.pos += 1;
+            self.depth -= 1;
+            return Ok(());
+        }
+        loop {
+            member(self)?;
+            self.skip_ws()?;
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                    self.skip_ws()?;
+                    if self.allow_json5 && self.peek() == Some(close) {
+                        break;
+                    }
+                }
+                Some(b) if b == close => break,
+                _ => return Err(self.pos + 1),
+            }
+        }
+        self.pos += 1;
+        self.depth -= 1;
+        Ok(())
+    }
+
+    /// Skip a string. The result is its text if that is spelled out, without escapes.
+    fn skip_string(&mut self, quote: u8) -> Result<Option<&'a [u8]>, usize> {
+        let start = self.pos + 1;
+        let rest = &self.src[start..];
+        let end = rest.iter().position(|&b| b == quote || b == b'\\' || b < 0x20);
+        match end {
+            Some(n) if rest[n] == quote => {
+                self.pos = start + n + 1;
+                Ok(Some(&rest[..n]))
+            }
+            _ => self.parse_string(quote).map(|_| None),
+        }
+    }
+
+    /// Skip the key of a member and the colon. The result is the key if it is spelled out.
+    fn skip_key(&mut self) -> Result<Option<&'a [u8]>, usize> {
+        self.skip_ws()?;
+        let key = match self.peek() {
+            Some(b'"') => self.skip_string(b'"')?,
+            Some(b'\'') if self.allow_json5 => self.skip_string(b'\'')?,
+            Some(c) if self.allow_json5 && is_json5_ident_start(c) => {
+                let start = self.pos;
+                self.parse_ident()?;
+                Some(&self.src[start..self.pos])
+            }
+            _ => return Err(self.pos + 1),
+        };
+        self.skip_ws()?;
+        if self.peek() != Some(b':') {
+            return Err(self.pos + 1);
+        }
+        self.pos += 1;
+        Ok(key)
+    }
+
+    /// Skip a number if there is nothing unusual about it.
+    fn skip_plain_number(&mut self) -> bool {
+        let rest = &self.src[self.pos..];
+        let digits = |from: usize| {
+            let digits = rest[from..].iter().take_while(|b| b.is_ascii_digit());
+            from + digits.count()
+        };
+        let first = usize::from(rest[0] == b'-');
+        let mut end = digits(first);
+        if end == first || (rest[first] == b'0' && end > first + 1) {
+            return false;
+        }
+        if rest.get(end) == Some(&b'.') {
+            let fraction = end + 1;
+            end = digits(fraction);
+            if end == fraction {
+                return false;
+            }
+        }
+        let is_plain = matches!(rest.get(end), None | Some(b',' | b'}' | b']' | b' ' | b'\n' | b'\r'));
+        if is_plain {
+            self.pos += end;
+        }
+        is_plain
+    }
+
+    /// Parse a value of which only what [`lookup_json_path_str`] looks at counts, with the rest of
+    /// a path. Everything else is checked, but left out or put as NULL.
+    fn parse_on_path(&mut self, path: &str) -> Result<JsonVal, usize> {
+        let step = next_path_step(path);
+        self.skip_ws()?;
+        match (step, self.peek()) {
+            (Some((PathStepRef::Key(wanted), rest)), Some(b'{')) => {
+                let mut found = Vec::new();
+                self.skip_members(b'}', |p| {
+                    if !found.is_empty() {
+                        p.skip_key()?;
+                        return p.skip_value();
+                    }
+                    let start = p.pos;
+                    let is_wanted = match p.skip_key()? {
+                        Some(key) => {
+                            key == wanted.as_bytes()
+                                || (!key.is_ascii() && String::from_utf8_lossy(key) == wanted)
+                        }
+                        None => {
+                            let end = std::mem::replace(&mut p.pos, start);
+                            p.skip_ws()?;
+                            let quote = p.src[p.pos];
+                            let key = p.parse_string(quote)?;
+                            p.pos = end;
+                            key == wanted
+                        }
+                    };
+                    if !is_wanted {
+                        return p.skip_value();
+                    }
+                    found.push((wanted.to_string(), p.parse_on_path(rest)?));
+                    Ok(())
+                })?;
+                Ok(JsonVal::Object(found))
+            }
+            (Some((PathStepRef::Index(wanted), rest)), Some(b'[')) => {
+                let mut items = Vec::new();
+                self.skip_members(b']', |p| {
+                    if items.len() > wanted {
+                        return p.skip_value();
+                    }
+                    p.charge_node(std::mem::size_of::<JsonVal>() as u64)?;
+                    if items.len() == wanted {
+                        items.push(p.parse_on_path(rest)?);
+                        return Ok(());
+                    }
+                    items.push(JsonVal::Null);
+                    p.skip_value()
+                })?;
+                Ok(JsonVal::Array(items))
+            }
+            // The path leads nowhere.
+            (Some(_), Some(b'{')) => self.skip_value().map(|()| JsonVal::Object(Vec::new())),
+            (Some(_), Some(b'[')) => self.skip_value().map(|()| JsonVal::Array(Vec::new())),
+            _ => self.parse_value(),
         }
     }
 
@@ -1000,6 +1185,30 @@ fn parse_json_bytes_metered(
         .map_err(|_| SqlError::runtime("malformed JSON"))
 }
 
+/// Like [`parse_json_bytes_metered`], for a look at one path in the document.
+fn parse_json_for_path(src: &[u8], path: &str, ctx: &FunctionContext<'_>) -> SqlResult<JsonVal> {
+    let steps = path.strip_prefix('$').unwrap_or("");
+    check_json(src, true, ctx, |p| p.parse_on_path(steps))?
+        .ok_or_else(|| SqlError::runtime("malformed JSON"))
+}
+
+/// Read the whole document with `read`. `None` if it is malformed.
+fn check_json<T>(
+    src: &[u8],
+    json5: bool,
+    ctx: &FunctionContext<'_>,
+    read: impl FnOnce(&mut JsonParser<'_, '_>) -> Result<T, usize>,
+) -> SqlResult<Option<T>> {
+    ctx.charge_steps(1 + (src.len() / 64) as u64)?;
+    let mut p = JsonParser::from_bytes(src, json5, ctx.meter);
+    p.keep_number_text = true;
+    let read = read(&mut p).and_then(|v| p.skip_ws().map(|()| v));
+    if let Some(e) = p.limit_err {
+        return Err(SqlError::ResourceLimit(e));
+    }
+    Ok(read.ok().filter(|_| p.pos >= p.src.len()))
+}
+
 /// Canonicalize JSON / JSON5 raw bytes into compact RFC-8259 JSON while preserving:
 /// - `-0` integer sign (`json('-0') -> '-0'`), and
 /// - raw non-UTF-8 bytes inside string literals (`json(X'22FF22') -> X'22FF22'`), matching SQLite.
@@ -1576,6 +1785,29 @@ fn parse_json_path_suffix(
         }
     }
     Ok(steps)
+}
+
+enum PathStepRef<'p> {
+    Key(&'p str),
+    Index(usize),
+}
+
+/// The first step of what follows the `$` of a path, and the rest. `None` if there is none, or if
+/// it is not one of the simple kinds.
+fn next_path_step(path: &str) -> Option<(PathStepRef<'_>, &str)> {
+    if let Some(quoted) = path.strip_prefix(".\"") {
+        let end = quoted.find(['"', '\\'])?;
+        let is_plain = quoted[end..].starts_with('"') && !quoted[..end].bytes().any(|b| b < 0x20);
+        return is_plain.then(|| (PathStepRef::Key(&quoted[..end]), &quoted[end + 1..]));
+    }
+    if let Some(key) = path.strip_prefix('.') {
+        let end = key.find(['.', '[']).unwrap_or(key.len());
+        return (end > 0).then(|| (PathStepRef::Key(&key[..end]), &key[end..]));
+    }
+    let (index, rest) = path.strip_prefix('[')?.split_once(']')?;
+    let is_number = !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit());
+    is_number.then_some(())?;
+    Some((PathStepRef::Index(index.parse().ok()?), rest))
 }
 
 /// Normalize SQLite `->` / `->>` RHS label into a JSON path.
@@ -2306,10 +2538,10 @@ pub fn eval_json_arrow_metered(
     let Some(lhs_bytes) = text_bytes_of(lhs) else {
         return Ok(SqlValue::Null);
     };
-    let doc = parse_json_bytes_metered(&lhs_bytes, true, ctx)?;
     let Some(path_str) = arrow_rhs_to_path(rhs) else {
         return Ok(SqlValue::Null);
     };
+    let doc = parse_json_for_path(&lhs_bytes, &path_str, ctx)?;
     let Some(found) = lookup_json_path_str(&doc, &path_str, ctx)? else {
         return Ok(SqlValue::Null);
     };
@@ -2318,6 +2550,45 @@ pub fn eval_json_arrow_metered(
     } else {
         render_json_value_metered(found, ctx)
     }
+}
+
+/// The path in an argument. `None` if it is NULL, but the document is checked even then.
+fn path_argument<'p>(
+    doc: &[u8],
+    path: &'p SqlValue,
+    ctx: &FunctionContext<'_>,
+) -> SqlResult<Option<std::borrow::Cow<'p, str>>> {
+    use std::borrow::Cow;
+    match text_bytes_of(path) {
+        Some(Cow::Borrowed(path)) => Ok(Some(String::from_utf8_lossy(path))),
+        Some(Cow::Owned(path)) => {
+            Ok(Some(Cow::Owned(String::from_utf8_lossy(&path).into_owned())))
+        }
+        None => match check_json(doc, true, ctx, |p| p.skip_value())? {
+            Some(()) => Ok(None),
+            None => Err(SqlError::runtime("malformed JSON")),
+        },
+    }
+}
+
+/// `json_extract` with one path. The second result tells if it is JSON.
+pub(crate) fn json_extract_one(
+    doc: &SqlValue,
+    path: &SqlValue,
+    ctx: &FunctionContext<'_>,
+) -> SqlResult<(SqlValue, bool)> {
+    let Some(b) = text_bytes_of(doc) else {
+        return Ok((SqlValue::Null, false));
+    };
+    let Some(path) = path_argument(&b, path, ctx)? else {
+        return Ok((SqlValue::Null, false));
+    };
+    let doc = parse_json_for_path(&b, &path, ctx)?;
+    let Some(node) = lookup_json_path_str(&doc, &path, ctx)? else {
+        return Ok((SqlValue::Null, false));
+    };
+    let is_json = matches!(node, JsonVal::Array(_) | JsonVal::Object(_));
+    Ok((render_json_extracted_metered(node, ctx)?, is_json))
 }
 
 /// Dispatch any SQLite JSON1 scalar function by lowercase ASCII name.
@@ -2362,16 +2633,9 @@ pub fn call_json_scalar(
                     let Some(b) = text_bytes_of(other) else {
                         return Ok(Some((SqlValue::Null, false)));
                     };
-                    if b.len() >= 64 {
-                        ctx.charge_steps((b.len() / 64) as u64)?;
-                    }
-                    let ok = if (flags & 2) != 0 {
-                        parse_json_bytes_with_pos_metered(&b, true, ctx, false)?.is_ok()
-                    } else if (flags & 1) != 0 {
-                        parse_json_bytes_with_pos_metered(&b, false, ctx, false)?.is_ok()
-                    } else {
-                        false
-                    };
+                    let json5 = (flags & 2) != 0;
+                    let ok = (flags & 3) != 0
+                        && check_json(&b, json5, ctx, |p| p.skip_value())?.is_some();
                     SqlValue::Int(i64::from(ok))
                 }
             };
@@ -2409,14 +2673,15 @@ pub fn call_json_scalar(
             let Some(b) = text_bytes_of(&args[0]) else {
                 return Ok(Some((SqlValue::Null, false)));
             };
-            let doc = parse_json_bytes_metered(&b, true, ctx)?;
+            let doc;
             let target = if args.len() == 2 {
-                let Some(pb) = text_bytes_of(&args[1]) else {
+                let Some(ps) = path_argument(&b, &args[1], ctx)? else {
                     return Ok(Some((SqlValue::Null, false)));
                 };
-                let ps = String::from_utf8_lossy(&pb);
+                doc = parse_json_for_path(&b, &ps, ctx)?;
                 lookup_json_path_str(&doc, &ps, ctx)?
             } else {
+                doc = parse_json_bytes_metered(&b, true, ctx)?;
                 Some(&doc)
             };
             let v = match target {
@@ -2434,14 +2699,15 @@ pub fn call_json_scalar(
             let Some(b) = text_bytes_of(&args[0]) else {
                 return Ok(Some((SqlValue::Null, false)));
             };
-            let doc = parse_json_bytes_metered(&b, true, ctx)?;
+            let doc;
             let target = if args.len() == 2 {
-                let Some(pb) = text_bytes_of(&args[1]) else {
+                let Some(ps) = path_argument(&b, &args[1], ctx)? else {
                     return Ok(Some((SqlValue::Null, false)));
                 };
-                let ps = String::from_utf8_lossy(&pb);
+                doc = parse_json_for_path(&b, &ps, ctx)?;
                 lookup_json_path_str(&doc, &ps, ctx)?
             } else {
+                doc = parse_json_bytes_metered(&b, true, ctx)?;
                 Some(&doc)
             };
             let v = match target {
@@ -2457,33 +2723,23 @@ pub fn call_json_scalar(
                     "wrong number of arguments to function json_extract()",
                 ));
             }
+            if let [doc, path] = args {
+                return json_extract_one(doc, path, ctx).map(Some);
+            }
             let Some(b) = text_bytes_of(&args[0]) else {
                 return Ok(Some((SqlValue::Null, false)));
             };
             let doc = parse_json_bytes_metered(&b, true, ctx)?;
-            if args.len() == 2 {
-                let Some(pb) = text_bytes_of(&args[1]) else {
+            static NULL_JSON: JsonVal = JsonVal::Null;
+            let mut refs: Vec<&JsonVal> = Vec::with_capacity(args.len() - 1);
+            for arg in &args[1..] {
+                let Some(pb) = text_bytes_of(arg) else {
                     return Ok(Some((SqlValue::Null, false)));
                 };
                 let ps = String::from_utf8_lossy(&pb);
-                if let Some(node) = lookup_json_path_str(&doc, &ps, ctx)? {
-                    let is_j = matches!(node, JsonVal::Array(_) | JsonVal::Object(_));
-                    (render_json_extracted_metered(node, ctx)?, is_j)
-                } else {
-                    (SqlValue::Null, false)
-                }
-            } else {
-                static NULL_JSON: JsonVal = JsonVal::Null;
-                let mut refs: Vec<&JsonVal> = Vec::with_capacity(args.len() - 1);
-                for arg in &args[1..] {
-                    let Some(pb) = text_bytes_of(arg) else {
-                        return Ok(Some((SqlValue::Null, false)));
-                    };
-                    let ps = String::from_utf8_lossy(&pb);
-                    refs.push(lookup_json_path_str(&doc, &ps, ctx)?.unwrap_or(&NULL_JSON));
-                }
-                (render_json_array_iter_metered(refs.into_iter(), ctx)?, true)
+                refs.push(lookup_json_path_str(&doc, &ps, ctx)?.unwrap_or(&NULL_JSON));
             }
+            (render_json_array_iter_metered(refs.into_iter(), ctx)?, true)
         }
         "json_array" => {
             let mut mem = crate::utf8::MemoryGuard::new(ctx.meter);

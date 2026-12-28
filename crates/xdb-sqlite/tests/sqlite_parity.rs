@@ -5100,6 +5100,483 @@ fn rowid_bounds_that_are_no_integers_match_sqlite() {
     check(&setup, &cases, None);
 }
 
+/// Only the part of a document that a path leads to is built, but all of it is checked.
+#[test]
+fn json_paths_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE d(id INTEGER PRIMARY KEY, j TEXT)"#,
+        r#"INSERT INTO d VALUES (1, '{"a":1,"b":[10,20,{"c":"x"}],"a":2,"é":{"k q":[]},"n":1.50}'), (2, ' [ 1 , [2, [3]], {"a" : {"b":null}} , -0.5e1 ] '), (3, '{"a":1,"b":[1,2,}'), (4, '{"a":1} x'), (5, '{"a":{"b":{"c":[true,false,null,"t"]}},"big":4294967296.5}'), (6, '{a:1,''b'':[1,2,],/* c */ c:+1,}'), (7, NULL), (8, '12'), (9, '"s"'), (10, ''), (11, '{"\u0061":5,"a\"b":6,"":7}'), (12, '[[[[]]]]'), (13, '{"a":01}'), (14, '{"a" 1}'), (15, '["a" "b"]'), (16, '{"b":tru}')"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT json_extract(j, '$.a') FROM d WHERE id = 1"#,
+            r#"1"#,
+        ),
+        (r#"SELECT j ->> '$.b[1]' FROM d WHERE id = 1"#, r#"20"#),
+        (r#"SELECT json_valid(j) FROM d WHERE id = 1"#, r#"1"#),
+        (r#"SELECT json_valid(j, 2) FROM d WHERE id = 1"#, r#"1"#),
+        (
+            r#"SELECT json_type(j, '$[1]') FROM d WHERE id = 1"#,
+            r#"NULL"#,
+        ),
+        (
+            r#"SELECT json_extract(j, '$.a') FROM d WHERE id = 2"#,
+            r#"NULL"#,
+        ),
+        (r#"SELECT j ->> '$.b[1]' FROM d WHERE id = 2"#, r#"NULL"#),
+        (r#"SELECT json_valid(j) FROM d WHERE id = 2"#, r#"1"#),
+        (r#"SELECT json_valid(j, 2) FROM d WHERE id = 2"#, r#"1"#),
+        (
+            r#"SELECT json_type(j, '$[1]') FROM d WHERE id = 2"#,
+            r#"'array'"#,
+        ),
+        (
+            r#"SELECT json_extract(j, '$.a') FROM d WHERE id = 3"#,
+            r#"error: malformed JSON"#,
+        ),
+        (
+            r#"SELECT j ->> '$.b[1]' FROM d WHERE id = 3"#,
+            r#"error: malformed JSON"#,
+        ),
+        (r#"SELECT json_valid(j) FROM d WHERE id = 3"#, r#"0"#),
+        (r#"SELECT json_valid(j, 2) FROM d WHERE id = 3"#, r#"0"#),
+        (
+            r#"SELECT json_type(j, '$[1]') FROM d WHERE id = 3"#,
+            r#"error: malformed JSON"#,
+        ),
+        (
+            r#"SELECT json_extract(j, '$.a') FROM d WHERE id = 4"#,
+            r#"error: malformed JSON"#,
+        ),
+        (
+            r#"SELECT j ->> '$.b[1]' FROM d WHERE id = 4"#,
+            r#"error: malformed JSON"#,
+        ),
+        (r#"SELECT json_valid(j) FROM d WHERE id = 4"#, r#"0"#),
+        (r#"SELECT json_valid(j, 2) FROM d WHERE id = 4"#, r#"0"#),
+        (
+            r#"SELECT json_type(j, '$[1]') FROM d WHERE id = 4"#,
+            r#"error: malformed JSON"#,
+        ),
+        (
+            r#"SELECT json_extract(j, '$.a') FROM d WHERE id = 5"#,
+            r#"'{"b":{"c":[true,false,null,"t"]}}'"#,
+        ),
+        (r#"SELECT j ->> '$.b[1]' FROM d WHERE id = 5"#, r#"NULL"#),
+        (r#"SELECT json_valid(j) FROM d WHERE id = 5"#, r#"1"#),
+        (r#"SELECT json_valid(j, 2) FROM d WHERE id = 5"#, r#"1"#),
+        (
+            r#"SELECT json_type(j, '$[1]') FROM d WHERE id = 5"#,
+            r#"NULL"#,
+        ),
+        (
+            r#"SELECT json_extract(j, '$.a') FROM d WHERE id = 6"#,
+            r#"1"#,
+        ),
+        (r#"SELECT j ->> '$.b[1]' FROM d WHERE id = 6"#, r#"2"#),
+        (r#"SELECT json_valid(j) FROM d WHERE id = 6"#, r#"0"#),
+        (r#"SELECT json_valid(j, 2) FROM d WHERE id = 6"#, r#"1"#),
+        (
+            r#"SELECT json_type(j, '$[1]') FROM d WHERE id = 6"#,
+            r#"NULL"#,
+        ),
+        (
+            r#"SELECT json_extract(j, '$.a') FROM d WHERE id = 7"#,
+            r#"NULL"#,
+        ),
+        (r#"SELECT j ->> '$.b[1]' FROM d WHERE id = 7"#, r#"NULL"#),
+        (r#"SELECT json_valid(j) FROM d WHERE id = 7"#, r#"NULL"#),
+        (r#"SELECT json_valid(j, 2) FROM d WHERE id = 7"#, r#"NULL"#),
+        (
+            r#"SELECT json_type(j, '$[1]') FROM d WHERE id = 7"#,
+            r#"NULL"#,
+        ),
+        (
+            r#"SELECT json_extract(j, '$.a') FROM d WHERE id = 8"#,
+            r#"NULL"#,
+        ),
+        (r#"SELECT j ->> '$.b[1]' FROM d WHERE id = 8"#, r#"NULL"#),
+        (r#"SELECT json_valid(j) FROM d WHERE id = 8"#, r#"1"#),
+        (r#"SELECT json_valid(j, 2) FROM d WHERE id = 8"#, r#"1"#),
+        (
+            r#"SELECT json_type(j, '$[1]') FROM d WHERE id = 8"#,
+            r#"NULL"#,
+        ),
+        (
+            r#"SELECT json_extract(j, '$.a') FROM d WHERE id = 9"#,
+            r#"NULL"#,
+        ),
+        (r#"SELECT j ->> '$.b[1]' FROM d WHERE id = 9"#, r#"NULL"#),
+        (r#"SELECT json_valid(j) FROM d WHERE id = 9"#, r#"1"#),
+        (r#"SELECT json_valid(j, 2) FROM d WHERE id = 9"#, r#"1"#),
+        (
+            r#"SELECT json_type(j, '$[1]') FROM d WHERE id = 9"#,
+            r#"NULL"#,
+        ),
+        (
+            r#"SELECT json_extract(j, '$.a') FROM d WHERE id = 10"#,
+            r#"error: malformed JSON"#,
+        ),
+        (
+            r#"SELECT j ->> '$.b[1]' FROM d WHERE id = 10"#,
+            r#"error: malformed JSON"#,
+        ),
+        (r#"SELECT json_valid(j) FROM d WHERE id = 10"#, r#"0"#),
+        (r#"SELECT json_valid(j, 2) FROM d WHERE id = 10"#, r#"0"#),
+        (
+            r#"SELECT json_type(j, '$[1]') FROM d WHERE id = 10"#,
+            r#"error: malformed JSON"#,
+        ),
+        (
+            r#"SELECT json_extract(j, '$.a') FROM d WHERE id = 11"#,
+            r#"5"#,
+        ),
+        (r#"SELECT j ->> '$.b[1]' FROM d WHERE id = 11"#, r#"NULL"#),
+        (r#"SELECT json_valid(j) FROM d WHERE id = 11"#, r#"1"#),
+        (r#"SELECT json_valid(j, 2) FROM d WHERE id = 11"#, r#"1"#),
+        (
+            r#"SELECT json_type(j, '$[1]') FROM d WHERE id = 11"#,
+            r#"NULL"#,
+        ),
+        (
+            r#"SELECT json_extract(j, '$.a') FROM d WHERE id = 12"#,
+            r#"NULL"#,
+        ),
+        (r#"SELECT j ->> '$.b[1]' FROM d WHERE id = 12"#, r#"NULL"#),
+        (r#"SELECT json_valid(j) FROM d WHERE id = 12"#, r#"1"#),
+        (r#"SELECT json_valid(j, 2) FROM d WHERE id = 12"#, r#"1"#),
+        (
+            r#"SELECT json_type(j, '$[1]') FROM d WHERE id = 12"#,
+            r#"NULL"#,
+        ),
+        (
+            r#"SELECT json_extract(j, '$.a') FROM d WHERE id = 13"#,
+            r#"error: malformed JSON"#,
+        ),
+        (
+            r#"SELECT j ->> '$.b[1]' FROM d WHERE id = 13"#,
+            r#"error: malformed JSON"#,
+        ),
+        (r#"SELECT json_valid(j) FROM d WHERE id = 13"#, r#"0"#),
+        (r#"SELECT json_valid(j, 2) FROM d WHERE id = 13"#, r#"0"#),
+        (
+            r#"SELECT json_type(j, '$[1]') FROM d WHERE id = 13"#,
+            r#"error: malformed JSON"#,
+        ),
+        (
+            r#"SELECT json_extract(j, '$.a') FROM d WHERE id = 14"#,
+            r#"error: malformed JSON"#,
+        ),
+        (
+            r#"SELECT j ->> '$.b[1]' FROM d WHERE id = 14"#,
+            r#"error: malformed JSON"#,
+        ),
+        (r#"SELECT json_valid(j) FROM d WHERE id = 14"#, r#"0"#),
+        (r#"SELECT json_valid(j, 2) FROM d WHERE id = 14"#, r#"0"#),
+        (
+            r#"SELECT json_type(j, '$[1]') FROM d WHERE id = 14"#,
+            r#"error: malformed JSON"#,
+        ),
+        (
+            r#"SELECT json_extract(j, '$.a') FROM d WHERE id = 15"#,
+            r#"error: malformed JSON"#,
+        ),
+        (
+            r#"SELECT j ->> '$.b[1]' FROM d WHERE id = 15"#,
+            r#"error: malformed JSON"#,
+        ),
+        (r#"SELECT json_valid(j) FROM d WHERE id = 15"#, r#"0"#),
+        (r#"SELECT json_valid(j, 2) FROM d WHERE id = 15"#, r#"0"#),
+        (
+            r#"SELECT json_type(j, '$[1]') FROM d WHERE id = 15"#,
+            r#"error: malformed JSON"#,
+        ),
+        (
+            r#"SELECT json_extract(j, '$.a') FROM d WHERE id = 16"#,
+            r#"error: malformed JSON"#,
+        ),
+        (
+            r#"SELECT j ->> '$.b[1]' FROM d WHERE id = 16"#,
+            r#"error: malformed JSON"#,
+        ),
+        (r#"SELECT json_valid(j) FROM d WHERE id = 16"#, r#"0"#),
+        (r#"SELECT json_valid(j, 2) FROM d WHERE id = 16"#, r#"0"#),
+        (
+            r#"SELECT json_type(j, '$[1]') FROM d WHERE id = 16"#,
+            r#"error: malformed JSON"#,
+        ),
+        (
+            r#"SELECT id, json_extract(j, '$'), typeof(j ->> '$'), json_type(j, '$'), json_array_length(j, '$') FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 12) ORDER BY id"#,
+            r#"1,'{"a":1,"b":[10,20,{"c":"x"}],"a":2,"é":{"k q":[]},"n":1.50}','text','object',0; 2,'[1,[2,[3]],{"a":{"b":null}},-0.5e1]','text','array',4; 5,'{"a":{"b":{"c":[true,false,null,"t"]}},"big":4294967296.5}','text','object',0; 6,'{"a":1,"b":[1,2],"c":1}','text','object',0; 7,NULL,'null',NULL,NULL; 8,12,'integer','integer',0; 9,'s','text','text',0; 12,'[[[[]]]]','text','array',1"#,
+        ),
+        (
+            r#"SELECT id, j -> '$', json_extract(j, '$', '$.a') FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 11, 12) AND id <> 11 ORDER BY id"#,
+            r#"1,'{"a":1,"b":[10,20,{"c":"x"}],"a":2,"é":{"k q":[]},"n":1.50}','[{"a":1,"b":[10,20,{"c":"x"}],"a":2,"é":{"k q":[]},"n":1.50},1]'; 2,'[1,[2,[3]],{"a":{"b":null}},-0.5e1]','[[1,[2,[3]],{"a":{"b":null}},-0.5e1],null]'; 5,'{"a":{"b":{"c":[true,false,null,"t"]}},"big":4294967296.5}','[{"a":{"b":{"c":[true,false,null,"t"]}},"big":4294967296.5},{"b":{"c":[true,false,null,"t"]}}]'; 6,'{"a":1,"b":[1,2],"c":1}','[{"a":1,"b":[1,2],"c":1},1]'; 7,NULL,NULL; 8,'12','[12,null]'; 9,'"s"','["s",null]'; 12,'[[[[]]]]','[[[[[]]]],null]'"#,
+        ),
+        (
+            r#"SELECT id, json_extract(j, '$.a'), typeof(j ->> '$.a'), json_type(j, '$.a'), json_array_length(j, '$.a') FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 11, 12) ORDER BY id"#,
+            r#"1,1,'integer','integer',0; 2,NULL,'null',NULL,NULL; 5,'{"b":{"c":[true,false,null,"t"]}}','text','object',0; 6,1,'integer','integer',0; 7,NULL,'null',NULL,NULL; 8,NULL,'null',NULL,NULL; 9,NULL,'null',NULL,NULL; 11,5,'integer','integer',0; 12,NULL,'null',NULL,NULL"#,
+        ),
+        (
+            r#"SELECT id, j -> '$.a', json_extract(j, '$.a', '$.a') FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 11, 12) AND id <> 11 ORDER BY id"#,
+            r#"1,'1','[1,1]'; 2,NULL,'[null,null]'; 5,'{"b":{"c":[true,false,null,"t"]}}','[{"b":{"c":[true,false,null,"t"]}},{"b":{"c":[true,false,null,"t"]}}]'; 6,'1','[1,1]'; 7,NULL,NULL; 8,NULL,'[null,null]'; 9,NULL,'[null,null]'; 12,NULL,'[null,null]'"#,
+        ),
+        (
+            r#"SELECT id, json_extract(j, '$.b'), typeof(j ->> '$.b'), json_type(j, '$.b'), json_array_length(j, '$.b') FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 11, 12) ORDER BY id"#,
+            r#"1,'[10,20,{"c":"x"}]','text','array',3; 2,NULL,'null',NULL,NULL; 5,NULL,'null',NULL,NULL; 6,'[1,2]','text','array',2; 7,NULL,'null',NULL,NULL; 8,NULL,'null',NULL,NULL; 9,NULL,'null',NULL,NULL; 11,NULL,'null',NULL,NULL; 12,NULL,'null',NULL,NULL"#,
+        ),
+        (
+            r#"SELECT id, j -> '$.b', json_extract(j, '$.b', '$.a') FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 11, 12) AND id <> 11 ORDER BY id"#,
+            r#"1,'[10,20,{"c":"x"}]','[[10,20,{"c":"x"}],1]'; 2,NULL,'[null,null]'; 5,NULL,'[null,{"b":{"c":[true,false,null,"t"]}}]'; 6,'[1,2]','[[1,2],1]'; 7,NULL,NULL; 8,NULL,'[null,null]'; 9,NULL,'[null,null]'; 12,NULL,'[null,null]'"#,
+        ),
+        (
+            r#"SELECT id, json_extract(j, '$.b[2].c'), typeof(j ->> '$.b[2].c'), json_type(j, '$.b[2].c'), json_array_length(j, '$.b[2].c') FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 11, 12) ORDER BY id"#,
+            r#"1,'x','text','text',0; 2,NULL,'null',NULL,NULL; 5,NULL,'null',NULL,NULL; 6,NULL,'null',NULL,NULL; 7,NULL,'null',NULL,NULL; 8,NULL,'null',NULL,NULL; 9,NULL,'null',NULL,NULL; 11,NULL,'null',NULL,NULL; 12,NULL,'null',NULL,NULL"#,
+        ),
+        (
+            r#"SELECT id, j -> '$.b[2].c', json_extract(j, '$.b[2].c', '$.a') FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 11, 12) AND id <> 11 ORDER BY id"#,
+            r#"1,'"x"','["x",1]'; 2,NULL,'[null,null]'; 5,NULL,'[null,{"b":{"c":[true,false,null,"t"]}}]'; 6,NULL,'[null,1]'; 7,NULL,NULL; 8,NULL,'[null,null]'; 9,NULL,'[null,null]'; 12,NULL,'[null,null]'"#,
+        ),
+        (
+            r#"SELECT id, json_extract(j, '$.b[1]'), typeof(j ->> '$.b[1]'), json_type(j, '$.b[1]'), json_array_length(j, '$.b[1]') FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 11, 12) ORDER BY id"#,
+            r#"1,20,'integer','integer',0; 2,NULL,'null',NULL,NULL; 5,NULL,'null',NULL,NULL; 6,2,'integer','integer',0; 7,NULL,'null',NULL,NULL; 8,NULL,'null',NULL,NULL; 9,NULL,'null',NULL,NULL; 11,NULL,'null',NULL,NULL; 12,NULL,'null',NULL,NULL"#,
+        ),
+        (
+            r#"SELECT id, j -> '$.b[1]', json_extract(j, '$.b[1]', '$.a') FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 11, 12) AND id <> 11 ORDER BY id"#,
+            r#"1,'20','[20,1]'; 2,NULL,'[null,null]'; 5,NULL,'[null,{"b":{"c":[true,false,null,"t"]}}]'; 6,'2','[2,1]'; 7,NULL,NULL; 8,NULL,'[null,null]'; 9,NULL,'[null,null]'; 12,NULL,'[null,null]'"#,
+        ),
+        (
+            r#"SELECT id, json_extract(j, '$[1][1][0]'), typeof(j ->> '$[1][1][0]'), json_type(j, '$[1][1][0]'), json_array_length(j, '$[1][1][0]') FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 11, 12) ORDER BY id"#,
+            r#"1,NULL,'null',NULL,NULL; 2,3,'integer','integer',0; 5,NULL,'null',NULL,NULL; 6,NULL,'null',NULL,NULL; 7,NULL,'null',NULL,NULL; 8,NULL,'null',NULL,NULL; 9,NULL,'null',NULL,NULL; 11,NULL,'null',NULL,NULL; 12,NULL,'null',NULL,NULL"#,
+        ),
+        (
+            r#"SELECT id, j -> '$[1][1][0]', json_extract(j, '$[1][1][0]', '$.a') FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 11, 12) AND id <> 11 ORDER BY id"#,
+            r#"1,NULL,'[null,1]'; 2,'3','[3,null]'; 5,NULL,'[null,{"b":{"c":[true,false,null,"t"]}}]'; 6,NULL,'[null,1]'; 7,NULL,NULL; 8,NULL,'[null,null]'; 9,NULL,'[null,null]'; 12,NULL,'[null,null]'"#,
+        ),
+        (
+            r#"SELECT id, json_extract(j, '$[2].a.b'), typeof(j ->> '$[2].a.b'), json_type(j, '$[2].a.b'), json_array_length(j, '$[2].a.b') FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 11, 12) ORDER BY id"#,
+            r#"1,NULL,'null',NULL,NULL; 2,NULL,'null','null',0; 5,NULL,'null',NULL,NULL; 6,NULL,'null',NULL,NULL; 7,NULL,'null',NULL,NULL; 8,NULL,'null',NULL,NULL; 9,NULL,'null',NULL,NULL; 11,NULL,'null',NULL,NULL; 12,NULL,'null',NULL,NULL"#,
+        ),
+        (
+            r#"SELECT id, j -> '$[2].a.b', json_extract(j, '$[2].a.b', '$.a') FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 11, 12) AND id <> 11 ORDER BY id"#,
+            r#"1,NULL,'[null,1]'; 2,'null','[null,null]'; 5,NULL,'[null,{"b":{"c":[true,false,null,"t"]}}]'; 6,NULL,'[null,1]'; 7,NULL,NULL; 8,NULL,'[null,null]'; 9,NULL,'[null,null]'; 12,NULL,'[null,null]'"#,
+        ),
+        (
+            r#"SELECT id, json_extract(j, '$[2].a.b.c'), typeof(j ->> '$[2].a.b.c'), json_type(j, '$[2].a.b.c'), json_array_length(j, '$[2].a.b.c') FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 11, 12) ORDER BY id"#,
+            r#"1,NULL,'null',NULL,NULL; 2,NULL,'null',NULL,NULL; 5,NULL,'null',NULL,NULL; 6,NULL,'null',NULL,NULL; 7,NULL,'null',NULL,NULL; 8,NULL,'null',NULL,NULL; 9,NULL,'null',NULL,NULL; 11,NULL,'null',NULL,NULL; 12,NULL,'null',NULL,NULL"#,
+        ),
+        (
+            r#"SELECT id, j -> '$[2].a.b.c', json_extract(j, '$[2].a.b.c', '$.a') FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 11, 12) AND id <> 11 ORDER BY id"#,
+            r#"1,NULL,'[null,1]'; 2,NULL,'[null,null]'; 5,NULL,'[null,{"b":{"c":[true,false,null,"t"]}}]'; 6,NULL,'[null,1]'; 7,NULL,NULL; 8,NULL,'[null,null]'; 9,NULL,'[null,null]'; 12,NULL,'[null,null]'"#,
+        ),
+        (
+            r#"SELECT id, json_extract(j, '$.a.b.c[3]'), typeof(j ->> '$.a.b.c[3]'), json_type(j, '$.a.b.c[3]'), json_array_length(j, '$.a.b.c[3]') FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 11, 12) ORDER BY id"#,
+            r#"1,NULL,'null',NULL,NULL; 2,NULL,'null',NULL,NULL; 5,'t','text','text',0; 6,NULL,'null',NULL,NULL; 7,NULL,'null',NULL,NULL; 8,NULL,'null',NULL,NULL; 9,NULL,'null',NULL,NULL; 11,NULL,'null',NULL,NULL; 12,NULL,'null',NULL,NULL"#,
+        ),
+        (
+            r#"SELECT id, j -> '$.a.b.c[3]', json_extract(j, '$.a.b.c[3]', '$.a') FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 11, 12) AND id <> 11 ORDER BY id"#,
+            r#"1,NULL,'[null,1]'; 2,NULL,'[null,null]'; 5,'"t"','["t",{"b":{"c":[true,false,null,"t"]}}]'; 6,NULL,'[null,1]'; 7,NULL,NULL; 8,NULL,'[null,null]'; 9,NULL,'[null,null]'; 12,NULL,'[null,null]'"#,
+        ),
+        (
+            r#"SELECT id, json_extract(j, '$.é."k q"'), typeof(j ->> '$.é."k q"'), json_type(j, '$.é."k q"'), json_array_length(j, '$.é."k q"') FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 11, 12) ORDER BY id"#,
+            r#"1,'[]','text','array',0; 2,NULL,'null',NULL,NULL; 5,NULL,'null',NULL,NULL; 6,NULL,'null',NULL,NULL; 7,NULL,'null',NULL,NULL; 8,NULL,'null',NULL,NULL; 9,NULL,'null',NULL,NULL; 11,NULL,'null',NULL,NULL; 12,NULL,'null',NULL,NULL"#,
+        ),
+        (
+            r#"SELECT id, j -> '$.é."k q"', json_extract(j, '$.é."k q"', '$.a') FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 11, 12) AND id <> 11 ORDER BY id"#,
+            r#"1,'[]','[[],1]'; 2,NULL,'[null,null]'; 5,NULL,'[null,{"b":{"c":[true,false,null,"t"]}}]'; 6,NULL,'[null,1]'; 7,NULL,NULL; 8,NULL,'[null,null]'; 9,NULL,'[null,null]'; 12,NULL,'[null,null]'"#,
+        ),
+        (
+            r#"SELECT id, json_extract(j, '$."a\"b"'), typeof(j ->> '$."a\"b"'), json_type(j, '$."a\"b"'), json_array_length(j, '$."a\"b"') FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 11, 12) ORDER BY id"#,
+            r#"1,NULL,'null',NULL,NULL; 2,NULL,'null',NULL,NULL; 5,NULL,'null',NULL,NULL; 6,NULL,'null',NULL,NULL; 7,NULL,'null',NULL,NULL; 8,NULL,'null',NULL,NULL; 9,NULL,'null',NULL,NULL; 11,6,'integer','integer',0; 12,NULL,'null',NULL,NULL"#,
+        ),
+        (
+            r#"SELECT id, j -> '$."a\"b"', json_extract(j, '$."a\"b"', '$.a') FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 11, 12) AND id <> 11 ORDER BY id"#,
+            r#"1,NULL,'[null,1]'; 2,NULL,'[null,null]'; 5,NULL,'[null,{"b":{"c":[true,false,null,"t"]}}]'; 6,NULL,'[null,1]'; 7,NULL,NULL; 8,NULL,'[null,null]'; 9,NULL,'[null,null]'; 12,NULL,'[null,null]'"#,
+        ),
+        (
+            r#"SELECT id, json_extract(j, '$.""'), typeof(j ->> '$.""'), json_type(j, '$.""'), json_array_length(j, '$.""') FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 11, 12) ORDER BY id"#,
+            r#"1,NULL,'null',NULL,NULL; 2,NULL,'null',NULL,NULL; 5,NULL,'null',NULL,NULL; 6,NULL,'null',NULL,NULL; 7,NULL,'null',NULL,NULL; 8,NULL,'null',NULL,NULL; 9,NULL,'null',NULL,NULL; 11,7,'integer','integer',0; 12,NULL,'null',NULL,NULL"#,
+        ),
+        (
+            r#"SELECT id, j -> '$.""', json_extract(j, '$.""', '$.a') FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 11, 12) AND id <> 11 ORDER BY id"#,
+            r#"1,NULL,'[null,1]'; 2,NULL,'[null,null]'; 5,NULL,'[null,{"b":{"c":[true,false,null,"t"]}}]'; 6,NULL,'[null,1]'; 7,NULL,NULL; 8,NULL,'[null,null]'; 9,NULL,'[null,null]'; 12,NULL,'[null,null]'"#,
+        ),
+        (
+            r#"SELECT id, json_extract(j, '$[#-1]'), typeof(j ->> '$[#-1]'), json_type(j, '$[#-1]'), json_array_length(j, '$[#-1]') FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 11, 12) ORDER BY id"#,
+            r#"1,NULL,'null',NULL,NULL; 2,-5.0,'real','real',0; 5,NULL,'null',NULL,NULL; 6,NULL,'null',NULL,NULL; 7,NULL,'null',NULL,NULL; 8,NULL,'null',NULL,NULL; 9,NULL,'null',NULL,NULL; 11,NULL,'null',NULL,NULL; 12,'[[[]]]','text','array',1"#,
+        ),
+        (
+            r#"SELECT id, j -> '$[#-1]', json_extract(j, '$[#-1]', '$.a') FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 11, 12) AND id <> 11 ORDER BY id"#,
+            r#"1,NULL,'[null,1]'; 2,'-0.5e1','[-0.5e1,null]'; 5,NULL,'[null,{"b":{"c":[true,false,null,"t"]}}]'; 6,NULL,'[null,1]'; 7,NULL,NULL; 8,NULL,'[null,null]'; 9,NULL,'[null,null]'; 12,'[[[]]]','[[[[]]],null]'"#,
+        ),
+        (
+            r#"SELECT id, json_extract(j, '$.b[#-2]'), typeof(j ->> '$.b[#-2]'), json_type(j, '$.b[#-2]'), json_array_length(j, '$.b[#-2]') FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 11, 12) ORDER BY id"#,
+            r#"1,20,'integer','integer',0; 2,NULL,'null',NULL,NULL; 5,NULL,'null',NULL,NULL; 6,1,'integer','integer',0; 7,NULL,'null',NULL,NULL; 8,NULL,'null',NULL,NULL; 9,NULL,'null',NULL,NULL; 11,NULL,'null',NULL,NULL; 12,NULL,'null',NULL,NULL"#,
+        ),
+        (
+            r#"SELECT id, j -> '$.b[#-2]', json_extract(j, '$.b[#-2]', '$.a') FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 11, 12) AND id <> 11 ORDER BY id"#,
+            r#"1,'20','[20,1]'; 2,NULL,'[null,null]'; 5,NULL,'[null,{"b":{"c":[true,false,null,"t"]}}]'; 6,'1','[1,1]'; 7,NULL,NULL; 8,NULL,'[null,null]'; 9,NULL,'[null,null]'; 12,NULL,'[null,null]'"#,
+        ),
+        (
+            r#"SELECT id, json_extract(j, '$[#]'), typeof(j ->> '$[#]'), json_type(j, '$[#]'), json_array_length(j, '$[#]') FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 11, 12) ORDER BY id"#,
+            r#"1,NULL,'null',NULL,NULL; 2,NULL,'null',NULL,NULL; 5,NULL,'null',NULL,NULL; 6,NULL,'null',NULL,NULL; 7,NULL,'null',NULL,NULL; 8,NULL,'null',NULL,NULL; 9,NULL,'null',NULL,NULL; 11,NULL,'null',NULL,NULL; 12,NULL,'null',NULL,NULL"#,
+        ),
+        (
+            r#"SELECT id, j -> '$[#]', json_extract(j, '$[#]', '$.a') FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 11, 12) AND id <> 11 ORDER BY id"#,
+            r#"1,NULL,'[null,1]'; 2,NULL,'[null,null]'; 5,NULL,'[null,{"b":{"c":[true,false,null,"t"]}}]'; 6,NULL,'[null,1]'; 7,NULL,NULL; 8,NULL,'[null,null]'; 9,NULL,'[null,null]'; 12,NULL,'[null,null]'"#,
+        ),
+        (
+            r#"SELECT id, json_extract(j, '$[9]'), typeof(j ->> '$[9]'), json_type(j, '$[9]'), json_array_length(j, '$[9]') FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 11, 12) ORDER BY id"#,
+            r#"1,NULL,'null',NULL,NULL; 2,NULL,'null',NULL,NULL; 5,NULL,'null',NULL,NULL; 6,NULL,'null',NULL,NULL; 7,NULL,'null',NULL,NULL; 8,NULL,'null',NULL,NULL; 9,NULL,'null',NULL,NULL; 11,NULL,'null',NULL,NULL; 12,NULL,'null',NULL,NULL"#,
+        ),
+        (
+            r#"SELECT id, j -> '$[9]', json_extract(j, '$[9]', '$.a') FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 11, 12) AND id <> 11 ORDER BY id"#,
+            r#"1,NULL,'[null,1]'; 2,NULL,'[null,null]'; 5,NULL,'[null,{"b":{"c":[true,false,null,"t"]}}]'; 6,NULL,'[null,1]'; 7,NULL,NULL; 8,NULL,'[null,null]'; 9,NULL,'[null,null]'; 12,NULL,'[null,null]'"#,
+        ),
+        (
+            r#"SELECT id, json_extract(j, '$.big'), typeof(j ->> '$.big'), json_type(j, '$.big'), json_array_length(j, '$.big') FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 11, 12) ORDER BY id"#,
+            r#"1,NULL,'null',NULL,NULL; 2,NULL,'null',NULL,NULL; 5,4294967296.5,'real','real',0; 6,NULL,'null',NULL,NULL; 7,NULL,'null',NULL,NULL; 8,NULL,'null',NULL,NULL; 9,NULL,'null',NULL,NULL; 11,NULL,'null',NULL,NULL; 12,NULL,'null',NULL,NULL"#,
+        ),
+        (
+            r#"SELECT id, j -> '$.big', json_extract(j, '$.big', '$.a') FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 11, 12) AND id <> 11 ORDER BY id"#,
+            r#"1,NULL,'[null,1]'; 2,NULL,'[null,null]'; 5,'4294967296.5','[4294967296.5,{"b":{"c":[true,false,null,"t"]}}]'; 6,NULL,'[null,1]'; 7,NULL,NULL; 8,NULL,'[null,null]'; 9,NULL,'[null,null]'; 12,NULL,'[null,null]'"#,
+        ),
+        (
+            r#"SELECT id, json_extract(j, '$.n'), typeof(j ->> '$.n'), json_type(j, '$.n'), json_array_length(j, '$.n') FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 11, 12) ORDER BY id"#,
+            r#"1,1.5,'real','real',0; 2,NULL,'null',NULL,NULL; 5,NULL,'null',NULL,NULL; 6,NULL,'null',NULL,NULL; 7,NULL,'null',NULL,NULL; 8,NULL,'null',NULL,NULL; 9,NULL,'null',NULL,NULL; 11,NULL,'null',NULL,NULL; 12,NULL,'null',NULL,NULL"#,
+        ),
+        (
+            r#"SELECT id, j -> '$.n', json_extract(j, '$.n', '$.a') FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 11, 12) AND id <> 11 ORDER BY id"#,
+            r#"1,'1.50','[1.50,1]'; 2,NULL,'[null,null]'; 5,NULL,'[null,{"b":{"c":[true,false,null,"t"]}}]'; 6,NULL,'[null,1]'; 7,NULL,NULL; 8,NULL,'[null,null]'; 9,NULL,'[null,null]'; 12,NULL,'[null,null]'"#,
+        ),
+        (
+            r#"SELECT id, json_extract(j, '$[0][0][0][0]'), typeof(j ->> '$[0][0][0][0]'), json_type(j, '$[0][0][0][0]'), json_array_length(j, '$[0][0][0][0]') FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 11, 12) ORDER BY id"#,
+            r#"1,NULL,'null',NULL,NULL; 2,NULL,'null',NULL,NULL; 5,NULL,'null',NULL,NULL; 6,NULL,'null',NULL,NULL; 7,NULL,'null',NULL,NULL; 8,NULL,'null',NULL,NULL; 9,NULL,'null',NULL,NULL; 11,NULL,'null',NULL,NULL; 12,NULL,'null',NULL,NULL"#,
+        ),
+        (
+            r#"SELECT id, j -> '$[0][0][0][0]', json_extract(j, '$[0][0][0][0]', '$.a') FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 11, 12) AND id <> 11 ORDER BY id"#,
+            r#"1,NULL,'[null,1]'; 2,NULL,'[null,null]'; 5,NULL,'[null,{"b":{"c":[true,false,null,"t"]}}]'; 6,NULL,'[null,1]'; 7,NULL,NULL; 8,NULL,'[null,null]'; 9,NULL,'[null,null]'; 12,NULL,'[null,null]'"#,
+        ),
+        (
+            r#"SELECT json_extract(j, 'a') FROM d WHERE id = 1"#,
+            r#"error: bad JSON path: 'a'"#,
+        ),
+        (
+            r#"SELECT json_extract(j, '$a') FROM d WHERE id = 1"#,
+            r#"error: bad JSON path: '$a'"#,
+        ),
+        (
+            r#"SELECT json_extract(j, '$.') FROM d WHERE id = 1"#,
+            r#"error: bad JSON path: '$.'"#,
+        ),
+        (
+            r#"SELECT json_extract(j, '$[') FROM d WHERE id = 1"#,
+            r#"NULL"#,
+        ),
+        (
+            r#"SELECT json_extract(j, '$[x]') FROM d WHERE id = 1"#,
+            r#"NULL"#,
+        ),
+        (
+            r#"SELECT json_extract(j, '$..a') FROM d WHERE id = 1"#,
+            r#"error: bad JSON path: '$..a'"#,
+        ),
+        (
+            r#"SELECT json_extract(j, '$.a[') FROM d WHERE id = 1"#,
+            r#"NULL"#,
+        ),
+        (
+            r#"SELECT json_extract(j, '$.b[1') FROM d WHERE id = 1"#,
+            r#"error: bad JSON path: '$.b[1'"#,
+        ),
+        (
+            r#"SELECT json_extract(j, '$.b[1]x') FROM d WHERE id = 1"#,
+            r#"error: bad JSON path: '$.b[1]x'"#,
+        ),
+        (
+            r#"SELECT json_extract(j, '$.a.') FROM d WHERE id = 1"#,
+            r#"error: bad JSON path: '$.a.'"#,
+        ),
+        (
+            r#"SELECT json_extract(j, '$.zz[') FROM d WHERE id = 1"#,
+            r#"NULL"#,
+        ),
+        (
+            r#"SELECT json_extract(j, '$[#-]') FROM d WHERE id = 1"#,
+            r#"NULL"#,
+        ),
+        (
+            r#"SELECT json_extract(j, '$.b[#-]') FROM d WHERE id = 1"#,
+            r#"error: bad JSON path: '$.b[#-]'"#,
+        ),
+        (
+            r#"SELECT id, j -> 'a', j ->> 'a' FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 12) ORDER BY id"#,
+            r#"1,'1',1; 2,NULL,NULL; 5,'{"b":{"c":[true,false,null,"t"]}}','{"b":{"c":[true,false,null,"t"]}}'; 6,'1',1; 7,NULL,NULL; 8,NULL,NULL; 9,NULL,NULL; 12,NULL,NULL"#,
+        ),
+        (
+            r#"SELECT id, j -> 'b', j ->> 'b' FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 12) ORDER BY id"#,
+            r#"1,'[10,20,{"c":"x"}]','[10,20,{"c":"x"}]'; 2,NULL,NULL; 5,NULL,NULL; 6,'[1,2]','[1,2]'; 7,NULL,NULL; 8,NULL,NULL; 9,NULL,NULL; 12,NULL,NULL"#,
+        ),
+        (
+            r#"SELECT id, j -> 'k q', j ->> 'k q' FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 12) ORDER BY id"#,
+            r#"1,NULL,NULL; 2,NULL,NULL; 5,NULL,NULL; 6,NULL,NULL; 7,NULL,NULL; 8,NULL,NULL; 9,NULL,NULL; 12,NULL,NULL"#,
+        ),
+        (
+            r#"SELECT id, j -> 1, j ->> 1 FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 12) ORDER BY id"#,
+            r#"1,NULL,NULL; 2,'[2,[3]]','[2,[3]]'; 5,NULL,NULL; 6,NULL,NULL; 7,NULL,NULL; 8,NULL,NULL; 9,NULL,NULL; 12,NULL,NULL"#,
+        ),
+        (
+            r#"SELECT id, j -> 0, j ->> 0 FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 12) ORDER BY id"#,
+            r#"1,NULL,NULL; 2,'1',1; 5,NULL,NULL; 6,NULL,NULL; 7,NULL,NULL; 8,NULL,NULL; 9,NULL,NULL; 12,'[[[]]]','[[[]]]'"#,
+        ),
+        (
+            r#"SELECT id, j -> -1, j ->> -1 FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 12) ORDER BY id"#,
+            r#"1,NULL,NULL; 2,'-0.5e1',-5.0; 5,NULL,NULL; 6,NULL,NULL; 7,NULL,NULL; 8,NULL,NULL; 9,NULL,NULL; 12,'[[[]]]','[[[]]]'"#,
+        ),
+        (
+            r#"SELECT id, j -> '[1]', j ->> '[1]' FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 12) ORDER BY id"#,
+            r#"1,NULL,NULL; 2,'[2,[3]]','[2,[3]]'; 5,NULL,NULL; 6,NULL,NULL; 7,NULL,NULL; 8,NULL,NULL; 9,NULL,NULL; 12,NULL,NULL"#,
+        ),
+        (
+            r#"SELECT id, j -> '$.b[0]', j ->> '$.b[0]' FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 12) ORDER BY id"#,
+            r#"1,'10',10; 2,NULL,NULL; 5,NULL,NULL; 6,'1',1; 7,NULL,NULL; 8,NULL,NULL; 9,NULL,NULL; 12,NULL,NULL"#,
+        ),
+        (
+            r#"SELECT id, j -> 1.5, j ->> 1.5 FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 12) ORDER BY id"#,
+            r#"1,NULL,NULL; 2,NULL,NULL; 5,NULL,NULL; 6,NULL,NULL; 7,NULL,NULL; 8,NULL,NULL; 9,NULL,NULL; 12,NULL,NULL"#,
+        ),
+        (
+            r#"SELECT id, j -> '$x', j ->> '$x' FROM d WHERE id IN (1, 2, 5, 6, 7, 8, 9, 12) ORDER BY id"#,
+            r#"error: bad JSON path: '$x'"#,
+        ),
+        (
+            r#"SELECT json_extract(j, NULL) FROM d WHERE id = 3"#,
+            r#"error: malformed JSON"#,
+        ),
+        (
+            r#"SELECT json_extract(j, NULL) FROM d WHERE id = 1"#,
+            r#"NULL"#,
+        ),
+        (
+            r#"SELECT substr('héllo', 2), substr('héllo', 2, 2), substr('héllo', -3, 2), substr('héllo', NULL), substr('héllo', 1, NULL), substr(NULL, 1), substring(12345, 2, 3)"#,
+            r#"'éllo','él','ll',NULL,NULL,NULL,'234'"#,
+        ),
+        (
+            r#"SELECT instr('hello', 'l'), instr('hello', 'z'), instr('hello', ''), instr('aab', 'ab'), instr('héé', 'é'), instr(x'0102', x'02'), instr(12345, 34), instr(NULL, 'a'), instr('a', NULL), instr('aaab', 'aab'), instr('abcabd', 'abd')"#,
+            r#"3,0,1,2,2,2,3,NULL,NULL,2,4"#,
+        ),
+        (
+            r#"SELECT id, instr(j, '"b"'), substr(j, 2, 3), replace(j, 'a', 'zz') FROM d WHERE id < 7 ORDER BY id"#,
+            r#"1,8,'"a"','{"zz":1,"b":[10,20,{"c":"x"}],"zz":2,"é":{"k q":[]},"n":1.50}'; 2,26,'[ 1',' [ 1 , [2, [3]], {"zz" : {"b":null}} , -0.5e1 ] '; 3,8,'"a"','{"zz":1,"b":[1,2,}'; 4,0,'"a"','{"zz":1} x'; 5,7,'"a"','{"zz":{"b":{"c":[true,fzzlse,null,"t"]}},"big":4294967296.5}'; 6,0,'a:1','{zz:1,'b':[1,2,],/* c */ c:+1,}'"#,
+        ),
+        (
+            r#"SELECT id FROM d WHERE json_valid(j) AND json_extract(j, '$.a') = 1 ORDER BY id"#,
+            r#"1"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
 /// Steps charged by `sql` on a database of 2,000 users and 6,000 posts.
 fn steps_for(sql: &str) -> u64 {
     let meter = Arc::new(BudgetMeter::new(ResourceLimits::default()));

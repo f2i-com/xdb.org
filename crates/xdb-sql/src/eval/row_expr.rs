@@ -18,7 +18,8 @@ use super::{
 };
 use crate::errors::SqlResult;
 use crate::functions::{
-    common_scalar, like_values, returns_json_argument, CompareInfo, LikePattern, ScalarFn,
+    common_scalar, like_values, returns_json_argument, CompareInfo, FunctionContext, LikePattern,
+    ScalarFn,
     GLOB_INFO, LIKE_CASE_SENSITIVE_INFO, LIKE_INFO,
 };
 
@@ -477,9 +478,29 @@ impl<'env> Call<'_, 'env> {
     }
 
     fn eval(&self, scopes: &[EvalScope<'_>], env: &EvalEnv<'env>) -> SqlResult<(SqlValue, bool)> {
-        if let [arg] = self.args.as_slice() {
-            let (v, is_json) = arg.eval(scopes, env)?;
-            return self.call(std::slice::from_ref(&*v), u64::from(is_json), env);
+        let context = |json_mask| {
+            env.fn_ctx
+                .with_collation_and_json_flags(self.collation, json_mask, None)
+        };
+        match (self.function, self.args.as_slice()) {
+            (Some(ScalarFn::Two(f)), [a, b]) => {
+                let (a, b) = (a.value(scopes, env)?, b.value(scopes, env)?);
+                return Ok((f(&a, &b, &context(0))?, false));
+            }
+            (Some(ScalarFn::TwoToJson(f)), [a, b]) => {
+                let (a, b) = (a.value(scopes, env)?, b.value(scopes, env)?);
+                return f(&a, &b, &context(0));
+            }
+            (Some(ScalarFn::Three(f)), [a, b, c]) => {
+                let (a, b) = (a.value(scopes, env)?, b.value(scopes, env)?);
+                let c = c.value(scopes, env)?;
+                return Ok((f(&a, &b, &c, &context(0))?, false));
+            }
+            (_, [arg]) => {
+                let (v, is_json) = arg.eval(scopes, env)?;
+                return self.call(std::slice::from_ref(&*v), context(u64::from(is_json)), env);
+            }
+            _ => {}
         }
         let mut values = self.values.borrow_mut();
         let mut json_mask = 0;
@@ -490,21 +511,20 @@ impl<'env> Call<'_, 'env> {
                 json_mask |= u64::from(is_json) << i;
             }
         }
-        self.call(&values, json_mask, env)
+        self.call(&values, context(json_mask), env)
     }
 
     fn call(
         &self,
         args: &[SqlValue],
-        json_mask: u64,
+        ctx: FunctionContext<'_>,
         env: &EvalEnv<'env>,
     ) -> SqlResult<(SqlValue, bool)> {
-        let ctx = env
-            .fn_ctx
-            .with_collation_and_json_flags(self.collation, json_mask, None);
         match self.function {
-            Some(f) => Ok((f(args, &ctx)?, returns_json_argument(&self.name, args, &ctx))),
-            None => env.options.functions.call_scalar(&self.name, args, &ctx),
+            Some(ScalarFn::Any(f)) => {
+                Ok((f(args, &ctx)?, returns_json_argument(&self.name, args, &ctx)))
+            }
+            _ => env.options.functions.call_scalar(&self.name, args, &ctx),
         }
     }
 }

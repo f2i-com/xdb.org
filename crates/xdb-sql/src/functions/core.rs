@@ -4,6 +4,7 @@ use xdb_core::value::utf::utf8_to_utf16_bytes;
 use xdb_core::value::{int_value, is_sql_xdigit, mem_compare, real_value, SqlValue};
 
 use crate::errors::{SqlError, SqlResult};
+use crate::functions::json::json_extract_one;
 use crate::functions::like::{like_invoke, GLOB_INFO, LIKE_INFO};
 use crate::functions::printf::{sql_printf, str_appendf};
 use crate::functions::FunctionContext;
@@ -52,24 +53,35 @@ fn wrong_arity(name: &str) -> SqlError {
     SqlError::runtime(format!("wrong number of arguments to function {name}()"))
 }
 
-pub(crate) type ScalarFn = fn(&[SqlValue], &FunctionContext<'_>) -> SqlResult<SqlValue>;
+/// A function to call directly. Those that take references need no copies of their arguments.
+#[derive(Clone, Copy)]
+pub(crate) enum ScalarFn {
+    Any(fn(&[SqlValue], &FunctionContext<'_>) -> SqlResult<SqlValue>),
+    Two(fn(&SqlValue, &SqlValue, &FunctionContext<'_>) -> SqlResult<SqlValue>),
+    Three(fn(&SqlValue, &SqlValue, &SqlValue, &FunctionContext<'_>) -> SqlResult<SqlValue>),
+    /// The second result tells if the first is JSON.
+    TwoToJson(fn(&SqlValue, &SqlValue, &FunctionContext<'_>) -> SqlResult<(SqlValue, bool)>),
+}
 
 /// The functions queries most often call for every row, so that they need not be found by name each
 /// time. `None` for all others, which [`call_core_scalar`] and its like know.
 pub(crate) fn common_scalar(lower_name: &str, arity: usize) -> Option<ScalarFn> {
+    use ScalarFn::{Any, Three, Two, TwoToJson};
     Some(match (lower_name, arity) {
-        ("abs", 1) => |a, _| abs_fn(&a[0]),
-        ("instr", 2) => |a, ctx| instr_fn(&a[0], &a[1], ctx),
-        ("length", 1) => |a, _| Ok(length_fn(&a[0])),
-        ("lower", 1) => |a, ctx| ascii_case_fn(&a[0], false, ctx),
-        ("max", 2..) => |a, ctx| Ok(minmax_scalar(a, ctx, true)),
-        ("min", 2..) => |a, ctx| Ok(minmax_scalar(a, ctx, false)),
-        ("nullif", 2) => |a, ctx| Ok(nullif_fn(&a[0], &a[1], ctx)),
-        ("replace", 3) => |a, ctx| replace_fn(&a[0], &a[1], &a[2], ctx),
-        ("substr" | "substring", 2 | 3) => substr_fn,
-        ("trim", 1 | 2) => |a, ctx| trim_fn(a, true, true, ctx),
-        ("typeof", 1) => |a, _| Ok(typeof_fn(&a[0])),
-        ("upper", 1) => |a, ctx| ascii_case_fn(&a[0], true, ctx),
+        ("abs", 1) => Any(|a, _| abs_fn(&a[0])),
+        ("instr", 2) => Two(instr_fn),
+        ("json_extract", 2) => TwoToJson(json_extract_one),
+        ("length", 1) => Any(|a, _| Ok(length_fn(&a[0]))),
+        ("lower", 1) => Any(|a, ctx| ascii_case_fn(&a[0], false, ctx)),
+        ("max", 2..) => Any(|a, ctx| Ok(minmax_scalar(a, ctx, true))),
+        ("min", 2..) => Any(|a, ctx| Ok(minmax_scalar(a, ctx, false))),
+        ("nullif", 2) => Any(|a, ctx| Ok(nullif_fn(&a[0], &a[1], ctx))),
+        ("replace", 3) => Three(replace_fn),
+        ("substr" | "substring", 2) => Two(|v, from, ctx| substr_fn(v, from, None, ctx)),
+        ("substr" | "substring", 3) => Three(|v, from, n, ctx| substr_fn(v, from, Some(n), ctx)),
+        ("trim", 1 | 2) => Any(|a, ctx| trim_fn(a, true, true, ctx)),
+        ("typeof", 1) => Any(|a, _| Ok(typeof_fn(&a[0]))),
+        ("upper", 1) => Any(|a, ctx| ascii_case_fn(&a[0], true, ctx)),
         _ => return None,
     })
 }
@@ -254,7 +266,7 @@ pub fn call_core_scalar(
             if args.len() < 2 || args.len() > 3 {
                 return Err(wrong_arity(lower_name));
             }
-            substr_fn(args, ctx)?
+            substr_fn(&args[0], &args[1], args.get(2), ctx)?
         }
         "instr" => {
             if args.len() != 2 {
@@ -764,23 +776,24 @@ fn ascii_case_fn(v: &SqlValue, to_upper: bool, ctx: &FunctionContext<'_>) -> Sql
 
 /// SQLite `substrFunc` (`func.c:236`): 1-based indexing, negative start counts from end,
 /// negative length takes characters preceding start. BLOB operates on bytes, TEXT on UTF-8 chars.
-fn substr_fn(args: &[SqlValue], ctx: &FunctionContext<'_>) -> SqlResult<SqlValue> {
-    if args[0].is_null() || args[1].is_null() || (args.len() == 3 && args[2].is_null()) {
+fn substr_fn(
+    value: &SqlValue,
+    start: &SqlValue,
+    count: Option<&SqlValue>,
+    ctx: &FunctionContext<'_>,
+) -> SqlResult<SqlValue> {
+    if value.is_null() || start.is_null() || count.is_some_and(SqlValue::is_null) {
         return Ok(SqlValue::Null);
     }
-    let mut p1 = int_value(&args[1]);
-    let mut p2: i64 = if args.len() == 3 {
-        int_value(&args[2])
-    } else {
-        i64::MAX
-    };
+    let mut p1 = int_value(start);
+    let mut p2 = count.map_or(i64::MAX, int_value);
     let mut neg_p2 = false;
     if p2 < 0 {
         neg_p2 = true;
         p2 = p2.saturating_neg();
     }
 
-    if let SqlValue::Blob(bytes) = &args[0] {
+    if let SqlValue::Blob(bytes) = value {
         if bytes.is_empty() {
             return Ok(SqlValue::Null);
         }
@@ -815,7 +828,7 @@ fn substr_fn(args: &[SqlValue], ctx: &FunctionContext<'_>) -> SqlResult<SqlValue
         return Ok(SqlValue::Blob(bytes[start..start + take].into()));
     }
 
-    let Some(bytes) = text_bytes_of(&args[0]) else {
+    let Some(bytes) = text_bytes_of(value) else {
         return Ok(SqlValue::Null);
     };
     // SQLite `substrFunc` (`func.c:372,423,433`) treats TEXT as NUL-terminated for
@@ -908,6 +921,12 @@ fn instr_fn(hay: &SqlValue, needle: &SqlValue, ctx: &FunctionContext<'_>) -> Sql
         return Ok(SqlValue::Int(0));
     }
 
+    // Most often there is no match at all, or none that starts before the first byte is found.
+    ctx.charge_steps(1 + (h.len() / 256) as u64)?;
+    let Some(first) = h.iter().position(|b| *b == n[0]) else {
+        return Ok(SqlValue::Int(0));
+    };
+
     // Build KMP prefix table in O(M) with metering so `instr` is strictly linear-time.
     let mut mem = crate::utf8::MemoryGuard::new(ctx.meter);
     mem.reserve((n.len().saturating_mul(std::mem::size_of::<usize>())) as u64)?;
@@ -931,7 +950,7 @@ fn instr_fn(hay: &SqlValue, needle: &SqlValue, ctx: &FunctionContext<'_>) -> Sql
     }
 
     // Search haystack in O(N).
-    let mut i = 0usize;
+    let mut i = first;
     let mut j = 0usize;
     let mut found_byte: Option<usize> = None;
     while i < h.len() {
