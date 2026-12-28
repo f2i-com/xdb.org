@@ -13000,3 +13000,133 @@ fn indexes_with_many_rows_for_each_key_match_sqlite() {
     ];
     check(&setup, &cases, None);
 }
+
+/// The first rows by a column with many equal values, and then by the rowid.
+#[test]
+fn top_rows_with_ties_by_rowid_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b TEXT, c INT)"#,
+        r#"CREATE INDEX t_b ON t(b)"#,
+        r#"CREATE INDEX t_c ON t(c DESC)"#,
+        r#"INSERT INTO t WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400) SELECT (i * 263) % 401 - 20, CASE WHEN i % 9 THEN i * 31 % 7 END, CASE WHEN i % 11 THEN char(65 + i * 17 % 6) END, i * 13 % 5 FROM n"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT id, a FROM t ORDER BY a, id LIMIT 9"#,
+            r#"-15,NULL; -9,NULL; 2,NULL; 13,NULL; 24,NULL; 30,NULL; 41,NULL; 52,NULL; 63,NULL"#,
+        ),
+        (
+            r#"SELECT id, a FROM t ORDER BY a DESC, id LIMIT 7 OFFSET 60"#,
+            r#"68,5; 85,5; 86,5; 103,5; 104,5; 121,5; 122,5"#,
+        ),
+        (
+            r#"SELECT id, a FROM t ORDER BY a, id ASC LIMIT 9"#,
+            r#"-15,NULL; -9,NULL; 2,NULL; 13,NULL; 24,NULL; 30,NULL; 41,NULL; 52,NULL; 63,NULL"#,
+        ),
+        (
+            r#"SELECT id, a FROM t ORDER BY a DESC, id ASC LIMIT 7 OFFSET 60"#,
+            r#"68,5; 85,5; 86,5; 103,5; 104,5; 121,5; 122,5"#,
+        ),
+        (
+            r#"SELECT id, a FROM t ORDER BY a, rowid LIMIT 9"#,
+            r#"-15,NULL; -9,NULL; 2,NULL; 13,NULL; 24,NULL; 30,NULL; 41,NULL; 52,NULL; 63,NULL"#,
+        ),
+        (
+            r#"SELECT id, a FROM t ORDER BY a DESC, rowid LIMIT 7 OFFSET 60"#,
+            r#"68,5; 85,5; 86,5; 103,5; 104,5; 121,5; 122,5"#,
+        ),
+        (
+            r#"SELECT id, a FROM t ORDER BY a, id DESC LIMIT 9"#,
+            r#"375,NULL; 364,NULL; 353,NULL; 347,NULL; 342,NULL; 336,NULL; 325,NULL; 314,NULL; 308,NULL"#,
+        ),
+        (
+            r#"SELECT id, a FROM t ORDER BY a DESC, id DESC LIMIT 7 OFFSET 60"#,
+            r#"305,5; 304,5; 287,5; 285,5; 268,5; 267,5; 250,5"#,
+        ),
+        (
+            r#"SELECT id, a FROM t ORDER BY a, id, b LIMIT 9"#,
+            r#"-15,NULL; -9,NULL; 2,NULL; 13,NULL; 24,NULL; 30,NULL; 41,NULL; 52,NULL; 63,NULL"#,
+        ),
+        (
+            r#"SELECT id, a FROM t ORDER BY a DESC, id, b LIMIT 7 OFFSET 60"#,
+            r#"68,5; 85,5; 86,5; 103,5; 104,5; 121,5; 122,5"#,
+        ),
+        (
+            r#"SELECT id, a FROM t ORDER BY a, c, id LIMIT 9"#,
+            r#"-9,NULL; 2,NULL; 13,NULL; 24,NULL; 186,NULL; 197,NULL; 208,NULL; 219,NULL; 69,NULL"#,
+        ),
+        (
+            r#"SELECT id, a FROM t ORDER BY a DESC, c, id LIMIT 7 OFFSET 60"#,
+            r#"196,5; 214,5; 232,5; 250,5; 268,5; 304,5; 322,5"#,
+        ),
+        (
+            r#"SELECT id, a FROM t ORDER BY a, id COLLATE NOCASE LIMIT 9"#,
+            r#"-15,NULL; -9,NULL; 2,NULL; 13,NULL; 24,NULL; 30,NULL; 41,NULL; 52,NULL; 63,NULL"#,
+        ),
+        (
+            r#"SELECT id, a FROM t ORDER BY a DESC, id COLLATE NOCASE LIMIT 7 OFFSET 60"#,
+            r#"68,5; 85,5; 86,5; 103,5; 104,5; 121,5; 122,5"#,
+        ),
+        (
+            r#"SELECT id, b FROM t ORDER BY b, id LIMIT 9"#,
+            r#"-19,NULL; -18,NULL; 9,NULL; 10,NULL; 11,NULL; 38,NULL; 39,NULL; 66,NULL; 67,NULL"#,
+        ),
+        (
+            r#"SELECT id, b FROM t ORDER BY b DESC, id LIMIT 7 OFFSET 60"#,
+            r#"380,'F'; -14,'E'; -7,'E'; -3,'E'; 1,'E'; 8,'E'; 12,'E'"#,
+        ),
+        (
+            r#"SELECT id, b FROM t ORDER BY b, _rowid_ LIMIT 9"#,
+            r#"-19,NULL; -18,NULL; 9,NULL; 10,NULL; 11,NULL; 38,NULL; 39,NULL; 66,NULL; 67,NULL"#,
+        ),
+        (
+            r#"SELECT id, b FROM t ORDER BY b DESC, _rowid_ LIMIT 7 OFFSET 60"#,
+            r#"380,'F'; -14,'E'; -7,'E'; -3,'E'; 1,'E'; 8,'E'; 12,'E'"#,
+        ),
+        (
+            r#"SELECT id, b FROM t ORDER BY b, id DESC LIMIT 9"#,
+            r#"354,NULL; 353,NULL; 326,NULL; 325,NULL; 324,NULL; 297,NULL; 296,NULL; 269,NULL; 268,NULL"#,
+        ),
+        (
+            r#"SELECT id, b FROM t ORDER BY b DESC, id DESC LIMIT 7 OFFSET 60"#,
+            r#"-17,'F'; 376,'E'; 372,'E'; 361,'E'; 357,'E'; 350,'E'; 346,'E'"#,
+        ),
+        (
+            r#"SELECT id, c FROM t ORDER BY c, id LIMIT 9"#,
+            r#"-16,0; -9,0; -5,0; 2,0; 6,0; 9,0; 13,0; 20,0; 24,0"#,
+        ),
+        (
+            r#"SELECT id, c FROM t ORDER BY c DESC, id LIMIT 7 OFFSET 60"#,
+            r#"285,4; 289,4; 296,4; 300,4; 303,4; 307,4; 314,4"#,
+        ),
+        (
+            r#"SELECT id, c FROM t ORDER BY c, id DESC LIMIT 9"#,
+            r#"378,0; 374,0; 367,0; 363,0; 360,0; 356,0; 349,0; 345,0; 338,0"#,
+        ),
+        (
+            r#"SELECT id, c FROM t ORDER BY c DESC, id DESC LIMIT 7 OFFSET 60"#,
+            r#"76,4; 72,4; 65,4; 61,4; 58,4; 54,4; 47,4"#,
+        ),
+        (
+            r#"SELECT id, a FROM t ORDER BY a NULLS LAST, id LIMIT 5 OFFSET 350"#,
+            r#"343,6; 344,6; 361,6; 362,6; 379,6"#,
+        ),
+        (
+            r#"SELECT id, a FROM t ORDER BY a DESC NULLS FIRST, id LIMIT 5 OFFSET 40"#,
+            r#"347,NULL; 353,NULL; 364,NULL; 375,NULL; -4,6"#,
+        ),
+        (
+            r#"SELECT id, b FROM t WHERE c = 2 ORDER BY b, id LIMIT 6 OFFSET 5"#,
+            r#"324,NULL; 353,NULL; 17,'A'; 28,'A'; 50,'A'; 147,'A'"#,
+        ),
+        (
+            r#"SELECT x.id, a FROM t AS x ORDER BY a, x.id LIMIT 6 OFFSET 50"#,
+            r#"19,0; 35,0; 36,0; 37,0; 53,0; 54,0"#,
+        ),
+        (
+            r#"SELECT -id AS id, a FROM t ORDER BY a, id LIMIT 6"#,
+            r#"-375,NULL; -364,NULL; -353,NULL; -347,NULL; -342,NULL; -336,NULL"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}

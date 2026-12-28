@@ -5151,6 +5151,16 @@ impl<'a> QueryExec<'a> {
             }
             return TableScanHint::FullScan;
         };
+        // Rows that are equal by the first term are taken in table order, which a second one may
+        // ask for.
+        let is_rowid = |term: &OrderingTerm| {
+            let order = self.order_by_column(core, std::slice::from_ref(term), tmeta, alias);
+            order.is_some_and(|(order, _)| order.column.is_none() && !order.desc)
+        };
+        let (terms, in_table_order) = match terms {
+            [first, second] if is_rowid(second) => (std::slice::from_ref(first), true),
+            _ => (terms, false),
+        };
         let Some((order, nulls_first)) = self.order_by_column(core, terms, tmeta, alias) else {
             return TableScanHint::FullScan;
         };
@@ -5202,6 +5212,11 @@ impl<'a> QueryExec<'a> {
                     .key_collations
                     .first()
                     .is_some_and(|c| c.eq_ignore_ascii_case(eff_coll_name))
+                {
+                    continue;
+                }
+                if in_table_order
+                    && ordered::ties_reversed(tmeta, &idx.name, &order) != Some(false)
                 {
                     continue;
                 }
