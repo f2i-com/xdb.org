@@ -12443,3 +12443,159 @@ fn joins_with_a_limit_stop_early() {
         "SELECT 1 FROM p JOIN none ON none.id = p.id WHERE json_extract(p.js, '$.k') = 2 LIMIT 1";
     assert!(conn.execute(sql).unwrap().rows.is_empty());
 }
+
+/// A subquery has the same result for rows with the same values, but `1`, `1.0` and `'1'` are not the
+/// same.
+#[test]
+fn subqueries_of_rows_with_the_same_values_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE o(id INTEGER PRIMARY KEY, k, n INT)"#,
+        r#"INSERT INTO o VALUES(1, 1, 2), (2, 1.0, 2), (3, '1', 2), (4, x'31', 2), (5, 1, 2), (6, 1, 3), (7, NULL, 3), (8, NULL, 3), (9, 'a', 3), (10, 'A', 3), (11, 'a', 3), (12, 1.0, 2), (13, '1', 2), (14, x'31', 2), (15, 0.0, 1), (16, 0, 1), (17, 'a', 1), (18, NULL, 1)"#,
+        r#"CREATE TABLE a(id INTEGER PRIMARY KEY, k, v INT, s TEXT COLLATE NOCASE)"#,
+        r#"INSERT INTO a VALUES(1, 1, 1, 'a'), (2, '1', 2, 'b'), (3, x'31', 3, 'A'), (4, 'a', 1, 'b'), (5, 1.0, 2, 'c'), (6, NULL, 2, 'a'), (7, 0, 3, 'c'), (8, 'A', 1, NULL)"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT id, (SELECT typeof(o.k) || count(*) FROM a WHERE a.k = o.k) FROM o ORDER BY id"#,
+            r#"1,'integer2'; 2,'real2'; 3,'text1'; 4,'blob1'; 5,'integer2'; 6,'integer2'; 7,'null0'; 8,'null0'; 9,'text1'; 10,'text1'; 11,'text1'; 12,'real2'; 13,'text1'; 14,'blob1'; 15,'real1'; 16,'integer1'; 17,'text1'; 18,'null0'"#,
+        ),
+        (
+            r#"SELECT id, (SELECT quote(o.k) FROM a WHERE a.v = o.n) FROM o ORDER BY id"#,
+            r#"1,'1'; 2,'1.0'; 3,''1''; 4,'X'31''; 5,'1'; 6,'1'; 7,'NULL'; 8,'NULL'; 9,''a''; 10,''A''; 11,''a''; 12,'1.0'; 13,''1''; 14,'X'31''; 15,'0.0'; 16,'0'; 17,''a''; 18,'NULL'"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(*) FROM a WHERE a.s = o.k), (SELECT max(a.id) FROM a WHERE a.k IS o.k) FROM o ORDER BY id"#,
+            r#"1,0,5; 2,0,5; 3,0,2; 4,0,3; 5,0,5; 6,0,5; 7,0,6; 8,0,6; 9,3,4; 10,3,8; 11,3,4; 12,0,5; 13,0,2; 14,0,3; 15,0,7; 16,0,7; 17,3,4; 18,0,6"#,
+        ),
+        (
+            r#"SELECT id FROM o WHERE EXISTS (SELECT 1 FROM a WHERE a.k = o.k AND a.v < o.n) ORDER BY id"#,
+            r#"1; 2; 5; 6; 9; 10; 11; 12"#,
+        ),
+        (
+            r#"SELECT id, (SELECT v FROM a WHERE a.v <= o.n GROUP BY v ORDER BY count(*) DESC, v LIMIT 1) FROM o ORDER BY id"#,
+            r#"1,1; 2,1; 3,1; 4,1; 5,1; 6,1; 7,1; 8,1; 9,1; 10,1; 11,1; 12,1; 13,1; 14,1; 15,1; 16,1; 17,1; 18,1"#,
+        ),
+        (
+            r#"SELECT id, (SELECT group_concat(y) FROM (SELECT a.id AS y FROM a WHERE a.k = o.k UNION SELECT -o.n ORDER BY 1)) FROM o ORDER BY id"#,
+            r#"1,'-2,1,5'; 2,'-2,1,5'; 3,'-2,2'; 4,'-2,3'; 5,'-2,1,5'; 6,'-3,1,5'; 7,'-3'; 8,'-3'; 9,'-3,4'; 10,'-3,8'; 11,'-3,4'; 12,'-2,1,5'; 13,'-2,2'; 14,'-2,3'; 15,'-1,7'; 16,'-1,7'; 17,'-1,4'; 18,'-1'"#,
+        ),
+        (
+            r#"SELECT id, (WITH w AS (SELECT a.id AS i FROM a WHERE a.k = o.k) SELECT sum(i) FROM w) FROM o ORDER BY id"#,
+            r#"1,6; 2,6; 3,2; 4,3; 5,6; 6,6; 7,NULL; 8,NULL; 9,4; 10,8; 11,4; 12,6; 13,2; 14,3; 15,7; 16,7; 17,4; 18,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(*) FROM a WHERE a.v = o.n AND a.id > (SELECT min(b.id) FROM a b WHERE b.k = o.k)) FROM o ORDER BY id"#,
+            r#"1,3; 2,3; 3,2; 4,2; 5,3; 6,2; 7,0; 8,0; 9,1; 10,0; 11,1; 12,3; 13,2; 14,2; 15,1; 16,1; 17,1; 18,0"#,
+        ),
+        (
+            r#"SELECT o.id, a.id FROM o, a WHERE a.id = (SELECT max(b.id) FROM a b WHERE b.v = a.v AND b.k = o.k) ORDER BY 1, 2"#,
+            r#"1,1; 1,5; 2,1; 2,5; 3,2; 4,3; 5,1; 5,5; 6,1; 6,5; 9,4; 10,8; 11,4; 12,1; 12,5; 13,2; 14,3; 15,7; 16,7; 17,4"#,
+        ),
+        (
+            r#"SELECT id FROM o ORDER BY (SELECT count(*) FROM a WHERE a.k = o.k) DESC, id LIMIT 9"#,
+            r#"1; 2; 5; 6; 12; 3; 4; 9; 10"#,
+        ),
+        (
+            r#"SELECT n, sum((SELECT count(*) FROM a WHERE a.k = o.k)) FROM o GROUP BY n ORDER BY n"#,
+            r#"1,3; 2,12; 3,5"#,
+        ),
+        (
+            r#"SELECT n, count(*), (SELECT count(*) FROM a WHERE a.v < o.n) FROM o GROUP BY n ORDER BY n"#,
+            r#"1,4,0; 2,8,3; 3,6,6"#,
+        ),
+        (
+            r#"SELECT json_group_array(j) FROM (SELECT (SELECT x.value FROM json_each('[1]') WHERE x.type <> 'null') AS j FROM o, json_each('[[1],"[1]"]') x WHERE o.id < 6)"#,
+            r#"'["[1]","[1]","[1]","[1]","[1]","[1]","[1]","[1]","[1]","[1]"]'"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
+/// A subquery in a statement that changes its table: what it was for an earlier row may be out of
+/// date.
+#[test]
+fn subqueries_forget_when_the_table_changes_like_sqlite() {
+    let setup = [
+        r#"CREATE TABLE o(id INTEGER PRIMARY KEY, k, n INT)"#,
+        r#"INSERT INTO o VALUES(1, 1, 2), (2, 1.0, 2), (3, '1', 2), (4, x'31', 2), (5, 1, 2), (6, 1, 3), (7, NULL, 3), (8, NULL, 3), (9, 'a', 3), (10, 'A', 3), (11, 'a', 3), (12, 1.0, 2), (13, '1', 2), (14, x'31', 2), (15, 0.0, 1), (16, 0, 1), (17, 'a', 1), (18, NULL, 1)"#,
+        r#"CREATE TABLE a(id INTEGER PRIMARY KEY, k, v INT, s TEXT COLLATE NOCASE)"#,
+        r#"INSERT INTO a VALUES(1, 1, 1, 'a'), (2, '1', 2, 'b'), (3, x'31', 3, 'A'), (4, 'a', 1, 'b'), (5, 1.0, 2, 'c'), (6, NULL, 2, 'a'), (7, 0, 3, 'c'), (8, 'A', 1, NULL)"#,
+    ];
+    let cases = [
+        (
+            r#"UPDATE o SET n = (SELECT count(*) FROM o b WHERE b.n = o.n)"#,
+            r#"-> 1,1,8; 2,1.0,7; 3,'1',6; 4,x[31],5; 5,1,4; 6,1,6; 7,NULL,5; 8,NULL,4; 9,'a',3; 10,'A',3; 11,'a',3; 12,1.0,3; 13,'1',2; 14,x[31],2; 15,0.0,4; 16,0,3; 17,'a',2; 18,NULL,1"#,
+        ),
+        (
+            r#"UPDATE o SET n = (SELECT max(b.n) + 1 FROM o b WHERE b.k IS o.k)"#,
+            r#"-> 1,1,4; 2,1.0,5; 3,'1',3; 4,x[31],3; 5,1,6; 6,1,7; 7,NULL,4; 8,NULL,5; 9,'a',4; 10,'A',4; 11,'a',5; 12,1.0,8; 13,'1',4; 14,x[31],4; 15,0.0,2; 16,0,3; 17,'a',6; 18,NULL,6"#,
+        ),
+        (
+            r#"UPDATE o SET k = (SELECT group_concat(n) FROM (SELECT DISTINCT b.n FROM o b WHERE b.k = o.k ORDER BY 1)), n = n + 1"#,
+            r#"-> 1,'2,3',3; 2,'2,3',3; 3,'2',3; 4,'2',3; 5,'2,3',3; 6,'2,3',4; 7,NULL,4; 8,NULL,4; 9,'1,3',4; 10,'3',4; 11,'1,3',4; 12,'2',3; 13,'2',3; 14,'2',3; 15,'1',2; 16,'1',2; 17,'1',2; 18,NULL,2"#,
+        ),
+        (
+            r#"UPDATE o SET n = 7 WHERE EXISTS (SELECT 1 FROM o b WHERE b.n = o.n AND b.k = 'A')"#,
+            r#"-> 1,1,2; 2,1.0,2; 3,'1',2; 4,x[31],2; 5,1,2; 6,1,7; 7,NULL,7; 8,NULL,7; 9,'a',7; 10,'A',7; 11,'a',7; 12,1.0,2; 13,'1',2; 14,x[31],2; 15,0.0,1; 16,0,1; 17,'a',1; 18,NULL,1"#,
+        ),
+        (
+            r#"DELETE FROM o WHERE id > (SELECT min(b.id) FROM o b WHERE b.k IS o.k)"#,
+            r#"-> 1,1,2; 3,'1',2; 4,x[31],2; 7,NULL,3; 9,'a',3; 10,'A',3; 15,0.0,1"#,
+        ),
+        (
+            r#"INSERT INTO o SELECT id, k, n FROM o WHERE true ON CONFLICT(id) DO UPDATE SET n = (SELECT count(*) FROM o b WHERE b.n = excluded.n)"#,
+            r#"-> 1,1,8; 2,1.0,7; 3,'1',6; 4,x[31],5; 5,1,4; 6,1,6; 7,NULL,5; 8,NULL,4; 9,'a',3; 10,'A',3; 11,'a',3; 12,1.0,3; 13,'1',2; 14,x[31],2; 15,0.0,4; 16,0,3; 17,'a',2; 18,NULL,1"#,
+        ),
+    ];
+    check(
+        &setup,
+        &cases,
+        Some(r#"SELECT id, k, n FROM o ORDER BY id"#),
+    );
+}
+
+/// A subquery runs once for equal values of the columns it uses, unless it may give something else
+/// each time.
+#[test]
+fn subqueries_run_once_for_equal_values() {
+    let meter = Arc::new(BudgetMeter::new(ResourceLimits::default()));
+    let mut conn = SqliteConnection::open_in_memory(ConnectionOptions {
+        meter: Some(meter.clone()),
+        ..ConnectionOptions::default()
+    })
+    .unwrap();
+    for sql in [
+        "CREATE TABLE u(id INTEGER PRIMARY KEY, org INT, name TEXT)",
+        "CREATE TABLE p(id INTEGER PRIMARY KEY, uid INT, at INT)",
+        "INSERT INTO u WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000) \
+         SELECT i, i * 7 % 10, 'user ' || i FROM n",
+        "INSERT INTO p SELECT id, id % 100, id * 37 % 501 FROM u WHERE id <= 500",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let mut run = |sql: &str| {
+        let before = meter.usage().steps;
+        let rows = conn.execute(sql).unwrap().rows;
+        (format!("{rows:?}"), meter.usage().steps - before)
+    };
+    for subquery in [
+        "(SELECT count(*) FROM p WHERE p.uid = u.org)",
+        "(SELECT max(at) FROM p WHERE p.uid = u.org)",
+        "(SELECT at FROM p WHERE p.uid = u.org GROUP BY at ORDER BY count(*), at LIMIT 1)",
+        "(SELECT count(*) FROM (SELECT at FROM p WHERE p.uid = u.org UNION SELECT u.org))",
+        "EXISTS (SELECT 1 FROM p WHERE p.uid = u.org AND p.at > 490)",
+    ] {
+        let (rows, steps) = run(&format!("SELECT sum({subquery}) FROM u"));
+        // Each run reads all 500 rows of `p`, of which 1000 would be 500,000 steps at least.
+        assert!(steps < 60_000, "{steps} steps for {subquery}");
+        let unknown = subquery.replace("u.org", "(u.org + u.id * 0)");
+        assert_eq!(
+            rows,
+            run(&format!("SELECT sum({unknown}) FROM u")).0,
+            "{subquery}"
+        );
+    }
+    let sql =
+        "SELECT count(DISTINCT (SELECT p.at + random() FROM p WHERE p.id = u.org + 1)) FROM u";
+    assert_eq!(run(sql).0, "[[Int(1000)]]");
+}

@@ -3,7 +3,7 @@
 //! One that does not is run once, whatever is in it: all rows get the same `(SELECT random())`, and
 //! an `UPDATE` does not change what `(SELECT sum(x) FROM t)` is for the rows to come.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use xdb_parser::{
@@ -13,7 +13,7 @@ use xdb_parser::{
 
 use super::names::{Found, Sources};
 use super::QueryExec;
-use crate::eval::{any_in_expr, any_in_select, EvalScope, Part, ScopeColumn};
+use crate::eval::{any_in_expr, any_in_select, EvalScope, OuterRef, Part, ScopeColumn};
 
 /// Functions that may give something else each time, besides those of the application.
 const VARYING: [&str; 6] = [
@@ -27,6 +27,8 @@ const VARYING: [&str; 6] = [
 
 /// Views in views, up to the depth where they are taken to be circular.
 const MAX_VIEW_DEPTH: usize = 32;
+/// A subquery that uses more columns of the queries around it is hardly ever the same again.
+const MAX_COLUMNS: usize = 8;
 
 /// A `SELECT` within the subquery, as seen from one of its parts.
 #[derive(Clone, Copy)]
@@ -44,12 +46,18 @@ struct Outer<'o> {
     scopes: &'o [EvalScope<'o>],
     /// If all of the subquery is to be looked at: a bit for each scope that it refers to.
     used: Option<Cell<u64>>,
+    /// The columns of `scopes` that it refers to, or `None` once there is something else.
+    columns: Option<RefCell<Option<Vec<OuterRef>>>>,
 }
 
 impl<'o> Outer<'o> {
     /// The columns of `scopes`, up to the first one that is used.
     fn any_of(scopes: &'o [EvalScope<'o>]) -> Self {
-        Self { scopes, used: None }
+        Self {
+            scopes,
+            used: None,
+            columns: None,
+        }
     }
 
     fn has(&self, c: &ColumnRef) -> bool {
@@ -57,21 +65,20 @@ impl<'o> Outer<'o> {
     }
 
     fn is_in(scope: &EvalScope<'_>, c: &ColumnRef) -> bool {
-        let is_meant = |column: &ScopeColumn| {
-            column.is_named(&c.column.name)
-                && c.table.as_ref().is_none_or(|t| {
-                    let table = column.table.as_deref();
-                    table.is_some_and(|table| table.eq_ignore_ascii_case(&t.name))
-                })
-        };
         let mut aliases = scope.aliases.unwrap_or_default().iter();
-        scope.columns.iter().any(is_meant)
+        scope.columns.iter().any(|column| Self::names(c, column))
             || c.table.is_none()
                 && aliases.any(|(alias, ..)| alias.eq_ignore_ascii_case(&c.column.name))
     }
 
     /// Is `c`, used at `level`, one of these columns, and is that enough to know?
     fn is_meant_by<'a>(&self, c: &ColumnRef, level: Option<&Level<'_, 'a>>) -> bool {
+        if let Some(columns) = &self.columns {
+            if Self::reaches_out(c, level) {
+                self.note(c, &mut columns.borrow_mut());
+            }
+            return false;
+        }
         if !self.has(c) || !Self::reaches_out(c, level) {
             return false;
         }
@@ -84,6 +91,41 @@ impl<'o> Outer<'o> {
             }
         }
         false
+    }
+
+    /// Add the columns that `c` may mean.
+    fn note(&self, c: &ColumnRef, columns: &mut Option<Vec<OuterRef>>) {
+        let Some(found) = columns else {
+            return;
+        };
+        let mut is_known = false;
+        for (i, scope) in self.scopes.iter().enumerate() {
+            let is_alias = scope.aliases.is_some_and(|a| !a.is_empty());
+            for (col, column) in scope.columns.iter().enumerate() {
+                if Self::names(c, column) {
+                    let at = OuterRef { scope: i, col };
+                    is_known = true;
+                    if !found.contains(&at) {
+                        found.push(at);
+                    }
+                }
+            }
+            if is_alias {
+                is_known = false;
+                break;
+            }
+        }
+        if !is_known || found.len() > MAX_COLUMNS {
+            *columns = None;
+        }
+    }
+
+    fn names(c: &ColumnRef, column: &ScopeColumn) -> bool {
+        column.is_named(&c.column.name)
+            && c.table.as_ref().is_none_or(|t| {
+                let table = column.table.as_deref();
+                table.is_some_and(|table| table.eq_ignore_ascii_case(&t.name))
+            })
     }
 
     /// Does `c`, used at `level`, mean something outside of the subquery?
@@ -266,9 +308,26 @@ impl QueryExec<'_> {
         let outer = Outer {
             scopes,
             used: Some(Cell::new(0)),
+            columns: None,
         };
         outer.used_in_select(self, select, None);
         outer.used.map_or(0, Cell::into_inner)
+    }
+
+    /// The columns of `scopes` that `select` refers to, and maybe others. `None` if it may depend on
+    /// something else of the queries around it.
+    pub(super) fn columns_used(
+        &self,
+        select: &SelectStmt,
+        scopes: &[EvalScope<'_>],
+    ) -> Option<Vec<OuterRef>> {
+        let outer = Outer {
+            scopes,
+            used: None,
+            columns: Some(RefCell::new(Some(Vec::new()))),
+        };
+        outer.used_in_select(self, select, None);
+        outer.columns?.into_inner()
     }
 
     /// Does `select` give the same every time as long as the database does not change?

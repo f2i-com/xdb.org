@@ -146,6 +146,9 @@ pub trait Probe {
 
     /// Affinities and collations of the result columns. Empty for `EXISTS`.
     fn columns(&self) -> (&[Option<Affinity>], &[ExprCollation]);
+
+    /// The tables may have changed.
+    fn forget(&self);
 }
 
 /// What the enclosing query wants from a subquery.
@@ -682,6 +685,9 @@ impl<'a> EvalEnv<'a> {
     /// stays the same for the whole statement.
     pub fn tables_may_have_changed(&self, kept: &KeptSubqueries) {
         self.in_table_cache.borrow_mut().clear();
+        for probe in self.probes.borrow().iter().filter_map(|s| s.probe.as_ref()) {
+            probe.forget();
+        }
         if !kept.excluded.is_empty() {
             let mut cache = self.subquery_cache.borrow_mut();
             cache.retain(|(key, _)| !kept.excluded.contains(key));

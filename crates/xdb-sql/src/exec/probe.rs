@@ -5,7 +5,7 @@
 //! [`Prepared`] works them out once and then only takes the values of the current outer row.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -13,6 +13,7 @@ use std::sync::Arc;
 use super::aliases::rewrite_columns;
 use super::distinct::RowDedup;
 use super::joins::{NestedJoin, NestedLookups};
+use super::memo::{Memo, ROWS_PER_RUN};
 use super::ordered::hint_in_order;
 use super::planner::{
     coerce_seek_value, expr_is_seek_const, narrow_bounds, rowid_equal_to, FixedSeek,
@@ -327,14 +328,14 @@ struct TableRows<'x> {
 }
 
 /// Something the subquery takes from an enclosing query, with what is needed to recognise it.
-struct OuterColumn {
-    at: OuterRef,
-    column: ScopeColumn,
+pub(super) struct OuterColumn {
+    pub(super) at: OuterRef,
+    pub(super) column: ScopeColumn,
     width: usize,
 }
 
 impl OuterColumn {
-    fn new(at: OuterRef, scopes: &[EvalScope<'_>]) -> Self {
+    pub(super) fn new(at: OuterRef, scopes: &[EvalScope<'_>]) -> Self {
         let columns = scopes[at.scope].columns;
         Self {
             at,
@@ -342,6 +343,21 @@ impl OuterColumn {
             width: columns.len(),
         }
     }
+}
+
+/// Are `scopes` the ones that something was made for that uses the columns `outer`, with other
+/// values?
+pub(super) fn suits(outer: &[OuterColumn], depth: usize, scopes: &[EvalScope<'_>]) -> bool {
+    scopes.len() == depth
+        && !scopes.iter().any(has_aliases)
+        && outer.iter().all(|o| {
+            let scope = &scopes[o.at.scope];
+            scope.columns.len() == o.width
+                && scope.values.len() > o.at.col
+                && scope.columns[o.at.col].name == o.column.name
+                && scope.columns[o.at.col].table == o.column.table
+                && scope.columns[o.at.col].affinity == o.column.affinity
+        })
 }
 
 /// The columns that the parts of a subquery use.
@@ -413,6 +429,9 @@ struct Prepared<'x, 'a> {
     /// Affinities and collations of the result columns.
     result: (Vec<Option<Affinity>>, Vec<ExprCollation>),
     rows: RefCell<Rows<'x>>,
+    /// How many rows were read so far.
+    rows_read: Cell<u64>,
+    memo: Option<RefCell<Memo<'x>>>,
 }
 
 fn has_aliases(scope: &EvalScope<'_>) -> bool {
@@ -608,7 +627,13 @@ impl<'a> QueryExec<'a> {
         }?;
         // It does not matter to `IN` how often a row comes.
         let is_ok = |p: &Prepared<'_, '_>| core.distinct.is_none() || p.has_exact_values();
-        Ok(prepared.filter(is_ok))
+        Ok(prepared.filter(is_ok).map(|mut prepared| {
+            if !matches!(prepared.answer, Answer::Rows(_)) {
+                let memo = Memo::new(self, stmt, &prepared.outer, outer_scopes);
+                prepared.memo = memo.map(RefCell::new);
+            }
+            prepared
+        }))
     }
 
     fn prepare_join<'x>(
@@ -668,6 +693,8 @@ impl<'a> QueryExec<'a> {
             answer,
             order,
             rows: RefCell::new(Rows::Join(Box::new(lookups))),
+            rows_read: Cell::new(0),
+            memo: None,
         }))
     }
 
@@ -803,6 +830,8 @@ impl<'a> QueryExec<'a> {
                 needed: needed.collect(),
                 filter,
             }))),
+            rows_read: Cell::new(0),
+            memo: None,
             columns,
         }))
     }
@@ -1027,25 +1056,13 @@ impl<'a> QueryExec<'a> {
                 stops,
                 access,
             }))),
+            rows_read: Cell::new(0),
+            memo: None,
         }))
     }
 }
 
 impl<'x> Prepared<'x, '_> {
-    /// Are these the scopes the probe was made for, with other values?
-    fn suits(&self, scopes: &[EvalScope<'_>]) -> bool {
-        scopes.len() == self.depth
-            && !scopes.iter().any(has_aliases)
-            && self.outer.iter().all(|o| {
-                let scope = &scopes[o.at.scope];
-                scope.columns.len() == o.width
-                    && scope.values.len() > o.at.col
-                    && scope.columns[o.at.col].name == o.column.name
-                    && scope.columns[o.at.col].table == o.column.table
-                    && scope.columns[o.at.col].affinity == o.column.affinity
-            })
-    }
-
     fn value(
         &self,
         term: &Term,
@@ -1202,6 +1219,7 @@ impl<'x> Prepared<'x, '_> {
                 }
             }
             Rows::Join(j) => {
+                self.rows_read.set(self.rows_read.get() + ROWS_PER_RUN);
                 return j.count(self.exec, &self.env, outer_scopes, &self.columns);
             }
             Rows::Each(_) => {}
@@ -1294,9 +1312,13 @@ impl<'x> Prepared<'x, '_> {
         } = match rows {
             Rows::Table(t) => t.as_mut(),
             Rows::Join(j) => {
+                self.rows_read.set(self.rows_read.get() + ROWS_PER_RUN);
                 return j.visit(self.exec, &self.env, outer_scopes, &self.columns, ordered, f);
             }
-            Rows::Each(e) => return self.for_each_element(outer_scopes, e, f),
+            Rows::Each(e) => {
+                self.rows_read.set(self.rows_read.get() + ROWS_PER_RUN);
+                return self.for_each_element(outer_scopes, e, f);
+            }
         };
         if !self.passes_guard(guard, outer_scopes)? {
             return Ok(true);
@@ -1313,6 +1335,7 @@ impl<'x> Prepared<'x, '_> {
         }
         let mut visit = |rowid: Option<i64>, row: &[SqlValue]| {
             self.exec.charge_steps(1)?;
+            self.rows_read.set(self.rows_read.get() + 1);
             if let Some(filter) = filter {
                 if !filter.eval_correlated(row, outer_scopes, &self.env)? {
                     return Ok(true);
@@ -1366,7 +1389,7 @@ impl Probe for Prepared<'_, '_> {
                 Probed::Unsuited => Ok(false),
             };
         };
-        if !self.suits(outer_scopes) {
+        if !suits(&self.outer, self.depth, outer_scopes) {
             return Ok(false);
         }
         let Ok(mut rows) = self.rows.try_borrow_mut() else {
@@ -1386,13 +1409,39 @@ impl Probe for Prepared<'_, '_> {
 
     fn first_row(&self, outer_scopes: &[EvalScope<'_>], exists: bool) -> SqlResult<Probed> {
         let is_aggregate = matches!(self.answer, Answer::CountRows | Answer::Aggregates(_));
-        if !self.suits(outer_scopes)
+        if !suits(&self.outer, self.depth, outer_scopes)
             || (exists && is_aggregate)
             || (!exists && matches!(self.answer, Answer::Any))
             || matches!(self.answer, Answer::Rows(_))
         {
             return Ok(Probed::Unsuited);
         }
+        let Some(memo) = &self.memo else {
+            return self.run_first_row(outer_scopes, exists);
+        };
+        let known = memo.borrow_mut().find(&self.outer, outer_scopes, exists)?;
+        if let Some(known) = known {
+            self.exec.charge_steps(1)?;
+            return Ok(known);
+        }
+        let before = self.rows_read.get();
+        let result = self.run_first_row(outer_scopes, exists)?;
+        let rows_read = self.rows_read.get() - before;
+        let mut memo = memo.borrow_mut();
+        memo.add(&self.outer, outer_scopes, &result, rows_read)?;
+        Ok(result)
+    }
+
+    fn forget(&self) {
+        if let Some(memo) = &self.memo {
+            memo.borrow_mut().forget();
+        }
+    }
+}
+
+impl Prepared<'_, '_> {
+    /// See [`Probe::first_row`].
+    fn run_first_row(&self, outer_scopes: &[EvalScope<'_>], exists: bool) -> SqlResult<Probed> {
         let Ok(mut rows) = self.rows.try_borrow_mut() else {
             return Ok(Probed::Unsuited);
         };
@@ -1458,7 +1507,10 @@ impl QueryExec<'_> {
         outer_scopes: &[EvalScope<'_>],
         wanted: Wanted,
     ) -> Option<Rc<dyn Probe + '_>> {
-        let probe = self.prepare(stmt, outer_scopes, wanted).ok()??;
-        Some(Rc::new(probe))
+        match self.prepare(stmt, outer_scopes, wanted).ok()? {
+            Some(probe) => Some(Rc::new(probe)),
+            None if wanted == Wanted::FirstRow => self.remember(stmt, outer_scopes).ok()?,
+            None => None,
+        }
     }
 }

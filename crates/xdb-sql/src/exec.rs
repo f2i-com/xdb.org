@@ -44,6 +44,7 @@ mod cte;
 mod distinct;
 mod hashing;
 mod joins;
+mod memo;
 mod names;
 mod ordered;
 mod planner;
