@@ -94,6 +94,7 @@ impl SqliteConnection {
         };
         let conflict = self.active_conflict_override.or(stmt.or_conflict);
         if !is_for_rowid
+            || table.without_rowid
             || stmt.select.is_none()
             || stmt.replace_into
             || stmt.returning.is_some()

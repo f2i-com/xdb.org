@@ -232,6 +232,9 @@ impl SqliteConnection {
         };
         let table = &*dml.table;
         let env = EvalEnv::new(qopts, params, &NoSubqueries);
+        if table.without_rowid {
+            return self.change_keyed_rows(dml, alias, condition, Some((&stmt.set, set)), &env);
+        }
         let names = Names::of_table(dml, alias);
         let mut update = LeafUpdate::new(dml, qopts, &env, names, condition, set)?;
         if update.needs_validation() {
@@ -255,8 +258,7 @@ impl SqliteConnection {
         dml: &DmlTableState,
     ) -> SqliteResult<Option<Assignments<'a>>> {
         let table = &*dml.table;
-        if table.without_rowid
-            || table.system
+        if table.system
             || !dml.gen_order.is_empty()
             || !table.definition.checks.is_empty()
             || dml.has_update_triggers
@@ -283,7 +285,7 @@ impl SqliteConnection {
             );
             if Some(cid) == table.ipk_column
                 || table.columns[cid].storage_index.is_none()
-                || (table.columns[cid].not_null && !aborts)
+                || (needs_value(table, cid) && !aborts)
                 || assigned.contains(&cid)
             {
                 return Ok(None);
@@ -306,8 +308,12 @@ impl SqliteConnection {
             if index.partial || index_needs_expr_scope(index) {
                 return Ok(None);
             }
-            let key = &index.columns[..index.key_count];
-            if key.iter().any(|c| assigned.contains(&(c.cid as usize))) {
+            if index.without_rowid_primary_key {
+                continue;
+            }
+            // Without rowids, the entries end with the primary key.
+            let mut columns = index.columns.iter();
+            if columns.any(|c| assigned.contains(&(c.cid as usize))) {
                 if index.unique {
                     return Ok(None);
                 }
@@ -369,6 +375,12 @@ impl SqliteConnection {
             }
         })
     }
+}
+
+/// Is a column `NOT NULL`, if only because of the primary key?
+pub(super) fn needs_value(table: &TableInfo, cid: usize) -> bool {
+    let column = &table.columns[cid];
+    column.not_null || (table.without_rowid && column.pk > 0)
 }
 
 pub(super) fn resource_error(e: SqliteError) -> SqlError {

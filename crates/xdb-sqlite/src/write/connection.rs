@@ -88,6 +88,7 @@ use crate::write::trigger::{
 };
 
 mod batch_inserts;
+mod keyed_changes;
 mod leaf_deletes;
 mod leaf_upserts;
 mod leaf_updates;

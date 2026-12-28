@@ -36,16 +36,20 @@ impl SqliteConnection {
         let Some(condition) = &stmt.where_clause else {
             return self.delete_everything(table).map(Some);
         };
-        if table.without_rowid
-            || !dml.gen_order.is_empty()
+        if !dml.gen_order.is_empty()
             || self.pager.encoding() != TextEncoding::Utf8
             || expr_has_subquery_or_intable(condition)
             || (table.indexes.iter()).any(|i| i.partial || index_needs_expr_scope(i))
-            || dml.index_key_infos.iter().any(Option::is_none)
         {
             return Ok(None);
         }
         let env = EvalEnv::new(qopts, params, &NoSubqueries);
+        if table.without_rowid {
+            return self.change_keyed_rows(dml, alias, Some(condition), None, &env);
+        }
+        if dml.index_key_infos.iter().any(Option::is_none) {
+            return Ok(None);
+        }
         // Needs the values of the indexes, and changes nothing.
         let nothing = Assignments {
             exprs: Vec::new(),

@@ -24,7 +24,7 @@ use crate::write::pager::WritePager;
 use crate::write::record::{encode_two_int_record_stack, put_varint};
 use crate::write::table_batch::append_record;
 
-/// Entries for one index of a table with rowids.
+/// Entries for one index, or rows of a table without rowids.
 pub(super) struct IndexBatch {
     /// Pairs of an integer and a rowid, as long as there are no other entries.
     pairs: Option<Vec<(i64, i64)>>,
@@ -70,6 +70,14 @@ impl IndexBatch {
         }
     }
 
+    /// [`Self::new`] for entries that do not end with a rowid.
+    pub fn without_rowids(key_info: &KeyInfo, key: Option<usize>, schema_format: u32) -> Self {
+        Self {
+            pairs: None,
+            ..Self::new(key_info, key, schema_format)
+        }
+    }
+
     /// Add the entry with `values`, of which the last one is `rowid`. Returns `false` if it would
     /// not be all on one page.
     #[inline]
@@ -87,6 +95,16 @@ impl IndexBatch {
             }
             self.split_pairs();
         }
+        self.push_values(values, largest)
+    }
+
+    /// [`Self::push`] for an entry that does not end with a rowid.
+    #[inline]
+    pub fn push_values<'v>(
+        &mut self,
+        values: impl Iterator<Item = &'v SqlValue> + Clone,
+        largest: usize,
+    ) -> bool {
         let mut record = std::mem::take(&mut self.record);
         record.clear();
         append_record(&mut record, values.clone(), self.schema_format);

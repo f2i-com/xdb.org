@@ -13707,3 +13707,173 @@ fn deletes_of_many_rows_match_sqlite() {
         ),
     );
 }
+
+/// Changes to many rows of tables WITHOUT ROWID, also of their keys: moves to new places, over each
+/// other and into conflicts, indexes, and errors.
+#[test]
+fn changes_of_many_keyed_rows_match_sqlite() {
+    let setup = [
+        r#"PRAGMA page_size = 512"#,
+        r#"CREATE TABLE s(p TEXT COLLATE NOCASE, n INT, v, w REAL NOT NULL, PRIMARY KEY(p, n DESC)) WITHOUT ROWID"#,
+        r#"CREATE INDEX s_v ON s(v)"#,
+        r#"CREATE INDEX s_wp ON s(w DESC, p)"#,
+        r#"INSERT INTO s WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 800) SELECT substr('aBcDeFgH', 1 + i % 8, 1 + i % 3), i * 7919 % 1009, CASE i % 7 WHEN 0 THEN NULL WHEN 1 THEN i ELSE 'v' || i % 50 END, i / 4.0 FROM n"#,
+        r#"CREATE TABLE k(a INT PRIMARY KEY, b TEXT) WITHOUT ROWID"#,
+        r#"INSERT INTO k SELECT n, printf('%0' || n % 90 || 'd', n) FROM s WHERE w < 100"#,
+        r#"CREATE TABLE q(a INT, b INT NOT NULL ON CONFLICT ROLLBACK, PRIMARY KEY(a, b)) STRICT, WITHOUT ROWID"#,
+        r#"INSERT INTO q SELECT n, n % 10 FROM s"#,
+    ];
+    let cases = [
+        (
+            r#"UPDATE s SET n = n + 10000 WHERE p = 'a'"#,
+            r#"-> 800,734665,1468,80100.0,899,'B807,Bc907,BcD1007,c407,cD507,cD207,cDe607,cDe307,D7','00.0','160151209.0aHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcB','399202309.0399.01','8001823739.01008',33"#,
+        ),
+        (
+            r#"UPDATE s SET n = n + 10000"#,
+            r#"-> 800,8404665,1468,80100.0,899,'B10807,Bc10907,BcD11007,c10407,cD10507,cD10207,cDe10607,cDe10307,D10007','00.0','1601681209.0aHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcB','399202309.0399.01','8001823739.01008',800"#,
+        ),
+        (
+            r#"UPDATE s SET n = n + 1"#,
+            r#"-> 800,405465,1468,80100.0,899,'F907,Fg1007,g507,gH707,gH607,gH407,H107,H7','00.0','16081369.0aHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcB','399202309.0399.01','8001823739.01008',800"#,
+        ),
+        (
+            r#"UPDATE s SET n = -n"#,
+            r#"-> 800,-404665,1468,80100.0,899,NULL,'00.0','160-81209.0aHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcB','399202309.0399.01','8001823739.01008',800"#,
+        ),
+        (
+            r#"UPDATE s SET p = upper(p)"#,
+            r#"-> 800,404665,1468,80100.0,899,'B807,BC907,BCD1007,C407,CD507,CD207,CDE607,CDE307,D7','00.0','16081209.0AHGFEDCBAHGFEDCBAHGFEDCBAHGFEDCBAHGFEDCBAHGFEDCBAHGFEDCBAHGFEDCBAHGFEDCBAHGFEDCBAHGFEDCBAHGFEDCBAHGFEDCBAHGFEDCBAHGFEDCBAHGFEDCBAHGFEDCBAHGFEDCBAHGFEDCBAHGFEDCB','399202309.0399.01','8001823739.01008',800"#,
+        ),
+        (
+            r#"UPDATE s SET p = p || 'x', v = n WHERE n % 3 = 0"#,
+            r#"-> 800,404665,1732,80100.0,1371,'Bc907,BcD1007,Bx807,c407,cDe607,cDe307,cDx507,cDx207,D7','00.0','16081209.0aHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcB','399202309.0399.01','8001823739.01008',264"#,
+        ),
+        (
+            r#"UPDATE s SET v = n"#,
+            r#"-> 800,404665,1468,80100.0,2323,'B807,Bc907,BcD1007,c407,cD507,cD207,cDe607,cDe307,D7','00.0','16081209.0aHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcB','399202309.0399.01','8001823739.01008',800"#,
+        ),
+        (
+            r#"UPDATE s SET w = w + 0.5 WHERE v > 'v3'"#,
+            r#"-> 800,404665,1468,80100.0,899,'B807,Bc907,BcD1007,c407,cD507,cD207,cDe607,cDe307,D7','00.0','16081209.0aHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcB','399202309.0399.01','8001823739.01008',0"#,
+        ),
+        (
+            r#"UPDATE s SET w = NULL WHERE n = 5"#,
+            r#"error: NOT NULL constraint failed: s.w -> 800,404665,1468,80100.0,899,'B807,Bc907,BcD1007,c407,cD507,cD207,cDe607,cDe307,D7','00.0','16081209.0aHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcB','399202309.0399.01','8001823739.01008',0"#,
+        ),
+        (
+            r#"UPDATE s SET w = nullif(w, 33)"#,
+            r#"error: NOT NULL constraint failed: s.w -> 800,404665,1468,80100.0,899,'B807,Bc907,BcD1007,c407,cD507,cD207,cDe607,cDe307,D7','00.0','16081209.0aHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcB','399202309.0399.01','8001823739.01008',0"#,
+        ),
+        (
+            r#"UPDATE s SET n = 1 WHERE p = 'B'"#,
+            r#"error: UNIQUE constraint failed: s.p, s.n -> 800,404665,1468,80100.0,899,'B807,Bc907,BcD1007,c407,cD507,cD207,cDe607,cDe307,D7','00.0','16081209.0aHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcB','399202309.0399.01','8001823739.01008',0"#,
+        ),
+        (
+            r#"UPDATE s AS o SET (n, w) = (o.n * 2 + 5000, 7) WHERE o.w > 150"#,
+            r#"-> 800,1506470,1468,46475.0,899,'B807,Bc907,BcD1007,c407,cD207,cDe307','00.0',NULL,'399202309.0399.01','8001823739.01008',200"#,
+        ),
+        (
+            r#"UPDATE s SET n = nosuch"#,
+            r#"error: no such column: nosuch -> 800,404665,1468,80100.0,899,'B807,Bc907,BcD1007,c407,cD507,cD207,cDe607,cDe307,D7','00.0','16081209.0aHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcB','399202309.0399.01','8001823739.01008',800"#,
+        ),
+        (
+            r#"UPDATE s SET n = n + 1 WHERE p = 'nosuch'"#,
+            r#"-> 800,404665,1468,80100.0,899,'B807,Bc907,BcD1007,c407,cD507,cD207,cDe607,cDe307,D7','00.0','16081209.0aHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcB','399202309.0399.01','8001823739.01008',0"#,
+        ),
+        (
+            r#"UPDATE s SET n = n + 1 WHERE p = 'nosuch' AND nosuch = 1"#,
+            r#"error: no such column: nosuch -> 800,404665,1468,80100.0,899,'B807,Bc907,BcD1007,c407,cD507,cD207,cDe607,cDe307,D7','00.0','16081209.0aHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcB','399202309.0399.01','8001823739.01008',800"#,
+        ),
+        (
+            r#"UPDATE s SET v = printf('%700d', n) WHERE n % 40 = 3"#,
+            r#"-> 800,404665,1468,80100.0,15575,'B807,Bc907,BcD1007,c407,cD507,cD207,cDe607,cDe307,D7','00.0','16081209.0aHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcB','399202309.0399.01','8001823739.01008',21"#,
+        ),
+        (
+            r#"UPDATE OR IGNORE s SET n = n + 1"#,
+            r#"-> 800,405465,1468,80100.0,899,'F907,Fg1007,g507,gH707,gH607,gH407,H107,H7','00.0','16081369.0aHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcB','399202309.0399.01','8001823739.01008',800"#,
+        ),
+        (
+            r#"UPDATE OR REPLACE s SET n = n / 2"#,
+            r#"-> 773,195030,1423,77529.75,868,'a207,aBc307,B7,eF307,eFg207,Fg107,FgH7,H407','00.0','15539474.0aHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcaHgFeDcBaHgFeDcBaHgFeDcaHgFeDcBaHgFeDcBaHgFeDcBaHgeDcBaHgFeDcBaHgFeDcaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgeDcB','399202309.0399.01','8001823739.01008',800"#,
+        ),
+        (
+            r#"DELETE FROM s WHERE p = 'cde'"#,
+            r#"-> 766,387440,1366,76717.0,861,'B807,Bc907,BcD1007,c407,cD507,cD207,D7','00.0','15377541.0aHgFeDBaHgFeDcBaHgFeDcBaHgFeDBaHgFeDcBaHgFeDcBaHgFeDBaHgFeDcBaHgFeDcBaHgFeDBaHgFeDcBaHgFeDcBaHgFeDBaHgFeDcBaHgFeDcBaHgFeDBaHgFeDcBaHgFeDcBaHgFeDBaHgFeDcB','399202309.0399.01','8001823739.01008',34"#,
+        ),
+        (
+            r#"DELETE FROM s WHERE n > 500"#,
+            r#"-> 395,98895,724,39639.5,443,'c407,cD207,cDe307,D7','00.0','7919921.0FeDHgFaHgcBaHDcBeDcgFeHgFBaHgcBaeDcBFeDgFeaHgFBaHDcBaeDcFeDHgFeaHgcBaHDcBeDcgFe','399202309.0399.01','8001823739.01008',405"#,
+        ),
+        (
+            r#"DELETE FROM s WHERE v IS NULL OR w < 20"#,
+            r#"-> 618,313751,1136,67954.25,821,'B807,Bc907,BcD1007,c407,cD507,cDe607,cDe307,D7','00.0','13770683.0aHFeDcBagFeDcBHgFeDcaHgFeDBaHgFecBaHgFDcBaHgeDcBaHFeDcBagFeDcBHgFeDcaHgFeDBaHgFecBaHgFDcBaHgeDcBaHFeDcBagFeDcBHgFeDcaHgFeDBaHgFecBaHgFDcB','399202309.0399.01','8001823739.01008',182"#,
+        ),
+        (
+            r#"DELETE FROM s WHERE v LIKE 'v1%'"#,
+            r#"-> 800,404665,1468,80100.0,899,'B807,Bc907,BcD1007,c407,cD507,cD207,cDe607,cDe307,D7','00.0','16081209.0aHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcB','399202309.0399.01','8001823739.01008',0"#,
+        ),
+        (
+            r#"DELETE FROM s WHERE n <> 505"#,
+            r#"-> 1,505,3,30.5,1,NULL,'00.0',NULL,'399202309.0399.01','8001823739.01008',799"#,
+        ),
+        (
+            r#"DELETE FROM s WHERE nosuch"#,
+            r#"error: no such column: nosuch -> 800,404665,1468,80100.0,899,'B807,Bc907,BcD1007,c407,cD507,cD207,cDe607,cDe307,D7','00.0','16081209.0aHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcB','399202309.0399.01','8001823739.01008',800"#,
+        ),
+        (
+            r#"UPDATE k SET a = a + 2000"#,
+            r#"-> 800,404665,1468,80100.0,899,'B807,Bc907,BcD1007,c407,cD507,cD207,cDe607,cDe307,D7','00.0','16081209.0aHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcB','3991000309.0399.02001','8001823739.01008',399"#,
+        ),
+        (
+            r#"UPDATE k SET a = a + 1000 WHERE a > 200"#,
+            r#"-> 800,404665,1468,80100.0,899,'B807,Bc907,BcD1007,c407,cD507,cD207,cDe607,cDe307,D7','00.0','16081209.0aHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcB','399523309.0399.01','8001823739.01008',321"#,
+        ),
+        (
+            r#"UPDATE k SET a = 5000 - a WHERE a < 700"#,
+            r#"-> 800,404665,1468,80100.0,899,'B807,Bc907,BcD1007,c407,cD507,cD207,cDe607,cDe307,D7','00.0','16081209.0aHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcB','3991387913.0399.0700','8001823739.01008',276"#,
+        ),
+        (
+            r#"UPDATE k SET a = b || '0'"#,
+            r#"error: UNIQUE constraint failed: k.a -> 800,404665,1468,80100.0,899,'B807,Bc907,BcD1007,c407,cD507,cD207,cDe607,cDe307,D7','00.0','16081209.0aHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcB','399202309.0399.01','8001823739.01008',0"#,
+        ),
+        (
+            r#"UPDATE k SET a = NULL WHERE a > 900"#,
+            r#"error: NOT NULL constraint failed: k.a -> 800,404665,1468,80100.0,899,'B807,Bc907,BcD1007,c407,cD507,cD207,cDe607,cDe307,D7','00.0','16081209.0aHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcB','399202309.0399.01','8001823739.01008',0"#,
+        ),
+        (
+            r#"UPDATE k SET b = b || b"#,
+            r#"-> 800,404665,1468,80100.0,899,'B807,Bc907,BcD1007,c407,cD507,cD207,cDe607,cDe307,D7','00.0','16081209.0aHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcB','399202309.0798.01','8001823739.01008',399"#,
+        ),
+        (
+            r#"DELETE FROM k WHERE b < '0003'"#,
+            r#"-> 800,404665,1468,80100.0,899,'B807,Bc907,BcD1007,c407,cD507,cD207,cDe607,cDe307,D7','00.0','16081209.0aHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcB',NULL,'8001823739.01008',399"#,
+        ),
+        (
+            r#"UPDATE q SET b = b + 10"#,
+            r#"-> 800,404665,1468,80100.0,899,'B807,Bc907,BcD1007,c407,cD507,cD207,cDe607,cDe307,D7','00.0','16081209.0aHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcB','399202309.0399.01','8005870389.01008',800"#,
+        ),
+        (
+            r#"UPDATE q SET a = a + 0.5"#,
+            r#"error: cannot store REAL value in INT column q.a -> 800,404665,1468,80100.0,899,'B807,Bc907,BcD1007,c407,cD507,cD207,cDe607,cDe307,D7','00.0','16081209.0aHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcB','399202309.0399.01','8001823739.01008',0"#,
+        ),
+        (
+            r#"UPDATE q SET b = nullif(b, 3)"#,
+            r#"error: NOT NULL constraint failed: q.b -> 800,404665,1468,80100.0,899,'B807,Bc907,BcD1007,c407,cD507,cD207,cDe607,cDe307,D7','00.0','16081209.0aHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcB','399202309.0399.01','8001823739.01008',0"#,
+        ),
+        (
+            r#"UPDATE q SET a = 'x' WHERE b = 4"#,
+            r#"error: cannot store TEXT value in INT column q.a -> 800,404665,1468,80100.0,899,'B807,Bc907,BcD1007,c407,cD507,cD207,cDe607,cDe307,D7','00.0','16081209.0aHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcB','399202309.0399.01','8001823739.01008',0"#,
+        ),
+        (
+            r#"DELETE FROM q WHERE b IN (1, 3, 5) AND a > 100"#,
+            r#"-> 800,404665,1468,80100.0,899,'B807,Bc907,BcD1007,c407,cD507,cD207,cDe607,cDe307,D7','00.0','16081209.0aHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcBaHgFeDcB','399202309.0399.01','5821458559.01008',218"#,
+        ),
+    ];
+    check(
+        &setup,
+        &cases,
+        Some(
+            r#"SELECT count(*), sum(n), sum(length(p)), sum(w), sum(length(v)), group_concat(CASE WHEN n % 100 = 7 THEN p || n END), (SELECT count(*) || total(n) FROM s INDEXED BY s_v WHERE v > 'v2'), (SELECT count(*) || total(n) || group_concat(substr(p, 1, 1), '') FROM (SELECT n, p FROM s INDEXED BY s_wp WHERE w > 160)), (SELECT count(*) || total(a) || total(length(b)) || min(a) FROM k), (SELECT count(*) || total(a * b) || max(a) FROM q), changes() FROM s"#,
+        ),
+    );
+}

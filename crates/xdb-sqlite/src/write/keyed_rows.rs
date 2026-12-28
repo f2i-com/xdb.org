@@ -102,21 +102,32 @@ pub(crate) fn record_by_key(
     where_expr: &Expr,
     known: &dyn Fn(&Expr) -> Option<KnownValue>,
 ) -> SqliteResult<Option<Option<Vec<SqlValue>>>> {
-    let mut indexes = table.indexes.iter();
-    let key = indexes.find(|ix| ix.without_rowid_primary_key);
-    let Some(key) = key.filter(|_| pager.encoding() == TextEncoding::Utf8) else {
-        return Ok(None);
-    };
-    let mut terms = Vec::new();
-    collect_terms(where_expr, table, alias, known, &mut terms);
-    let values: Vec<SqlValue> = leading_values(table, key, &terms).cloned().collect();
-    if values.len() < key.key_count {
+    if pager.encoding() != TextEncoding::Utf8 {
         return Ok(None);
     }
+    let Some(values) = key_values(table, alias, where_expr, known) else {
+        return Ok(None);
+    };
     if values.iter().any(SqlValue::is_null) {
         return Ok(Some(None));
     }
     index_contains_prefix(pager, table.root_page, &values, key_info).map(Some)
+}
+
+/// The values that `where_expr` has for the key of a table `WITHOUT ROWID`. `None` if it does not
+/// name the whole key.
+pub(crate) fn key_values(
+    table: &TableInfo,
+    alias: &str,
+    where_expr: &Expr,
+    known: &dyn Fn(&Expr) -> Option<KnownValue>,
+) -> Option<Vec<SqlValue>> {
+    let mut indexes = table.indexes.iter();
+    let key = indexes.find(|ix| ix.without_rowid_primary_key)?;
+    let mut terms = Vec::new();
+    collect_terms(where_expr, table, alias, known, &mut terms);
+    let values: Vec<SqlValue> = leading_values(table, key, &terms).cloned().collect();
+    (values.len() == key.key_count).then_some(values)
 }
 
 /// The values that `terms` have for the first columns of an index.

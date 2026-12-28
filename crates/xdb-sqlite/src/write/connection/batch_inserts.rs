@@ -6,7 +6,7 @@
 
 use xdb_sql::{stream_select_rows, Streamed};
 
-use super::leaf_updates::resource_error;
+use super::leaf_updates::{needs_value, resource_error};
 use super::*;
 use crate::write::index_batch::IndexBatch;
 use crate::write::table_batch::TableBatch;
@@ -79,7 +79,7 @@ impl<'a> RowMaker<'a> {
                 } else {
                     column.affinity
                 },
-                not_null: column.not_null && !is_rowid,
+                not_null: needs_value(table, cid) && !is_rowid,
                 class,
             });
         }
