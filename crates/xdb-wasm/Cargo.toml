@@ -18,8 +18,9 @@ missing_debug_implementations = "warn"
 [lints.clippy]
 all = "warn"
 
+# Speed before size: queries take about 30% less time than with "z", and the download is a third larger.
 [profile.release]
-opt-level = "z"
+opt-level = 2
 lto = "fat"
 codegen-units = 1
 overflow-checks = true

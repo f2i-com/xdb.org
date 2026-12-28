@@ -9,7 +9,7 @@ members = [
 ]
 # Keep the WebAssembly embedding in its own Cargo workspace, matching zipp-wasm:
 # Cargo unifies features and profiles across a workspace, so keeping xdb-wasm
-# separate guarantees hardened WASM builds (opt-level = "z", overflow-checks,
+# separate guarantees hardened WASM builds (opt-level = 2, overflow-checks,
 # panic = "abort", wasm-bindgen) stay isolated from native crates.
 exclude = ["crates/xdb-wasm"]
 

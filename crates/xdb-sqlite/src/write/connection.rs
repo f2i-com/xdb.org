@@ -71,6 +71,7 @@ use crate::write::messages::{
     name_missing_table, raised_by_prepare, unique_violation, value_count_error, ConflictKey,
     DeferredTypeError,
 };
+use crate::write::nesting::COSTLY_LEVELS;
 use crate::write::pager::WritePager;
 use crate::write::rename::{
     create_table_sql, quote_ident_if_needed, remove_spans, replace_names, NewName,
@@ -9221,7 +9222,8 @@ impl SqliteConnection {
                         }
 
                         let mut inserted_count = 0i64;
-                        match self.insert_row_with_constraints(
+                        self.nesting += COSTLY_LEVELS - 1;
+                        let outcome = self.insert_row_with_constraints(
                             table,
                             &dml,
                             target_alias,
@@ -9237,7 +9239,9 @@ impl SqliteConnection {
                             rowid_guaranteed_new,
                             false,
                             true,
-                        ) {
+                        );
+                        self.nesting -= COSTLY_LEVELS - 1;
+                        match outcome {
                             Ok(RowWriteOutcome::Written {
                                 final_rowid,
                                 was_insert,
@@ -9472,43 +9476,8 @@ impl SqliteConnection {
                         self.update_sqlite_sequence(&table.name, max_rid)?;
                     }
                 }
-                let eval_row_res: Result<Vec<SqlValue>, SqlError> = if row_needs_subq {
-                    let view = self.live_view()?;
-                    let catalog = crate::sql::live_catalog_for(&view, &qopts);
-                    let sub_runner = CatalogSubqueryRunner::with_ctes(
-                        &catalog,
-                        &qopts,
-                        params,
-                        stmt.with.as_ref(),
-                    )?;
-                    let env = EvalEnv::new(&qopts, params, &sub_runner);
-                    let t_scope = self.trigger_ctx.as_ref().map(|t| t.as_eval_scope());
-                    let scopes: &[EvalScope<'_>] = match t_scope {
-                        Some(ref s) => std::slice::from_ref(s),
-                        None => &[],
-                    };
-                    (|| -> Result<Vec<SqlValue>, SqlError> {
-                        let mut r = Vec::with_capacity(vrow.items.len());
-                        for item in &vrow.items {
-                            r.push(eval_expr(item, scopes, &env)?);
-                        }
-                        Ok(r)
-                    })()
-                } else {
-                    let env = EvalEnv::new(&qopts, params, &NoSubqueries);
-                    let t_scope = self.trigger_ctx.as_ref().map(|t| t.as_eval_scope());
-                    let scopes: &[EvalScope<'_>] = match t_scope {
-                        Some(ref s) => std::slice::from_ref(s),
-                        None => &[],
-                    };
-                    (|| -> Result<Vec<SqlValue>, SqlError> {
-                        let mut r = Vec::with_capacity(vrow.items.len());
-                        for item in &vrow.items {
-                            r.push(eval_expr(item, scopes, &env)?);
-                        }
-                        Ok(r)
-                    })()
-                };
+                let eval_row_res =
+                    self.eval_values_row(&vrow.items, stmt.with.as_ref(), row_needs_subq, params, &qopts)?;
                 match eval_row_res {
                     Ok(r) => r,
                     Err(e) => {
@@ -9654,18 +9623,9 @@ impl SqliteConnection {
             } else if let Some(ipk) = table.ipk_column {
                 let candidate = ipk_candidate.as_ref().unwrap_or(&row[ipk]);
                 if candidate.is_null() {
-                    let cur_max = match known_max_rowid {
-                        Some(m) => m,
-                        None => {
-                            let m = table_max_rowid(&self.pager, table.root_page)?;
-                            known_max_rowid = Some(m);
-                            m
-                        }
-                    };
-                    let next = self.allocate_next_rowid_with_max(table, cur_max, autoinc_seq_cache)?;
-                    if cur_max.is_none_or(|m| next > m) {
-                        rowid_guaranteed_new = true;
-                    }
+                    let next;
+                    (next, rowid_guaranteed_new) =
+                        self.next_rowid(table, &mut known_max_rowid, autoinc_seq_cache)?;
                     auto_allocated_rowid = Some(next);
                     row[ipk] = SqlValue::Int(next);
                     Some(next)
@@ -9681,18 +9641,9 @@ impl SqliteConnection {
                 }
             } else if let Some(ref er) = ipk_candidate {
                 if er.is_null() {
-                    let cur_max = match known_max_rowid {
-                        Some(m) => m,
-                        None => {
-                            let m = table_max_rowid(&self.pager, table.root_page)?;
-                            known_max_rowid = Some(m);
-                            m
-                        }
-                    };
-                    let next = self.allocate_next_rowid_with_max(table, cur_max, autoinc_seq_cache)?;
-                    if cur_max.is_none_or(|m| next > m) {
-                        rowid_guaranteed_new = true;
-                    }
+                    let next;
+                    (next, rowid_guaranteed_new) =
+                        self.next_rowid(table, &mut known_max_rowid, autoinc_seq_cache)?;
                     auto_allocated_rowid = Some(next);
                     Some(next)
                 } else {
@@ -9705,18 +9656,9 @@ impl SqliteConnection {
                     Some(rid)
                 }
             } else {
-                let cur_max = match known_max_rowid {
-                    Some(m) => m,
-                    None => {
-                        let m = table_max_rowid(&self.pager, table.root_page)?;
-                        known_max_rowid = Some(m);
-                        m
-                    }
-                };
-                let next = self.allocate_next_rowid_with_max(table, cur_max, autoinc_seq_cache)?;
-                if cur_max.is_none_or(|m| next > m) {
-                    rowid_guaranteed_new = true;
-                }
+                let next;
+                (next, rowid_guaranteed_new) =
+                    self.next_rowid(table, &mut known_max_rowid, autoinc_seq_cache)?;
                 auto_allocated_rowid = Some(next);
                 Some(next)
             };
@@ -9758,7 +9700,8 @@ impl SqliteConnection {
             }
 
                 // Check PRIMARY KEY / UNIQUE constraints & handle ON CONFLICT / UPSERT!
-            match self.insert_row_with_constraints(
+            self.nesting += COSTLY_LEVELS - 1;
+            let outcome = self.insert_row_with_constraints(
                 table,
                 &dml,
                 target_alias,
@@ -9774,7 +9717,9 @@ impl SqliteConnection {
                 rowid_guaranteed_new,
                 stmt.returning.is_some() || dml.has_insert_triggers || dml.has_update_triggers,
                 true,
-            ) {
+            );
+            self.nesting -= COSTLY_LEVELS - 1;
+            match outcome {
                 Ok(RowWriteOutcome::Written {
                     final_rowid,
                     final_row,
@@ -10940,130 +10885,11 @@ impl SqliteConnection {
             };
 
             let from_rows_extra = if let Some(ref from_src) = stmt.from {
-                // Expose rowid/_rowid_/oid for single rowid-table FROM sources too (unless shadowed by a CTE).
-                let single_from_rowid_alias: Option<(String, Vec<&'static str>)> =
-                    if let xdb_parser::FromSource::Table(ft) = from_src {
-                        let shadowed_by_cte = ft.schema.is_none()
-                            && stmt.with.as_ref().is_some_and(|w| {
-                                w.ctes
-                                    .iter()
-                                    .any(|c| c.name.name.eq_ignore_ascii_case(&ft.name.name))
-                            });
-                        if !shadowed_by_cte
-                            && (ft.schema.is_none()
-                                || ft
-                                    .schema
-                                    .as_ref()
-                                    .is_some_and(|s| s.name.eq_ignore_ascii_case("main")))
-                        {
-                            if let Some(ftbl) = view.schema().table(&ft.name.name) {
-                                if !ftbl.without_rowid {
-                                    let falias = ft.alias.as_ref().unwrap_or(&ft.name).name.clone();
-                                    let mut synth = Vec::new();
-                                    for rname in ["rowid", "_rowid_", "oid"] {
-                                        if !ftbl
-                                            .columns
-                                            .iter()
-                                            .any(|c| c.name.eq_ignore_ascii_case(rname))
-                                        {
-                                            synth.push(rname);
-                                        }
-                                    }
-                                    if !synth.is_empty() {
-                                        Some((falias, synth))
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-
-                let mut cols_select = vec![ResultColumn::Star(xdb_parser::ResultStar {
-                    span: from_src.span(),
-                    table: None,
-                    exclude: None,
-                    replace: None,
-                })];
-                if let Some((ref falias, ref synth)) = single_from_rowid_alias {
-                    let rcol = synth[0];
-                    cols_select.push(ResultColumn::Expr(xdb_parser::ResultExpr {
-                        span: from_src.span(),
-                        expr: Expr::Column(xdb_parser::ColumnRef {
-                            span: from_src.span(),
-                            schema: None,
-                            table: Some(xdb_parser::Name {
-                                span: from_src.span(),
-                                name: falias.clone(),
-                                quote: xdb_parser::QuoteStyle::None,
-                            }),
-                            column: xdb_parser::Name {
-                                span: from_src.span(),
-                                name: rcol.to_string(),
-                                quote: xdb_parser::QuoteStyle::None,
-                            },
-                        }),
-                        alias: None,
-                        text: rcol.to_string(),
-                    }));
-                }
-                let from_select = SelectStmt {
-                    span: from_src.span(),
-                    with: stmt.with.clone(),
-                    body: SelectBody::Core(Box::new(SelectCore {
-                        span: from_src.span(),
-                        distinct: None,
-                        columns: cols_select,
-                        from: Some(from_src.clone()),
-                        where_clause: None,
-                        group_by: None,
-                        group_by_all: false,
-                        having: None,
-                        windows: None,
-                        from_first: false,
-                    })),
-                    order_by: None,
-                    order_by_all: None,
-                    limit: None,
-                };
-                let Some((mut ecols, mut erows)) =
-                    self.eval_select_stmt_detailed_in_dml(&view, &from_select, params, &qopts)?
+                let Some(rows) = self.rows_of_update_from(&view, stmt, from_src, params, &qopts)?
                 else {
                     return Ok(self.empty_exec_result());
                 };
-                if let Some((falias, synth)) = single_from_rowid_alias {
-                    // Replace the single appended `rowid` column with all missing rowid aliases.
-                    ecols.pop();
-                    for rname in &synth {
-                        ecols.push(ScopeColumn {
-                            table: Some(falias.clone()),
-                            name: (*rname).to_string(),
-                            affinity: Affinity::Integer,
-                            collation: "BINARY".to_string(),
-                            is_rowid_alias: true,
-                            holds_json: false,
-                        });
-                    }
-                    let extra_copies = synth.len().saturating_sub(1);
-                    if extra_copies > 0 {
-                        for er in &mut erows {
-                            if let Some(rv) = er.last().cloned() {
-                                for _ in 0..extra_copies {
-                                    er.push(rv.clone());
-                                }
-                            }
-                        }
-                    }
-                }
-                Some((ecols, erows))
+                Some(rows)
             } else {
                 None
             };
@@ -11518,48 +11344,9 @@ impl SqliteConnection {
                                 .zip(&old_row)
                                 .any(|(a, b)| !a.exact_eq(b));
                         if stmt.from.is_none() && (row_changed || set_may_change) {
-                            let view = self.live_view()?;
-                            let catalog = crate::sql::live_catalog_for(&view, &qopts);
-                            let sub_runner = CatalogSubqueryRunner::with_ctes(
-                                &catalog,
-                                &qopts,
-                                params,
-                                stmt.with.as_ref(),
-                            )?;
-                            let eval_env = EvalEnv::new(&qopts, params, &sub_runner)
-                                .with_saved_subqueries(&kept_subqueries)?;
-                            let mut full_vals = live_row.clone();
-                            if !table.without_rowid {
-                                let rid_v = old_rowid.map_or(SqlValue::Null, SqlValue::Int);
-                                while full_vals.len() < live_reval_scope_cols.len() {
-                                    full_vals.push(rid_v.clone());
-                                }
-                            }
-                            let t_scope_opt =
-                                self.trigger_ctx.as_ref().map(|t| t.as_eval_scope());
-                            let scope_storage: [EvalScope<'_>; 2];
-                            let scope_single: [EvalScope<'_>; 1];
-                            let scope: &[EvalScope<'_>] = if let Some(ts) = t_scope_opt {
-                                scope_storage =
-                                    [ts, EvalScope::simple(&live_reval_scope_cols, &full_vals)];
-                                &scope_storage
-                            } else {
-                                scope_single =
-                                    [EvalScope::simple(&live_reval_scope_cols, &full_vals)];
-                                &scope_single
-                            };
-                            let reval = apply_set_clauses_sql_err(
-                                table,
-                                old_rowid,
-                                &live_row,
-                                &stmt.set,
-                                scope,
-                                &eval_env,
-                            );
-                            eval_env.save_subqueries(&mut kept_subqueries);
-                            drop(eval_env);
-                            drop(sub_runner);
-                            drop(view);
+                            let row = (old_rowid, &live_row[..]);
+                            let (cols, kept) = (&live_reval_scope_cols, &mut kept_subqueries);
+                            let reval = self.eval_set_again(stmt, table, row, cols, kept, params, &qopts)?;
                             match reval {
                                 Ok((nr, nrow)) => {
                                     if !table.without_rowid && nr != old_rowid {
@@ -11746,7 +11533,8 @@ impl SqliteConnection {
             let mut row_replaced = ReplacedTracker::default();
             let mut pre_deleted_conflict = false;
             if has_replace_conflict && replaces_visibly {
-                match self.pre_delete_update_replace_conflicts(
+                self.nesting += COSTLY_LEVELS - 1;
+                let outcome = self.pre_delete_update_replace_conflicts(
                     table,
                     &dml,
                     wr_pk_idx,
@@ -11758,7 +11546,9 @@ impl SqliteConnection {
                     &qopts,
                     &mut row_replaced,
                     &mut pre_deleted_conflict,
-                ) {
+                );
+                self.nesting -= COSTLY_LEVELS - 1;
+                match outcome {
                     Ok(true) => {
                         match self.reload_live_row(table, &dml, old_rowid, &old_row, &qopts)? {
                             Some(live_old) => old_row = live_old,
@@ -11807,7 +11597,8 @@ impl SqliteConnection {
                 return Err(e);
             }
 
-            match self.insert_row_with_constraints(
+            self.nesting += COSTLY_LEVELS - 1;
+            let outcome = self.insert_row_with_constraints(
                 table,
                 &dml,
                 target_alias,
@@ -11827,7 +11618,9 @@ impl SqliteConnection {
                     || fk_incoming
                     || (table.without_rowid && has_replace_conflict),
                 false,
-            ) {
+            );
+            self.nesting -= COSTLY_LEVELS - 1;
+            match outcome {
                 Ok(RowWriteOutcome::Written {
                     final_rowid,
                     final_row,
@@ -11979,6 +11772,175 @@ impl SqliteConnection {
             changes: updated_count,
             last_insert_rowid: self.last_insert_rowid,
         })
+    }
+
+    /// Columns and rows of `from_src`, the `FROM` of an `UPDATE`. There are none if the statement
+    /// ends without doing anything.
+    #[inline(never)]
+    fn rows_of_update_from(
+        &mut self,
+        view: &SqliteDatabase,
+        stmt: &UpdateStmt,
+        from_src: &xdb_parser::FromSource,
+        params: &QueryParams,
+        qopts: &QueryOptions,
+    ) -> SqliteResult<Option<ColumnsAndRows>> {
+        // Expose rowid/_rowid_/oid for single rowid-table FROM sources too (unless shadowed by a CTE).
+        let single_from_rowid_alias: Option<(String, Vec<&'static str>)> =
+            if let xdb_parser::FromSource::Table(ft) = from_src {
+                let shadowed_by_cte = ft.schema.is_none()
+                    && stmt.with.as_ref().is_some_and(|w| {
+                        w.ctes
+                            .iter()
+                            .any(|c| c.name.name.eq_ignore_ascii_case(&ft.name.name))
+                    });
+                if !shadowed_by_cte
+                    && (ft.schema.is_none()
+                        || ft
+                            .schema
+                            .as_ref()
+                            .is_some_and(|s| s.name.eq_ignore_ascii_case("main")))
+                {
+                    if let Some(ftbl) = view.schema().table(&ft.name.name) {
+                        if !ftbl.without_rowid {
+                            let falias = ft.alias.as_ref().unwrap_or(&ft.name).name.clone();
+                            let mut synth = Vec::new();
+                            for rname in ["rowid", "_rowid_", "oid"] {
+                                if !ftbl
+                                    .columns
+                                    .iter()
+                                    .any(|c| c.name.eq_ignore_ascii_case(rname))
+                                {
+                                    synth.push(rname);
+                                }
+                            }
+                            if !synth.is_empty() {
+                                Some((falias, synth))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+        let mut cols_select = vec![ResultColumn::Star(xdb_parser::ResultStar {
+            span: from_src.span(),
+            table: None,
+            exclude: None,
+            replace: None,
+        })];
+        if let Some((ref falias, ref synth)) = single_from_rowid_alias {
+            let rcol = synth[0];
+            cols_select.push(ResultColumn::Expr(xdb_parser::ResultExpr {
+                span: from_src.span(),
+                expr: Expr::Column(xdb_parser::ColumnRef {
+                    span: from_src.span(),
+                    schema: None,
+                    table: Some(xdb_parser::Name {
+                        span: from_src.span(),
+                        name: falias.clone(),
+                        quote: xdb_parser::QuoteStyle::None,
+                    }),
+                    column: xdb_parser::Name {
+                        span: from_src.span(),
+                        name: rcol.to_string(),
+                        quote: xdb_parser::QuoteStyle::None,
+                    },
+                }),
+                alias: None,
+                text: rcol.to_string(),
+            }));
+        }
+        let from_select = SelectStmt {
+            span: from_src.span(),
+            with: stmt.with.clone(),
+            body: SelectBody::Core(Box::new(SelectCore {
+                span: from_src.span(),
+                distinct: None,
+                columns: cols_select,
+                from: Some(from_src.clone()),
+                where_clause: None,
+                group_by: None,
+                group_by_all: false,
+                having: None,
+                windows: None,
+                from_first: false,
+            })),
+            order_by: None,
+            order_by_all: None,
+            limit: None,
+        };
+        let Some((mut ecols, mut erows)) =
+            self.eval_select_stmt_detailed_in_dml(view, &from_select, params, qopts)?
+        else {
+            return Ok(None);
+        };
+        if let Some((falias, synth)) = single_from_rowid_alias {
+            // Replace the single appended `rowid` column with all missing rowid aliases.
+            ecols.pop();
+            for rname in &synth {
+                ecols.push(ScopeColumn {
+                    table: Some(falias.clone()),
+                    name: (*rname).to_string(),
+                    affinity: Affinity::Integer,
+                    collation: "BINARY".to_string(),
+                    is_rowid_alias: true,
+                    holds_json: false,
+                });
+            }
+            let extra_copies = synth.len().saturating_sub(1);
+            if extra_copies > 0 {
+                for er in &mut erows {
+                    if let Some(rv) = er.last().cloned() {
+                        for _ in 0..extra_copies {
+                            er.push(rv.clone());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Some((ecols, erows)))
+    }
+
+    /// Evaluates `SET` for a row as it is now. The outer error is one of preparing that.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn eval_set_again(
+        &mut self,
+        stmt: &UpdateStmt,
+        table: &TableInfo,
+        (rowid, row): (Option<i64>, &[SqlValue]),
+        scope_cols: &[ScopeColumn],
+        kept_subqueries: &mut KeptSubqueries,
+        params: &QueryParams,
+        qopts: &QueryOptions,
+    ) -> SqliteResult<Result<RowAndId, SqlError>> {
+        let view = self.live_view()?;
+        let catalog = crate::sql::live_catalog_for(&view, qopts);
+        let sub_runner =
+            CatalogSubqueryRunner::with_ctes(&catalog, qopts, params, stmt.with.as_ref())?;
+        let env =
+            EvalEnv::new(qopts, params, &sub_runner).with_saved_subqueries(kept_subqueries)?;
+        let mut vals = row.to_vec();
+        if !table.without_rowid {
+            let of_rowid = rowid.map_or(SqlValue::Null, SqlValue::Int);
+            vals.resize(vals.len().max(scope_cols.len()), of_rowid);
+        }
+        let own = EvalScope::simple(scope_cols, &vals);
+        let trigger = self.trigger_ctx.as_ref().map(|t| t.as_eval_scope());
+        let scope: Vec<_> = trigger.into_iter().chain([own]).collect();
+        let result = apply_set_clauses_sql_err(table, rowid, row, &stmt.set, &scope, &env);
+        env.save_subqueries(kept_subqueries);
+        Ok(result)
     }
 
     // ───────────────────────────── DML: DELETE ─────────────────────────────
@@ -13693,7 +13655,8 @@ impl SqliteConnection {
                                         return Err(e);
                                     }
                                     // Re-check all remaining PK/UNIQUE constraints on the updated row!
-                                    match self.insert_row_with_constraints(
+                                    self.nesting += COSTLY_LEVELS - 1;
+                                    let outcome = self.insert_row_with_constraints(
                                         table,
                                         dml,
                                         target_alias,
@@ -13712,7 +13675,9 @@ impl SqliteConnection {
                                             || fk_outgoing
                                             || fk_incoming,
                                         false,
-                                    ) {
+                                    );
+                                    self.nesting -= COSTLY_LEVELS - 1;
+                                    match outcome {
                                         Ok(RowWriteOutcome::Written {
                                             final_rowid,
                                             final_row,
@@ -14691,14 +14656,13 @@ impl SqliteConnection {
         }
     }
 
-    #[allow(clippy::type_complexity)]
     fn eval_select_stmt_detailed_in_dml(
         &mut self,
         view: &SqliteDatabase,
         stmt: &SelectStmt,
         params: &QueryParams,
         options: &QueryOptions,
-    ) -> SqliteResult<Option<(Vec<ScopeColumn>, Vec<Vec<SqlValue>>)>> {
+    ) -> SqliteResult<Option<ColumnsAndRows>> {
         let catalog = crate::sql::live_catalog_for(view, options);
         let res = if let Some(ref tctx) = self.trigger_ctx {
             let scope = [tctx.as_eval_scope()];
@@ -15670,6 +15634,46 @@ impl SqliteConnection {
         })
     }
 
+    /// The rowid for a new row without one, and whether it is above all others. `known_max` is
+    /// the greatest rowid, if it is known.
+    #[inline(never)]
+    fn next_rowid(
+        &mut self,
+        table: &TableInfo,
+        known_max: &mut Option<Option<i64>>,
+        autoinc_seq: Option<i64>,
+    ) -> SqliteResult<(i64, bool)> {
+        let max = match *known_max {
+            Some(max) => max,
+            None => *known_max.insert(table_max_rowid(&self.pager, table.root_page)?),
+        };
+        let next = self.allocate_next_rowid_with_max(table, max, autoinc_seq)?;
+        Ok((next, max.is_none_or(|m| next > m)))
+    }
+
+    /// The values of one row of `VALUES` in a trigger. The outer error is one of preparing them.
+    #[inline(never)]
+    fn eval_values_row(
+        &mut self,
+        items: &[Expr],
+        with: Option<&xdb_parser::WithClause>,
+        has_subqueries: bool,
+        params: &QueryParams,
+        qopts: &QueryOptions,
+    ) -> SqliteResult<Result<Vec<SqlValue>, SqlError>> {
+        let t_scope = self.trigger_ctx.as_ref().map(|t| t.as_eval_scope());
+        let scopes = t_scope.as_slice();
+        let values = |env: &EvalEnv<'_>| items.iter().map(|e| eval_expr(e, scopes, env)).collect();
+        if !has_subqueries {
+            return Ok(values(&EvalEnv::new(qopts, params, &NoSubqueries)));
+        }
+        let view = self.live_view()?;
+        let catalog = crate::sql::live_catalog_for(&view, qopts);
+        let sub_runner = CatalogSubqueryRunner::with_ctes(&catalog, qopts, params, with)?;
+        let env = EvalEnv::new(qopts, params, &sub_runner);
+        Ok(values(&env))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn fire_triggers(
         &mut self,
@@ -15684,7 +15688,6 @@ impl SqliteConnection {
         if triggers.is_empty() {
             return Ok(TriggerOutcome::Continue);
         }
-        let empty_params = QueryParams::empty();
         for tr in triggers {
             if tr.time != time || tr.event != event {
                 continue;
@@ -15708,40 +15711,15 @@ impl SqliteConnection {
                 self.pager.meter().charge_steps(1)?;
             }
 
-            self.active_triggers.push(tr.name.clone());
-            let prev_ctx = self.trigger_ctx.replace(Arc::clone(row_ctx));
-            let prev_changes = self.changes;
-            let prev_last_insert_rowid = self.last_insert_rowid;
-            let prev_ignore = self.trigger_ignore_signaled;
-            let prev_conflict = self.active_conflict_override;
-            self.trigger_ignore_signaled = false;
-            self.active_conflict_override = prev_conflict.or(outer_conflict);
-
-            let step_outcome = self.nested(|conn| {
-                // Evaluate optional `WHEN` expression against `OLD.*`/`NEW.*`.
+            let around = self.enter_trigger(tr, row_ctx, outer_conflict);
+            let step_outcome = self.nested(1, |conn| {
                 let schema = conn.pager.schema_gen().wrapping_add(1);
                 if let Some(ref when_expr) = tr.when {
-                    let mut qopts = conn.query_options(dialect);
-                    qopts.names_checked = tr.checked_in[0].load(Relaxed) == schema;
-                    let view = conn.live_view()?;
-                    let catalog = crate::sql::live_catalog_for(&view, &qopts);
-                    let sub_runner = CatalogSubqueryRunner::new(&catalog, &qopts, &empty_params);
-                    let env = EvalEnv::new(&qopts, &empty_params, &sub_runner);
-                    let scope = [row_ctx.as_eval_scope()];
-                    let res = eval_expr(when_expr, &scope, &env);
-                    drop(env);
-                    drop(sub_runner);
-                    drop(view);
-                    match res {
-                        Ok(v) => {
-                            tr.checked_in[0].store(schema, Relaxed);
-                            if !boolean_value(&v, false) {
-                                return Ok(TriggerOutcome::Continue);
-                            }
-                        }
-                        Err(e) => {
-                            return conn.handle_trigger_sql_err(e);
-                        }
+                    let checked_in = &tr.checked_in[0];
+                    if let Some(outcome) =
+                        conn.stopped_by_when(when_expr, checked_in, schema, row_ctx, dialect)?
+                    {
+                        return Ok(outcome);
                     }
                 }
 
@@ -15760,18 +15738,97 @@ impl SqliteConnection {
                 Ok(TriggerOutcome::Continue)
             });
 
-            self.active_triggers.pop();
-            self.trigger_ctx = prev_ctx;
-            self.changes = prev_changes;
-            self.last_insert_rowid = prev_last_insert_rowid;
-            self.trigger_ignore_signaled = prev_ignore;
-            self.active_conflict_override = prev_conflict;
+            self.leave_trigger(around);
 
             if step_outcome? == TriggerOutcome::Ignore {
                 return Ok(TriggerOutcome::Ignore);
             }
         }
         Ok(TriggerOutcome::Continue)
+    }
+
+    #[inline(never)]
+    fn enter_trigger(
+        &mut self,
+        tr: &CompiledTrigger,
+        row_ctx: &Arc<TriggerRowCtx>,
+        outer_conflict: Option<ConflictAction>,
+    ) -> AroundTrigger {
+        self.active_triggers.push(tr.name.clone());
+        let around = AroundTrigger {
+            ctx: self.trigger_ctx.replace(Arc::clone(row_ctx)),
+            changes: self.changes,
+            last_insert_rowid: self.last_insert_rowid,
+            ignore: self.trigger_ignore_signaled,
+            conflict: self.active_conflict_override,
+        };
+        self.trigger_ignore_signaled = false;
+        self.active_conflict_override = around.conflict.or(outer_conflict);
+        around
+    }
+
+    #[inline(never)]
+    fn leave_trigger(&mut self, around: AroundTrigger) {
+        self.active_triggers.pop();
+        self.trigger_ctx = around.ctx;
+        self.changes = around.changes;
+        self.last_insert_rowid = around.last_insert_rowid;
+        self.trigger_ignore_signaled = around.ignore;
+        self.active_conflict_override = around.conflict;
+    }
+
+    /// Evaluates `WHEN` against `OLD.*`/`NEW.*`: `Some` if the trigger's body doesn't run.
+    /// This and others here are not inlined, because what they keep on the stack would be held at
+    /// every level of nested triggers.
+    #[inline(never)]
+    fn stopped_by_when(
+        &mut self,
+        when_expr: &Expr,
+        checked_in: &std::sync::atomic::AtomicU64,
+        schema: u64,
+        row_ctx: &TriggerRowCtx,
+        dialect: Dialect,
+    ) -> SqliteResult<Option<TriggerOutcome>> {
+        let empty_params = QueryParams::empty();
+        let mut qopts = self.query_options(dialect);
+        qopts.names_checked = checked_in.load(Relaxed) == schema;
+        let view = self.live_view()?;
+        let catalog = crate::sql::live_catalog_for(&view, &qopts);
+        let sub_runner = CatalogSubqueryRunner::new(&catalog, &qopts, &empty_params);
+        let env = EvalEnv::new(&qopts, &empty_params, &sub_runner);
+        let scope = [row_ctx.as_eval_scope()];
+        let res = eval_expr(when_expr, &scope, &env);
+        drop(env);
+        drop(sub_runner);
+        drop(view);
+        match res {
+            Ok(v) => {
+                checked_in.store(schema, Relaxed);
+                Ok((!boolean_value(&v, false)).then_some(TriggerOutcome::Continue))
+            }
+            Err(e) => self.handle_trigger_sql_err(e).map(Some),
+        }
+    }
+
+    /// Runs a `SELECT` of a trigger: `Some` if it raised something that is not an error here.
+    #[inline(never)]
+    fn run_trigger_query(
+        &mut self,
+        select: &SelectStmt,
+        row_ctx: &TriggerRowCtx,
+        dialect: Dialect,
+    ) -> SqliteResult<Option<TriggerOutcome>> {
+        let qopts = self.query_options(dialect);
+        let view = self.live_view()?;
+        let catalog = crate::sql::live_catalog_for(&view, &qopts);
+        let scope = [row_ctx.as_eval_scope()];
+        let params = QueryParams::empty();
+        let result = execute_select_stmt_with_scopes(&catalog, select, &params, &qopts, &scope);
+        drop(view);
+        match result {
+            Ok(_) => Ok(None),
+            Err(e) => self.handle_trigger_sql_err(e).map(Some),
+        }
     }
 
     fn run_trigger_step(
@@ -15783,15 +15840,8 @@ impl SqliteConnection {
         let params = QueryParams::empty();
         match step {
             TriggerStep::Select(select) => {
-                let qopts = self.query_options(dialect);
-                let view = self.live_view()?;
-                let catalog = crate::sql::live_catalog_for(&view, &qopts);
-                let scope = [row_ctx.as_eval_scope()];
-                let result =
-                    execute_select_stmt_with_scopes(&catalog, select, &params, &qopts, &scope);
-                drop(view);
-                if let Err(e) = result {
-                    return self.handle_trigger_sql_err(e);
+                if let Some(outcome) = self.run_trigger_query(select, row_ctx, dialect)? {
+                    return Ok(outcome);
                 }
             }
             TriggerStep::Insert(insert) => {
@@ -16064,42 +16114,18 @@ impl SqliteConnection {
         if !self.foreign_keys {
             return Ok(());
         }
-        let incoming: Vec<(String, xdb_parser::ForeignKeyDefinition)> = {
-            let schema = self.schema_arc()?;
-            incoming_fks_for(&schema, &parent.name)
-                .into_iter()
-                .filter(|(n, _)| !skip_self || !n.eq_ignore_ascii_case(&parent.name))
-                .map(|(n, fk)| (n, fk.clone()))
-                .collect()
-        };
+        let mut incoming = self.incoming_foreign_keys(parent)?;
+        incoming.retain(|(n, _)| !skip_self || !n.eq_ignore_ascii_case(&parent.name));
         if incoming.is_empty() {
             return Ok(());
         }
         for (child_name, fk) in incoming {
             let pcids = resolve_parent_key_cids(&child_name, parent, &fk)?;
-            let mut old_pvals = Vec::with_capacity(pcids.len());
-            let mut any_null = false;
-            for &pcid in &pcids {
-                let v = old_row.get(pcid).cloned().unwrap_or(SqlValue::Null);
-                if v.is_null() {
-                    any_null = true;
-                    break;
-                }
-                old_pvals.push(v);
-            }
-            if any_null {
+            let Some((child_tbl, matches)) =
+                self.fk_child_rows(&child_name, &fk, parent, &pcids, old_row)?
+            else {
                 continue;
-            }
-            let (child_tbl, matches) = self.find_matching_fk_child_rows(
-                &child_name,
-                &fk,
-                parent,
-                &pcids,
-                &old_pvals,
-            )?;
-            if matches.is_empty() {
-                continue;
-            }
+            };
             let cnt = matches.len() as i64;
             match fk.on_delete {
                 ForeignKeyAction::Restrict => {
@@ -16130,20 +16156,7 @@ impl SqliteConnection {
                 }
                 ForeignKeyAction::SetDefault => {
                     self.adjust_fk_counter(fk.deferred, cnt);
-                    let mut qopts = self.query_options(dialect);
-                    qopts.in_trigger = false;
-                    let empty_params = QueryParams::empty();
-                    let mut dflts = Vec::with_capacity(fk.from.len());
-                    for &fcid in &fk.from {
-                        let v = if let Some(ref expr) =
-                            child_tbl.definition.columns[fcid].default_expr
-                        {
-                            eval_standalone_expr(expr, &empty_params, &qopts)?
-                        } else {
-                            child_tbl.columns[fcid].default_value.clone()
-                        };
-                        dflts.push(v);
-                    }
+                    let dflts = self.foreign_key_defaults(&child_tbl, &fk, dialect)?;
                     self.exec_fk_child_update(&child_tbl, &fk.from, &dflts, &matches, dialect)?;
                 }
             }
@@ -16162,13 +16175,7 @@ impl SqliteConnection {
         if !self.foreign_keys {
             return Ok(());
         }
-        let incoming: Vec<(String, xdb_parser::ForeignKeyDefinition)> = {
-            let schema = self.schema_arc()?;
-            incoming_fks_for(&schema, &parent.name)
-                .into_iter()
-                .map(|(n, fk)| (n, fk.clone()))
-                .collect()
-        };
+        let incoming = self.incoming_foreign_keys(parent)?;
         if incoming.is_empty() {
             return Ok(());
         }
@@ -16249,29 +16256,11 @@ impl SqliteConnection {
                 }
             }
             // 2. Check children referencing `old_pvals`.
-            let mut old_pvals = Vec::with_capacity(pcids.len());
-            let mut any_null = false;
-            for &pcid in &pcids {
-                let v = old_row.get(pcid).cloned().unwrap_or(SqlValue::Null);
-                if v.is_null() {
-                    any_null = true;
-                    break;
-                }
-                old_pvals.push(v);
-            }
-            if any_null {
+            let Some((child_tbl, matches)) =
+                self.fk_child_rows(&child_name, &fk, parent, &pcids, old_row)?
+            else {
                 continue;
-            }
-            let (child_tbl, matches) = self.find_matching_fk_child_rows(
-                &child_name,
-                &fk,
-                parent,
-                &pcids,
-                &old_pvals,
-            )?;
-            if matches.is_empty() {
-                continue;
-            }
+            };
             // For self-referencing FKs, the updated row itself was already accounted for by
             // `fk_check_child_row` (+1 on `new_row`), so don't double-count it in `cnt`,
             // while still passing it in `matches` so CASCADE/SET NULL/SET DEFAULT updates it!
@@ -16344,25 +16333,59 @@ impl SqliteConnection {
                     if non_self_cnt > 0 {
                         self.adjust_fk_counter(fk.deferred, non_self_cnt);
                     }
-                    let mut dflt_qopts = self.query_options(dialect);
-                    dflt_qopts.in_trigger = false;
-                    let empty_params = QueryParams::empty();
-                    let mut dflts = Vec::with_capacity(fk.from.len());
-                    for &fcid in &fk.from {
-                        let v = if let Some(ref expr) =
-                            child_tbl.definition.columns[fcid].default_expr
-                        {
-                            eval_standalone_expr(expr, &empty_params, &dflt_qopts)?
-                        } else {
-                            child_tbl.columns[fcid].default_value.clone()
-                        };
-                        dflts.push(v);
-                    }
+                    let dflts = self.foreign_key_defaults(&child_tbl, &fk, dialect)?;
                     self.exec_fk_child_update(&child_tbl, &fk.from, &dflts, &matches, dialect)?;
                 }
             }
         }
         Ok(())
+    }
+
+    /// The foreign keys that refer to `parent`, with the names of their tables.
+    #[inline(never)]
+    fn incoming_foreign_keys(
+        &self,
+        parent: &TableInfo,
+    ) -> SqliteResult<Vec<(String, xdb_parser::ForeignKeyDefinition)>> {
+        let schema = self.schema_arc()?;
+        let incoming = incoming_fks_for(&schema, &parent.name).into_iter();
+        Ok(incoming.map(|(n, fk)| (n, fk.clone())).collect())
+    }
+
+    /// What `SET DEFAULT` of `fk` sets its columns to.
+    #[inline(never)]
+    fn foreign_key_defaults(
+        &self,
+        child: &TableInfo,
+        fk: &xdb_parser::ForeignKeyDefinition,
+        dialect: Dialect,
+    ) -> SqliteResult<Vec<SqlValue>> {
+        let mut qopts = self.query_options(dialect);
+        qopts.in_trigger = false;
+        let params = QueryParams::empty();
+        let default = |&cid: &usize| match &child.definition.columns[cid].default_expr {
+            Some(expr) => eval_standalone_expr(expr, &params, &qopts),
+            None => Ok(child.columns[cid].default_value.clone()),
+        };
+        fk.from.iter().map(default).collect()
+    }
+
+    /// The child table and those of its rows that refer to `parent_row`, if there are any.
+    #[inline(never)]
+    fn fk_child_rows(
+        &self,
+        child_name: &str,
+        fk: &xdb_parser::ForeignKeyDefinition,
+        parent: &TableInfo,
+        pcids: &[usize],
+        parent_row: &[SqlValue],
+    ) -> SqliteResult<Option<(Arc<TableInfo>, Vec<RowAndId>)>> {
+        let key = |&pcid: &usize| parent_row.get(pcid).filter(|v| !v.is_null()).cloned();
+        let Some(key) = pcids.iter().map(key).collect::<Option<Vec<_>>>() else {
+            return Ok(None);
+        };
+        let (child, rows) = self.find_matching_fk_child_rows(child_name, fk, parent, pcids, &key)?;
+        Ok((!rows.is_empty()).then_some((child, rows)))
     }
 
     /// The child table and those of its rows that refer to the parent key `parent_vals`.
@@ -16459,6 +16482,24 @@ impl SqliteConnection {
         parts.join(" AND ")
     }
 
+    /// `head` with a `WHERE` that chooses one row, and the parameters of both.
+    #[inline(never)]
+    fn statement_for_fk_row(
+        head: &str,
+        child: &TableInfo,
+        rowid: Option<i64>,
+        row: &[SqlValue],
+        param_start: usize,
+        mut params: Vec<SqlValue>,
+    ) -> SqliteResult<Box<(Statement, QueryParams)>> {
+        let condition =
+            Self::build_fk_row_where_clause(child, rowid, row, param_start, &mut params);
+        let parsed = parse_statement(&format!("{head} WHERE {condition}"), &ParseOptions::default())
+            .map_err(|e| SqliteError::Sql(e.to_string()))?;
+        Ok(Box::new((parsed, QueryParams::positional(params))))
+    }
+
+    #[inline(never)]
     fn exec_fk_child_delete(
         &mut self,
         child: &TableInfo,
@@ -16470,17 +16511,12 @@ impl SqliteConnection {
         let prev_last_rid = self.last_insert_rowid;
         let prev_tctx = self.trigger_ctx.take();
         let prev_conflict = self.active_conflict_override.take();
-        let res = self.nested(|conn| {
+        let res = self.nested(1, |conn| {
             for (rid, row) in matches {
-                let mut pvals = Vec::new();
-                let where_sql =
-                    Self::build_fk_row_where_clause(child, *rid, row, 1, &mut pvals);
-                let sql = format!("DELETE FROM \"{tname}\" WHERE {where_sql}");
-                let parsed = parse_statement(&sql, &ParseOptions::default())
-                    .map_err(|e| SqliteError::Sql(e.to_string()))?;
-                if let Statement::Delete(del) = parsed {
-                    let qp = QueryParams::positional(pvals);
-                    let _ = conn.exec_delete(&del, &qp, dialect)?;
+                let head = format!("DELETE FROM \"{tname}\"");
+                let of_row = Self::statement_for_fk_row(&head, child, *rid, row, 1, Vec::new())?;
+                if let (Statement::Delete(del), qp) = &*of_row {
+                    conn.exec_delete(del, qp, dialect)?;
                 }
             }
             Ok(())
@@ -16492,6 +16528,7 @@ impl SqliteConnection {
         res
     }
 
+    #[inline(never)]
     fn exec_fk_child_update(
         &mut self,
         child: &TableInfo,
@@ -16513,22 +16550,13 @@ impl SqliteConnection {
         let prev_tctx = self.trigger_ctx.take();
         // Per SQLite: actions of foreign keys, and what their triggers do, stop at conflicts.
         let prev_conflict = self.active_conflict_override.replace(ConflictAction::Abort);
-        let res = self.nested(|conn| {
+        let res = self.nested(COSTLY_LEVELS, |conn| {
             for (rid, row) in matches {
-                let mut pvals = new_vals.to_vec();
-                let where_sql = Self::build_fk_row_where_clause(
-                    child,
-                    *rid,
-                    row,
-                    where_param_start,
-                    &mut pvals,
-                );
-                let sql = format!("UPDATE \"{tname}\" SET {set_sql} WHERE {where_sql}");
-                let parsed = parse_statement(&sql, &ParseOptions::default())
-                    .map_err(|e| SqliteError::Sql(e.to_string()))?;
-                if let Statement::Update(upd) = parsed {
-                    let qp = QueryParams::positional(pvals);
-                    let _ = conn.exec_update(&upd, &qp, dialect)?;
+                let head = format!("UPDATE \"{tname}\" SET {set_sql}");
+                let (start, new_vals) = (where_param_start, new_vals.to_vec());
+                let of_row = Self::statement_for_fk_row(&head, child, *rid, row, start, new_vals)?;
+                if let (Statement::Update(upd), qp) = &*of_row {
+                    conn.exec_update(upd, qp, dialect)?;
                 }
             }
             Ok(())
@@ -17814,6 +17842,17 @@ fn resolve_conflict(
         OnError::Ignore => ConflictAction::Ignore,
         OnError::Replace => ConflictAction::Replace,
     }
+}
+
+type ColumnsAndRows = (Vec<ScopeColumn>, Vec<Vec<SqlValue>>);
+
+/// What a trigger changes on the connection while it runs, as it was before.
+struct AroundTrigger {
+    ctx: Option<Arc<TriggerRowCtx>>,
+    changes: i64,
+    last_insert_rowid: i64,
+    ignore: bool,
+    conflict: Option<ConflictAction>,
 }
 
 #[derive(Default)]

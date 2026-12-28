@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build hardened XDB WebAssembly release artifacts (web + nodejs),
-# optimize with wasm-opt -Oz, Brotli-compress, verify under Node.js,
+# optimize with wasm-opt -O3, Brotli-compress, verify under Node.js,
 # and emit SHA256SUMS into crates/xdb-wasm/dist/.
 set -euo pipefail
 
@@ -40,18 +40,24 @@ to_node_path() {
 }
 
 if command -v wasm-opt >/dev/null 2>&1; then
-  echo "=== Running wasm-opt -Oz"
-  wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals \
-    "$WEB_DIR/xdb_wasm_bg.wasm" -o "$WEB_DIR/xdb_wasm_bg.opt.wasm"
-  mv "$WEB_DIR/xdb_wasm_bg.opt.wasm" "$WEB_DIR/xdb_wasm_bg.wasm"
-  wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals \
-    "$NODE_DIR/xdb_wasm_bg.wasm" -o "$NODE_DIR/xdb_wasm_bg.opt.wasm"
-  mv "$NODE_DIR/xdb_wasm_bg.opt.wasm" "$NODE_DIR/xdb_wasm_bg.wasm"
+  echo "=== Running wasm-opt -O3"
+  # The second option keeps large functions apart that are only called in one place. Inlined into
+  # the functions that nested triggers go through, they would take stack at every level.
+  optimize() {
+    wasm-opt -O3 --one-caller-inline-max-function-size 300 \
+      --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals \
+      "$1/xdb_wasm_bg.wasm" -o "$1/xdb_wasm_bg.opt.wasm"
+    mv "$1/xdb_wasm_bg.opt.wasm" "$1/xdb_wasm_bg.wasm"
+  }
+  optimize "$WEB_DIR" &
+  web_pid=$!
+  optimize "$NODE_DIR"
+  wait "$web_pid"
 elif [[ "${REQUIRE_WASM_OPT:-0}" = "1" ]]; then
   echo "ERROR: wasm-opt not found on PATH (REQUIRE_WASM_OPT=1)" >&2
   exit 1
 else
-  echo "WARNING: wasm-opt not found on PATH; skipping Binaryen -Oz optimization" >&2
+  echo "WARNING: wasm-opt not found on PATH; skipping Binaryen -O3 optimization" >&2
 fi
 
 echo "=== Verifying xdb-wasm (nodejs target) under Node.js"
@@ -84,6 +90,11 @@ conn.close();
 conn.free();
 console.log('ok: xdb-wasm Node smoke verification passed (' + exported.length + ' exported bytes)');
 EOF
+
+if command -v wasm-opt >/dev/null 2>&1; then
+  echo "=== Checking that nested triggers fit the stack of a browser's worker"
+  node --stack-size=480 check-nesting.cjs "$(to_node_path "$NODE_DIR/xdb_wasm.js")"
+fi
 
 echo "=== Packaging versioned release assets into $OUT_DIR"
 cp "$WEB_DIR/xdb_wasm_bg.wasm" "$OUT_DIR/xdb-${VERSION}-wasm.wasm"
