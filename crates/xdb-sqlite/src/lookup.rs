@@ -1,7 +1,9 @@
 //! Lookups by rowid or by the leading columns of an index, with cursors that stay open between
 //! them. They can end with a range.
 
-use xdb_core::value::{BuiltinCollation, Collation};
+use std::cmp::Ordering;
+
+use xdb_core::value::{mem_compare, BuiltinCollation, Collation};
 use xdb_core::{Meter, SqlValue};
 use xdb_sql::{Bound, PreparedLookup, RowOrder, SqlError, SqlResult, TableScanHint, VisitRow};
 
@@ -20,6 +22,9 @@ fn charge(meter: Option<&dyn Meter>) -> SqlResult<()> {
     }
     Ok(())
 }
+
+/// After this many entries with the key looked up, find out how many more there are on the page.
+const ENTRIES_TO_LOOK_AT: u32 = 6;
 
 /// Values for the leading columns of an index, and bounds for the column after them.
 type IndexKey<'h> = (&'h [SqlValue], Option<(&'h Bound, &'h Bound)>);
@@ -174,7 +179,7 @@ impl Rows {
         let Self::ByRowid(_, place) = self else {
             return Ok(None);
         };
-        match entry.value(*place).map_err(map_sqlite_err)?.as_i64() {
+        match entry.rowid(*place).map_err(map_sqlite_err)? {
             None => Err(map_sqlite_err(SqliteError::corrupt(
                 "index entry without a rowid",
             ))),
@@ -354,18 +359,14 @@ impl IndexLookup {
         };
         Ok((found, has_end))
     }
-}
 
-impl PreparedLookup for IndexLookup {
-    fn visit(
+    /// Visit the rows with this key. Returns false if `visit` wants no more.
+    fn visit_key(
         &mut self,
-        hint: &TableScanHint,
+        key: IndexKey<'_>,
         meter: Option<&dyn Meter>,
         visit: &mut VisitRow<'_>,
-    ) -> SqlResult<()> {
-        let Some((_, key)) = index_key(hint) else {
-            return Err(map_sqlite_err(SqliteError::misuse("not an index lookup")));
-        };
+    ) -> SqlResult<bool> {
         let (mut more, has_end) = self.start(key).map_err(map_sqlite_err)?;
         let equal = if self.backward { 1 } else { -1 };
         if key.1.is_none() {
@@ -373,12 +374,27 @@ impl PreparedLookup for IndexLookup {
             self.to.default_rc = equal;
         }
         let mut first = true;
+        // How many of the next entries are known to be within, and after how many more it pays to
+        // find that out.
+        let mut within = 0;
+        let mut looks_left = ENTRIES_TO_LOOK_AT;
         while more {
             charge(meter)?;
-            if has_end {
+            if within > 0 {
+                within -= 1;
+            } else if has_end {
                 let c = self.entries.compare(&mut self.to).map_err(map_sqlite_err)?;
                 if (c < 0) == self.backward {
                     break;
+                }
+                looks_left -= 1;
+                if looks_left == 0 {
+                    looks_left = 1;
+                    if !self.backward {
+                        let end = &mut self.to;
+                        let run = self.entries.run_on_page(|entry| Ok(entry.compare(end)? < 0));
+                        within = run.map_err(map_sqlite_err)?;
+                    }
                 }
             }
             if self.skip > 0 {
@@ -400,11 +416,26 @@ impl PreparedLookup for IndexLookup {
                     first = false;
                 }
                 if !visit(rowid, &self.buf)? {
-                    break;
+                    return Ok(false);
                 }
             }
             more = self.step().map_err(map_sqlite_err)?;
         }
+        Ok(true)
+    }
+}
+
+impl PreparedLookup for IndexLookup {
+    fn visit(
+        &mut self,
+        hint: &TableScanHint,
+        meter: Option<&dyn Meter>,
+        visit: &mut VisitRow<'_>,
+    ) -> SqlResult<()> {
+        let Some((_, key)) = index_key(hint) else {
+            return Err(map_sqlite_err(SqliteError::misuse("not an index lookup")));
+        };
+        self.visit_key(key, meter, visit)?;
         Ok(())
     }
 
@@ -531,6 +562,61 @@ impl SqliteSqlCatalog<'_> {
         lookup.skip = skip;
         lookup.visit(hint, meter, visit)?;
         Ok(true)
+    }
+
+    /// Visit the rows that have any of `keys` in the leading columns of an index, by key. Returns
+    /// `false`, having visited nothing, if the index cannot be used for that or if two keys are the
+    /// same.
+    pub(crate) fn visit_keys(
+        &self,
+        reader: &TableReader,
+        index_name: &str,
+        keys: &[&[SqlValue]],
+        cids: &[usize],
+        meter: Option<&dyn Meter>,
+        visit: &mut VisitRow<'_>,
+    ) -> SqlResult<bool> {
+        let Some(first) = keys.first() else {
+            return Ok(true);
+        };
+        if keys.iter().any(|key| key.len() != first.len()) || self.has_twice(index_name, keys) {
+            return Ok(false);
+        }
+        let hint = TableScanHint::IndexEq {
+            index_name: index_name.to_string(),
+            values: first.to_vec(),
+        };
+        let Some(mut lookup) = IndexLookup::new(self, reader, &hint, None, cids)? else {
+            return Ok(false);
+        };
+        for key in keys {
+            if !lookup.visit_key((key, None), meter, visit)? {
+                break;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Is one of `keys` equal to another one, as far as can be told?
+    fn has_twice(&self, index_name: &str, keys: &[&[SqlValue]]) -> bool {
+        let index = self.db.index(index_name);
+        let key_info = index.and_then(|index| index.key_info(Some(&self.options.collations)));
+        let Ok(key_info) = key_info else {
+            return true;
+        };
+        let compare = |a: &&[SqlValue], b: &&[SqlValue]| {
+            let columns = a.iter().zip(*b).zip(&key_info.collations);
+            columns
+                .map(|((a, b), collation)| mem_compare(a, b, collation.as_ref()))
+                .find(|c| c.is_ne())
+                .unwrap_or(Ordering::Equal)
+        };
+        if keys.is_sorted_by(|a, b| compare(a, b).is_lt()) {
+            return false;
+        }
+        let mut sorted = keys.to_vec();
+        sorted.sort_unstable_by(compare);
+        !sorted.is_sorted_by(|a, b| compare(a, b).is_lt())
     }
 
     pub(crate) fn lookup_for(

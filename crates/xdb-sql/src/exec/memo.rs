@@ -10,6 +10,7 @@ use std::cell::RefCell;
 use super::hashing::{charge_looks, finish, hash_value, KeyIndex};
 use super::probe::{suits, OuterColumn};
 use super::*;
+use crate::eval::membership::is_identical;
 use crate::eval::{Probe, Probed};
 use xdb_core::value::BuiltinCollation;
 
@@ -47,17 +48,6 @@ pub(super) struct Memo<'x> {
     rows_read: u64,
     /// It does not pay.
     is_off: bool,
-}
-
-/// Is one the same as the other to every function?
-fn is_identical(a: &SqlValue, b: &SqlValue) -> bool {
-    match (a, b) {
-        (SqlValue::Null, SqlValue::Null) => true,
-        (SqlValue::Int(a), SqlValue::Int(b)) => a == b,
-        (SqlValue::Real(a), SqlValue::Real(b)) => a.to_bits() == b.to_bits(),
-        (SqlValue::Text(a), SqlValue::Text(b)) | (SqlValue::Blob(a), SqlValue::Blob(b)) => a == b,
-        _ => false,
-    }
 }
 
 fn are_identical<'v>(kept: &[SqlValue], now: impl Iterator<Item = &'v SqlValue>) -> bool {

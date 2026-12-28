@@ -195,8 +195,8 @@ pub struct RowOrder<'a> {
 #[derive(Debug, Clone)]
 pub struct IndexedValue {
     pub value: SqlValue,
-    /// The first row that has the value, if the index has only this column. In a table without
-    /// rowids, the number of the value in the index.
+    /// The first row that has the value, if the rows were asked for in order or the index has only
+    /// this column. In a table without rowids, the number of the value in the index.
     pub first_rowid: i64,
     /// How many rows have it. Only right if that was asked for.
     pub count: u64,
@@ -331,12 +331,13 @@ pub trait SqlCatalog {
     }
 
     /// The different values of the first column of an index, in the order of the first rows that
-    /// have them, or in any order if the index has more columns. `None` if storage cannot tell, or
-    /// if there are so many that this is no faster than reading the table.
+    /// have them if that is asked for or if the index has no more columns. `None` if storage cannot
+    /// tell, or if there are so many keys that this is no faster than reading the table.
     fn values_in_index(
         &self,
         _schema: Option<&str>,
         _index_name: &str,
+        _in_row_order: bool,
         _with_counts: bool,
         _meter: Option<&dyn Meter>,
     ) -> SqlResult<Option<Vec<IndexedValue>>> {

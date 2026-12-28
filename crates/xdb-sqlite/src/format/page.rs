@@ -1,7 +1,8 @@
 //! B-tree page decoding (`fileformat2 §1.6`; `btree.c:1193-2248`).
 
 use std::cmp::Ordering;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+use std::sync::{Arc, OnceLock};
 
 use super::db_header::DatabaseInfo;
 use super::varint::{get_payload_size_varint, get_varint};
@@ -111,6 +112,23 @@ pub(crate) struct RowidPlace {
     pub not_before: usize,
 }
 
+/// After this many searches of an interior page its rowids are worth decoding all at once.
+const SEARCHES_BEFORE_KEYS: u32 = 8;
+
+/// The rowids on an interior page of a table that is searched often.
+#[derive(Debug, Default)]
+struct DecodedKeys {
+    searches: AtomicU32,
+    /// Empty if they cannot be read.
+    keys: OnceLock<Box<[i64]>>,
+}
+
+impl Clone for DecodedKeys {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
 /// Immutable parsed view over one SQLite B-tree page.
 #[derive(Debug, Clone)]
 pub struct BtreePage {
@@ -134,6 +152,28 @@ pub struct BtreePage {
     pub usable_size: usize,
     pub cell_first: usize,
     pub cell_last: usize,
+    decoded: DecodedKeys,
+}
+
+/// [`BtreePage::search_rowid`] in the rowids of all its cells, of which there is at least one.
+fn search_keys(keys: &[i64], rowid: i64, looks: &mut u64) -> RowidPlace {
+    let (mut from, mut size) = (0, keys.len());
+    loop {
+        let half = (size - 1) / 2;
+        let cell = from + half;
+        *looks += 1;
+        let key = keys[cell];
+        let is_before = key < rowid;
+        from = if is_before { cell + 1 } else { from };
+        size = if is_before { size - half - 1 } else { half };
+        if key == rowid || size == 0 {
+            return RowidPlace {
+                cell,
+                order: key.cmp(&rowid),
+                not_before: from + usize::from(key == rowid) * half,
+            };
+        }
+    }
 }
 
 impl BtreePage {
@@ -210,6 +250,7 @@ impl BtreePage {
             usable_size,
             cell_first,
             cell_last,
+            decoded: DecodedKeys::default(),
         })
     }
 
@@ -417,30 +458,68 @@ impl BtreePage {
     }
 
     /// Search for `rowid` among the cells of a table page, which has at least one. Adds the number
-    /// of cells that a binary search looks at to `looks`.
-    pub(crate) fn search_rowid(&self, rowid: i64, looks: &mut u64) -> SqliteResult<RowidPlace> {
-        let (not_before, is_there) = self.first_not_before(rowid)?;
-        let (mut from, mut to) = (0usize, self.n_cell);
-        loop {
-            let cell = (from + to - 1) / 2;
-            *looks += 1;
-            let order = match cell.cmp(&not_before) {
-                Ordering::Equal if !is_there => Ordering::Greater,
-                order => order,
-            };
-            match order {
-                Ordering::Less => from = cell + 1,
-                Ordering::Equal => from = cell,
-                Ordering::Greater => to = cell,
+    /// of cells that a binary search looks at to `looks`. `below` is the largest rowid that can
+    /// be on the page before.
+    pub(crate) fn search_rowid(
+        &self,
+        rowid: i64,
+        below: Option<i64>,
+        looks: &mut u64,
+    ) -> SqliteResult<RowidPlace> {
+        if !self.is_leaf {
+            if let Some(keys) = self.decoded_keys() {
+                return Ok(search_keys(keys, rowid, looks));
             }
-            if order == Ordering::Equal || from >= to {
+        }
+        // Rowids mostly follow each other without gaps.
+        let place = below.and_then(|below| usize::try_from(rowid.checked_sub(below)? - 1).ok());
+        let guess = place.filter(|&cell| cell < self.n_cell);
+        let (not_before, is_there) = match guess {
+            Some(cell) if self.short_rowid_at(cell) == Some(rowid) => (cell, true),
+            _ => self.first_not_before(rowid)?,
+        };
+        let (mut from, mut size) = (0usize, self.n_cell);
+        loop {
+            let half = (size - 1) / 2;
+            let cell = from + half;
+            *looks += 1;
+            if is_there && cell == not_before {
                 return Ok(RowidPlace {
                     cell,
-                    order,
+                    order: Ordering::Equal,
+                    not_before,
+                });
+            }
+            let is_before = cell < not_before;
+            from = if is_before { cell + 1 } else { from };
+            size = if is_before { size - half - 1 } else { half };
+            if size == 0 {
+                return Ok(RowidPlace {
+                    cell,
+                    order: if is_before { Ordering::Less } else { Ordering::Greater },
                     not_before,
                 });
             }
         }
+    }
+
+    #[inline]
+    fn decoded_keys(&self) -> Option<&[i64]> {
+        let keys = match self.decoded.keys.get() {
+            Some(keys) => keys,
+            None => self.decode_keys()?,
+        };
+        (!keys.is_empty()).then_some(keys)
+    }
+
+    #[cold]
+    fn decode_keys(&self) -> Option<&[i64]> {
+        let searches = self.decoded.searches.fetch_add(1, AtomicOrdering::Relaxed);
+        if searches < SEARCHES_BEFORE_KEYS {
+            return None;
+        }
+        let keys = || (0..self.n_cell).map(|i| self.rowid_at(i).ok()).collect::<Option<_>>();
+        Some(self.decoded.keys.get_or_init(|| keys().unwrap_or_default()))
     }
 
     /// The first cell whose rowid is not less than `rowid`, and whether it is the same.

@@ -335,13 +335,10 @@ impl QueryExec<'_> {
         }
         let schema = ft.schema.as_ref().map(|n| n.name.as_str());
         let pk = self.key_of_table(schema, tmeta)?;
-        let index = pk.iter().chain(&tmeta.indexes).find(|ix| {
-            let has_order = if tmeta.has_rowid {
-                ix.key_columns.len() == 1
-            } else {
-                // The primary key has the order of the table.
-                pk.as_ref().is_some_and(|pk| std::ptr::eq(pk, *ix))
-            };
+        let usable = pk.iter().chain(&tmeta.indexes).filter(|ix| {
+            // Without rowids, only the primary key has the order of the table.
+            let has_order = tmeta.has_rowid
+                || pk.as_ref().is_some_and(|pk| std::ptr::eq(pk, *ix));
             let tells_apart = |name: &str| {
                 let own = self.options.collations.find(name).and_then(Equality::new);
                 own.is_some_and(|own| {
@@ -354,11 +351,12 @@ impl QueryExec<'_> {
                 && (has_order || !order_matters)
                 && tells_apart(&ix.key_collations[0])
         });
-        let Some(index) = index else {
+        let Some(index) = usable.min_by_key(|ix| ix.key_columns.len()) else {
             return Ok(None);
         };
-        let meter = self.options.meter.as_deref();
-        let values = (self.catalog).values_in_index(schema, &index.name, with_counts, meter)?;
+        let (name, meter) = (&index.name, self.options.meter.as_deref());
+        let values =
+            (self.catalog).values_in_index(schema, name, order_matters, with_counts, meter)?;
         Ok(values.map(|values| (column, values)))
     }
 

@@ -16,7 +16,8 @@ use xdb_parser::{
 };
 
 use super::{
-    build_1col_lookup_from_vals, expr_collation_ref, is_valid_schema_name, EvalEnv, EvalScope, ExprCollation,
+    build_1col_lookup_from_vals, expr_collation_ref, is_valid_schema_name, membership::ColumnsIn,
+    select_key, EvalEnv, EvalScope, ExprCollation,
     InLookupIndex, RowExpr, ScopeColumn, SortedInLookup,
 };
 use crate::catalog::QueryOptions;
@@ -86,6 +87,12 @@ enum CompiledRowPredKind<'ast, 'env> {
         col: usize,
         not: bool,
         state: Box<InSelectPredState<'ast, 'env>>,
+    },
+    ColsInSelect {
+        not: bool,
+        select: &'ast SelectStmt,
+        shape: Rc<RowShape>,
+        test: Box<ColumnsIn<'env>>,
     },
     Other {
         expr: Cow<'ast, Expr>,
@@ -618,7 +625,7 @@ impl<'ast, 'env> CompiledRowPredKind<'ast, 'env> {
                 shape,
                 prepared,
             },
-            K::ColInSelect { .. } => return None,
+            K::ColInSelect { .. } | K::ColsInSelect { .. } => return None,
         })
     }
 
@@ -660,7 +667,9 @@ impl<'ast, 'env> CompiledRowPredKind<'ast, 'env> {
             CompiledRowPredKind::And(parts) | CompiledRowPredKind::Or(parts) => {
                 parts.iter().any(Self::needs_validation)
             }
-            CompiledRowPredKind::ColInSelect { .. } | CompiledRowPredKind::Other { .. } => true,
+            CompiledRowPredKind::ColInSelect { .. }
+            | CompiledRowPredKind::ColsInSelect { .. }
+            | CompiledRowPredKind::Other { .. } => true,
             _ => false,
         }
     }
@@ -830,6 +839,22 @@ impl<'ast, 'env> CompiledRowPredKind<'ast, 'env> {
                 } else {
                     lo_ok == Some(true) && hi_ok == Some(true)
                 })
+            }
+            CompiledRowPredKind::ColsInSelect {
+                not,
+                select,
+                shape,
+                test,
+            } => {
+                let rows = || {
+                    let cached =
+                        env.get_cached_select_verified(select, &[], select_key(select), false)?;
+                    cached.ok_or_else(|| {
+                        SqlError::runtime("unexpected correlated subquery in compiled predicate")
+                    })
+                };
+                let found = test.test(values, &shape.columns, rows, env)?;
+                Ok(found.is_some_and(|found| found != *not))
             }
             CompiledRowPredKind::ColInSelect { col, not, state } => {
                 if env.fn_ctx.meter.is_some() {
@@ -1153,6 +1178,14 @@ impl<'env> Compiler<'_, '_, 'env> {
         if !is_row_local(expr, self.env.options) {
             return Ok(None);
         }
+        Ok(Some(CompiledRowPredKind::Other {
+            expr: Cow::Borrowed(expr),
+            shape: self.shape(),
+            prepared: Box::default(),
+        }))
+    }
+
+    fn shape(&self) -> Rc<RowShape> {
         let shape = self.shape.get_or_init(|| {
             Rc::new(RowShape {
                 columns: self.columns.to_vec(),
@@ -1160,11 +1193,7 @@ impl<'env> Compiler<'_, '_, 'env> {
                 source_ids: self.source_ids.to_vec(),
             })
         });
-        Ok(Some(CompiledRowPredKind::Other {
-            expr: Cow::Borrowed(expr),
-            shape: Rc::clone(shape),
-            prepared: Box::default(),
-        }))
+        Rc::clone(shape)
     }
 
     /// The forms that test one column.
@@ -1317,7 +1346,11 @@ impl<'env> Compiler<'_, '_, 'env> {
                 if !env.cache_subqueries {
                     return Ok(None);
                 }
-                let Some(col) = self.column(operand) else {
+                let columns: Option<Vec<usize>> = match operand.as_ref() {
+                    Expr::Vector { items, .. } => items.iter().map(|e| self.column(e)).collect(),
+                    one => self.column(one).map(|col| vec![col]),
+                };
+                let Some(columns) = columns else {
                     return Ok(None);
                 };
                 let mut sample = EvalScope::simple(self.columns, &[]);
@@ -1331,6 +1364,14 @@ impl<'env> Compiler<'_, '_, 'env> {
                 // Defer subquery execution until the first row actually reaches this predicate
                 // (so 0-row tables and short-circuited `AND` branches never evaluate runtime
                 // subquery errors; compile-time schema validation is run by callers).
+                let &[col] = columns.as_slice() else {
+                    return Ok(Some(CompiledRowPredKind::ColsInSelect {
+                        not: *not,
+                        select: select.as_ref(),
+                        shape: self.shape(),
+                        test: Box::new(ColumnsIn::new(columns)),
+                    }));
+                };
                 let col_aff = self.columns[col].affinity;
                 let col_coll = (!self.columns[col].collation.is_empty())
                     .then(|| self.columns[col].collation.clone());

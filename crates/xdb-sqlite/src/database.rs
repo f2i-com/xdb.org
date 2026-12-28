@@ -795,6 +795,30 @@ fn decode_int_serial_inline(payload: &[u8], st: u32, off: usize) -> Option<i64> 
     }
 }
 
+/// The last value of a record with this many `fields`. `None` if it is no integer or if the record
+/// has to be read in the general way.
+#[inline]
+fn last_integer(record: &[u8], fields: usize) -> Option<i64> {
+    let (&header_size, rest) = record.split_first()?;
+    if usize::from(header_size) != fields + 1 {
+        return None;
+    }
+    let types = rest.get(..fields)?;
+    let mut start = 0;
+    let mut end = fields + 1;
+    for &serial_type in types {
+        if serial_type >= 0x80 {
+            return None;
+        }
+        start = end;
+        end += serial_type_length(u32::from(serial_type));
+    }
+    if end != record.len() {
+        return None;
+    }
+    decode_int_serial_inline(record, u32::from(*types.last()?), start)
+}
+
 #[derive(Debug)]
 enum RowCursorInner {
     Rowid(Box<TableCursor>),
@@ -1222,6 +1246,17 @@ impl RowCursor {
                     let (st, s_off, e_off) = slots[f];
                     let s_off = s_off as usize;
                     let e_off = e_off as usize;
+                    if st >= 13 && st % 2 == 1 && enc == TextEncoding::Utf8 {
+                        // The text of the row before can make room for one of the same length.
+                        let text = &payload[s_off..e_off];
+                        match &mut buf[cid] {
+                            SqlValue::Text(old) if old.len() == text.len() => {
+                                old.copy_from_slice(text);
+                            }
+                            other => *other = SqlValue::Text(text.into()),
+                        }
+                        continue;
+                    }
                     let v = if let Some(iv) = decode_int_serial_inline(payload, st, s_off) {
                         SqlValue::Int(iv)
                     } else {
@@ -1845,6 +1880,34 @@ impl IndexEntryCursor {
         }
         self.cur.move_on_leaf(outside);
         Ok(((outside - here) as u64, true))
+    }
+
+    /// How many entries after the current one, no further than to the end of the page, `within`
+    /// accepts as well. It must reject all entries after the first one it rejects.
+    pub(crate) fn run_on_page(
+        &mut self,
+        mut within: impl FnMut(&mut Self) -> SqliteResult<bool>,
+    ) -> SqliteResult<u64> {
+        let Some((here, _)) = self.cur.place_on_leaf() else {
+            return Ok(0);
+        };
+        let (passed, _) = self.pass_on_page(&mut within)?;
+        self.cur.move_on_leaf(here);
+        Ok(passed - 1)
+    }
+
+    /// The rowid of the current entry, which is its `i`-th and last column. `None` if that is no
+    /// integer.
+    pub(crate) fn rowid(&mut self, i: usize) -> SqliteResult<Option<i64>> {
+        self.check_open()?;
+        if i < MAX_FAST_FIELDS && i + 1 == self.plan.read.len() {
+            let record = self.cur.current_local_payload()?;
+            if let Some(rowid) = record.and_then(|record| last_integer(record, i + 1)) {
+                self.cur.charge_steps(1)?;
+                return Ok(Some(rowid));
+            }
+        }
+        Ok(self.value(i)?.as_i64())
     }
 
     /// Decode the `i`-th column of the current index entry (record order).

@@ -383,10 +383,22 @@ impl<'a> SqliteSqlCatalog<'a> {
                     return lookup.visit(hint, meter, visit);
                 }
             }
+            TableScanHint::IndexIn { index_name, values } if has_rowid => {
+                let keys: Vec<_> = values.iter().map(std::slice::from_ref).collect();
+                if self.visit_keys(reader, index_name, &keys, &stored_cids, meter, visit)? {
+                    return Ok(());
+                }
+            }
+            TableScanHint::IndexInKeys { index_name, keys } if has_rowid => {
+                let keys: Vec<_> = keys.iter().map(Vec::as_slice).collect();
+                if self.visit_keys(reader, index_name, &keys, &stored_cids, meter, visit)? {
+                    return Ok(());
+                }
+            }
             _ => {}
         }
 
-        // Fallback for remaining hints (RowidIn, IndexRange, IndexIn, RowidOrder, IndexOrder, TopK)
+        // Fallback for remaining hints (RowidIn, IndexRange, RowidOrder, IndexOrder, TopK)
         let rows = self.scan_with_virtuals(reader, hint, needed_columns, meter)?;
         for row in rows {
             if !visit(row.rowid, &row.values)? {
@@ -2654,13 +2666,14 @@ impl SqlCatalog for SqliteSqlCatalog<'_> {
         &self,
         schema: Option<&str>,
         index_name: &str,
+        in_row_order: bool,
         with_counts: bool,
         meter: Option<&dyn Meter>,
     ) -> SqlResult<Option<Vec<IndexedValue>>> {
         if !Self::check_schema(schema) {
             return Ok(None);
         }
-        self.different_values(index_name, with_counts, meter)
+        self.different_values(index_name, in_row_order, with_counts, meter)
     }
 
     fn count_table_rows(

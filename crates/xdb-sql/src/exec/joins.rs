@@ -64,6 +64,8 @@ const MIN_PAIRS_FOR_HASH: usize = 48;
 const MIN_ROWS_SPARED_PER_CHECK: u64 = 8;
 /// How many rows to expect at most for each value of several columns of an index.
 const MAX_ROWS_PER_LONG_KEY: u64 = 4;
+/// For how many keys to count the rows, to tell how many all of them will find.
+const KEYS_TO_COUNT: usize = 3;
 
 pub(super) struct PlannedJoin {
     pub rel: Relation,
@@ -1009,7 +1011,11 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
         let mut offer = |hint: TableScanHint, n: usize, found: usize| {
             // Each row found takes a lookup of its own, about as slow as the seek.
             let is_cheap = seek_list_is_cheaper(n, t.estimated_rows)
-                && (n <= 1 || seek_list_is_cheaper(found, t.estimated_rows));
+                && (n <= 1
+                    || seek_list_is_cheaper(found, t.estimated_rows)
+                        && self
+                            .rows_of_some_keys(t, &hint)
+                            .is_none_or(|rows| seek_list_is_cheaper(rows, t.estimated_rows)));
             if is_cheap && best.as_ref().is_none_or(|(_, prev)| n < *prev) {
                 best = Some((hint, n));
             }
@@ -1066,6 +1072,35 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
             }
         }
         best
+    }
+
+    /// How many rows several keys of an index will find, going by a few of them. `None` if storage
+    /// cannot tell.
+    fn rows_of_some_keys(&self, t: &TableLeaf<'q>, hint: &TableScanHint) -> Option<usize> {
+        let (index_name, n) = match hint {
+            TableScanHint::IndexIn { index_name, values } => (index_name, values.len()),
+            TableScanHint::IndexInKeys { index_name, keys } => (index_name, keys.len()),
+            _ => return None,
+        };
+        let exec = self.exec;
+        let schema = t.ft.schema.as_ref().map(|s| s.name.as_str());
+        let mut rows = 0;
+        for i in 1..=KEYS_TO_COUNT {
+            let at = n * i / (KEYS_TO_COUNT + 1);
+            let values = match hint {
+                TableScanHint::IndexIn { values, .. } => vec![values[at].clone()],
+                TableScanHint::IndexInKeys { keys, .. } => keys[at].clone(),
+                _ => return None,
+            };
+            let one = TableScanHint::IndexEq {
+                index_name: index_name.clone(),
+                values,
+            };
+            let meter = exec.options.meter.as_deref();
+            let counted = exec.catalog.count_hinted_rows(schema, &t.ft.name.name, &one, meter);
+            rows += counted.ok()??;
+        }
+        Some((rows as usize).saturating_mul(n) / KEYS_TO_COUNT)
     }
 
     /// The columns of `leaf` that have to be equal to columns or computed keys of `from`.

@@ -30,7 +30,7 @@ use crate::utf8::{text_bytes_of, MemoryGuard};
 
 mod lifted;
 pub(crate) use lifted::{lifted_column, lifted_parts, with_lifted, with_values_of};
-mod membership;
+pub(crate) mod membership;
 mod operands;
 use membership::{Membership, SortedRows};
 mod search;

@@ -69,26 +69,17 @@ impl IndexedRows {
     /// `cids`: the columns that will be read.
     pub(crate) fn new(reader: &TableReader, index: &IndexInfo, cids: &[usize]) -> SqlResult<Self> {
         let ipk = reader.info().ipk_column;
-        let places: Option<Vec<Option<usize>>> = cids
-            .iter()
-            .map(|&cid| {
-                if ipk == Some(cid) {
-                    return Some(None);
-                }
-                index
-                    .columns
-                    .iter()
-                    .take(index.key_count)
-                    .position(|c| usize::try_from(c.cid) == Ok(cid))
-                    .map(Some)
-            })
-            .collect();
-        match places {
-            Some(places) => Ok(Self::Covered(places)),
-            None => Ok(Self::Table(Box::new(
-                reader.cursor_cids(cids).map_err(map_sqlite_err)?,
-            ))),
+        let place = |&cid: &usize| {
+            let mut keys = index.columns.iter().take(index.key_count);
+            keys.position(|c| usize::try_from(c.cid) == Ok(cid))
+        };
+        let places: Vec<Option<usize>> = cids.iter().map(place).collect();
+        let mut with_places = cids.iter().zip(&places);
+        if with_places.all(|(&cid, place)| ipk == Some(cid) || place.is_some()) {
+            return Ok(Self::Covered(places));
         }
+        let rows = reader.cursor_cids(cids).map_err(map_sqlite_err)?;
+        Ok(Self::Table(Box::new(rows)))
     }
 
     /// Read the row `entry` stands for into `buf`. Columns marked in `known` are there already.

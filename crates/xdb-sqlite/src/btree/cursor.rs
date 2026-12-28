@@ -264,9 +264,10 @@ impl CursorCore {
     }
 
     fn move_to_child(&mut self, pgno: u32) -> SqliteResult<()> {
-        if !self.noop_meter {
-            self.pager.meter().charge_steps(1)?;
-        }
+        let is_inner = |inner: &mut Arc<BtreePage>| inner.pgno == pgno;
+        let known = (self.pages.len() == 1).then(|| self.inner.take_if(is_inner)).flatten();
+        // A page that is known costs what it would cost in the cache of the pager.
+        self.charge_steps(1 + u64::from(known.is_some()))?;
         if self.pages.len() >= BTREE_MAX_DEPTH {
             return Err(SqliteError::corrupt(format!(
                 "b-tree {}: deeper than {BTREE_MAX_DEPTH} levels",
@@ -280,14 +281,11 @@ impl CursorCore {
                 self.root_page
             )));
         }
-        if self.pages.len() == 1 {
-            if let Some(inner) = self.inner.take_if(|inner| inner.pgno == pgno) {
-                self.charge_steps(1)?;
-                self.moved();
-                self.pages.push(inner);
-                self.idx[1] = 0;
-                return Ok(());
-            }
+        if let Some(inner) = known {
+            self.moved();
+            self.pages.push(inner);
+            self.idx[1] = 0;
+            return Ok(());
         }
         let child = self.pager.get_btree_page(pgno, "b-tree child")?;
         if child.n_cell < 1 || child.is_table != self.is_table {
@@ -717,19 +715,24 @@ impl TableCursor {
         res
     }
 
-    /// Binary search on the page at `depth`.
+    /// Binary search on the page at `depth`. Adds the steps for it to `looks`.
     #[inline]
-    fn search_page(&self, depth: usize, rowid: i64) -> SqliteResult<RowidPlace> {
-        let mut looks = 0;
-        let place = self.core.pages[depth].search_rowid(rowid, &mut looks);
-        self.charge_steps(looks)?;
-        place
+    fn search_page(&self, depth: usize, rowid: i64, looks: &mut u64) -> SqliteResult<RowidPlace> {
+        let page = &self.core.pages[depth];
+        let above = depth.checked_sub(1).filter(|_| page.is_leaf);
+        let below = above.and_then(|d| {
+            let before = self.core.idx[d].checked_sub(1)?;
+            self.core.pages[d].rowid_at(before).ok()
+        });
+        page.search_rowid(rowid, below, looks)
     }
 
-    /// Binary search on the leaf the cursor is on.
-    fn move_on_leaf(&mut self, rowid: i64) -> SqliteResult<Option<i32>> {
+    /// Binary search on the leaf the cursor is on, after `looks` at the pages above it.
+    fn move_on_leaf(&mut self, rowid: i64, mut looks: u64) -> SqliteResult<Option<i32>> {
         let d = self.core.depth();
-        let place = self.search_page(d, rowid)?;
+        let place = self.search_page(d, rowid, &mut looks);
+        self.charge_steps(looks)?;
+        let place = place?;
         self.core.idx[d] = place.cell;
         self.core.moved();
         Ok(Some(place.order as i32))
@@ -743,31 +746,41 @@ impl TableCursor {
             let d = self.core.depth();
             let page = &self.core.pages[d];
             if page.is_leaf && page.n_cell > 0 {
-                let first = page.rowid_at(0)?;
-                let last = page.rowid_at(page.n_cell - 1)?;
-                if rowid >= first && rowid <= last {
+                let is_past = self.is_past_leaf(d, rowid);
+                if !is_past && rowid >= page.rowid_at(0)? && rowid <= page.rowid_at(page.n_cell - 1)? {
                     self.core.moves = 0;
                     self.core.dir = 0;
-                    return self.move_on_leaf(rowid);
+                    return self.move_on_leaf(rowid, 0);
                 }
-                if rowid > last && self.step_to_next_leaf(d, rowid)? {
-                    return self.move_on_leaf(rowid);
+                let is_past = is_past || rowid > page.rowid_at(page.n_cell - 1)?;
+                if is_past && self.step_to_next_leaf(d, rowid)? {
+                    return self.move_on_leaf(rowid, 0);
                 }
             }
         }
         if !self.core.move_to_root()? {
             return Ok(None);
         }
+        let mut looks = 0;
         loop {
             let d = self.core.depth();
             if self.core.pages[d].is_leaf {
-                return self.move_on_leaf(rowid);
+                return self.move_on_leaf(rowid, looks);
             }
-            let place = self.search_page(d, rowid)?;
+            let place = self.search_page(d, rowid, &mut looks)?;
             self.core.idx[d] = place.not_before;
             let child = self.core.pages[d].child_at(place.not_before)?;
             self.core.move_to_child(child)?;
         }
+    }
+
+    /// Does the page above tell that `rowid` comes after all on the leaf at depth `d`?
+    fn is_past_leaf(&self, d: usize, rowid: i64) -> bool {
+        let Some(above) = d.checked_sub(1) else {
+            return false;
+        };
+        let (parent, here) = (&self.core.pages[above], self.core.idx[above]);
+        here < parent.n_cell && parent.rowid_at(here).is_ok_and(|last| rowid > last)
     }
 
     /// Put the leaf after the one at depth `d` in its place, if that is where `rowid` belongs.
@@ -880,6 +893,24 @@ impl IndexCursor {
 
     pub fn record(&mut self) -> SqliteResult<&mut RecordView> {
         self.core.record()
+    }
+
+    /// The record of the current entry, if all of it is on the page.
+    #[inline]
+    pub(crate) fn current_local_payload(&mut self) -> SqliteResult<Option<&[u8]>> {
+        let cell = self.core.current_cell()?;
+        if cell.local_size as u32 != cell.payload_size {
+            return Ok(None);
+        }
+        let page = self.core.current_page();
+        let on_page = &page.data[..page.usable_size.min(page.data.len())];
+        Ok(on_page.get(cell.payload_offset..cell.payload_offset + cell.local_size))
+    }
+
+    /// Charge `steps` for fields read from [`Self::current_local_payload`].
+    #[inline]
+    pub(crate) fn charge_steps(&self, steps: u64) -> SqliteResult<()> {
+        self.core.charge_steps(steps)
     }
 
     /// Compare the current entry with `key`: negative if it sorts before it.

@@ -12898,3 +12898,105 @@ fn simple_conditions_on_any_values_match_sqlite() {
     ];
     check(&setup, &cases, None);
 }
+
+/// Many rows for each key of an index, and lookups of several keys at once.
+#[test]
+fn indexes_with_many_rows_for_each_key_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b INT, c REAL, d)"#,
+        r#"CREATE INDEX t_ab ON t(a, b)"#,
+        r#"CREATE INDEX t_cb ON t(c DESC, b)"#,
+        r#"CREATE INDEX t_dba ON t(d, b, a)"#,
+        r#"INSERT INTO t WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000) SELECT (i * 7919) % 3001, CASE i % 5 WHEN 4 THEN NULL ELSE char(65 + i % 5) END, i % 6, (i % 4) / 2.0, CASE i % 7 WHEN 0 THEN 1 WHEN 1 THEN 1.0 WHEN 2 THEN '1' WHEN 3 THEN x'31' WHEN 4 THEN NULL ELSE i % 7 END FROM n"#,
+        r#"CREATE TABLE s(k INTEGER PRIMARY KEY, x TEXT, y INT)"#,
+        r#"INSERT INTO s VALUES(1,'A',1),(2,'A',3),(3,'C',5),(4,'c',5),(5,NULL,2),(6,'B',NULL)"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT DISTINCT a FROM t ORDER BY a"#,
+            r#"NULL; 'A'; 'B'; 'C'; 'D'"#,
+        ),
+        (
+            r#"SELECT count(*), sum(c) FROM (SELECT DISTINCT c FROM t)"#,
+            r#"4,3.0"#,
+        ),
+        (r#"SELECT count(*) FROM (SELECT DISTINCT d FROM t)"#, r#"6"#),
+        (
+            r#"SELECT DISTINCT a, a FROM t ORDER BY 1 DESC"#,
+            r#"'D','D'; 'C','C'; 'B','B'; 'A','A'; NULL,NULL"#,
+        ),
+        (
+            r#"SELECT a, count(*) FROM t GROUP BY a ORDER BY a"#,
+            r#"NULL,600; 'A',600; 'B',600; 'C',600; 'D',600"#,
+        ),
+        (
+            r#"SELECT c, count(*) FROM t GROUP BY c ORDER BY c"#,
+            r#"0.0,750; 0.5,750; 1.0,750; 1.5,750"#,
+        ),
+        (
+            r#"SELECT count(DISTINCT a), count(DISTINCT c), count(DISTINCT d) FROM t"#,
+            r#"4,4,5"#,
+        ),
+        (
+            r#"SELECT count(*), sum(id) FROM t WHERE (a, b) IN (VALUES ('A', 3), ('C', 5), ('A', 3))"#,
+            r#"200,302737"#,
+        ),
+        (
+            r#"SELECT count(*), sum(id), min(d) FROM t WHERE (a, b) IN (VALUES ('B', 2), ('D', 0), ('Z', 1), (NULL, 1))"#,
+            r#"200,301370,1.0"#,
+        ),
+        (
+            r#"SELECT count(*), sum(id) FROM t WHERE (a, b) NOT IN (VALUES ('A', 3), ('C', 5))"#,
+            r#"2600,3895209"#,
+        ),
+        (
+            r#"SELECT count(*), sum(id) FROM t WHERE (a, b) NOT IN (VALUES ('A', 3), (NULL, 5))"#,
+            r#"2300,3442329"#,
+        ),
+        (
+            r#"SELECT count(*), sum(id) FROM t WHERE (b, a) IN (SELECT y, x FROM s)"#,
+            r#"300,449329"#,
+        ),
+        (
+            r#"SELECT count(*), sum(id) FROM t WHERE (a COLLATE NOCASE, b) IN (SELECT x, y FROM s)"#,
+            r#"300,449329"#,
+        ),
+        (
+            r#"SELECT count(*), sum(id) FROM t WHERE (a, b) IN (SELECT x, y FROM s) AND id % 3 = 1"#,
+            r#"99,147819"#,
+        ),
+        (
+            r#"SELECT count(*), sum(id) FROM t WHERE (a, b) IN (SELECT x, y FROM s WHERE k > 100)"#,
+            r#"0,NULL"#,
+        ),
+        (
+            r#"SELECT count(*), sum(id) FROM t WHERE (d, b) IN (VALUES (1, 1), ('1', 2), (1.0, 3), (x'31', 4))"#,
+            r#"431,641403"#,
+        ),
+        (
+            r#"SELECT count(*), sum(id) FROM t WHERE (id, b) IN (VALUES (5, 1), (7, 3), (9, 9))"#,
+            r#"0,NULL"#,
+        ),
+        (
+            r#"SELECT count(*), sum(id) FROM t WHERE d IN (1, 5, 1.0, '1')"#,
+            r#"1714,2571619"#,
+        ),
+        (
+            r#"SELECT count(*), sum(id) FROM t WHERE c IN (0.5, 1, 1.0)"#,
+            r#"1500,2244206"#,
+        ),
+        (
+            r#"SELECT id, a, b, c, typeof(d) FROM t WHERE (a, b) IN (VALUES ('B', 2), ('A', 0)) AND id < 200 ORDER BY id"#,
+            r#"19,'B',2,1.0,'integer'; 23,'B',2,0.0,'real'; 51,'A',0,1.0,'integer'; 74,'B',2,1.0,'real'; 78,'B',2,0.0,'blob'; 102,'A',0,0.0,'integer'; 106,'A',0,1.0,'text'; 129,'B',2,1.0,'blob'; 133,'B',2,0.0,'integer'; 157,'A',0,0.0,'text'; 161,'A',0,1.0,'null'; 184,'B',2,1.0,'integer'; 188,'B',2,0.0,'integer'"#,
+        ),
+        (
+            r#"SELECT s.k, count(*), sum(t.id) FROM s JOIN t ON t.a = s.x AND t.b = s.y GROUP BY s.k"#,
+            r#"1,100,146592; 2,100,153233; 3,100,149504"#,
+        ),
+        (
+            r#"SELECT count(*), sum(t.id * s.k) FROM t JOIN s ON t.a = s.x"#,
+            r#"2400,10796247"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
