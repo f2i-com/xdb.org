@@ -795,6 +795,11 @@ impl<'e, 'ast, 'env> Compiler<'_, 'e, 'ast, 'env> {
     ) -> Option<Node<'ast, 'env>> {
         let compare = match op {
             BinaryOp::And | BinaryOp::Or => {
+                let (left, right) = if self.env.right_goes_first(left, right, self.scopes) {
+                    (right, left)
+                } else {
+                    (left, right)
+                };
                 return Some(Node::Logic {
                     stop_at: op == BinaryOp::Or,
                     left: self.boxed(left, depth, steps),

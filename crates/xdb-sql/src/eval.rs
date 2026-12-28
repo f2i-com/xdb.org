@@ -29,6 +29,7 @@ use crate::functions::{
 use crate::utf8::{text_bytes_of, MemoryGuard};
 
 mod membership;
+mod operands;
 use membership::{Membership, SortedRows};
 mod search;
 pub use search::{any_in_expr, any_in_from, any_in_select, Part};
@@ -508,6 +509,8 @@ pub struct EvalEnv<'a> {
     subquery_cache: RefCell<SubqueryCacheVec<'a>>,
     in_table_cache: RefCell<InTableCacheMap<'a>>,
     probes: RefCell<Vec<ProbeSlot<'a>>>,
+    /// How often it was looked for subqueries in operands.
+    looks: Cell<u32>,
 }
 
 struct EvalDepthGuard<'a>(&'a Cell<u32>);
@@ -562,6 +565,7 @@ impl<'a> EvalEnv<'a> {
             subquery_cache: RefCell::new(Vec::new()),
             in_table_cache: RefCell::new(HashMap::new()),
             probes: RefCell::new(Vec::new()),
+            looks: Cell::new(0),
         }
     }
 
@@ -656,12 +660,22 @@ impl<'a> EvalEnv<'a> {
                 return Ok(entry.clone());
             }
         }
-        let (fixed, varying) = EvalScope::split_fixed(scopes);
-        if !self.subqueries.is_select_uncorrelated(select, varying) {
-            self.subquery_cache.borrow_mut().push((key, None));
+        if self.is_correlated(select, scopes) {
             return Ok(None);
         }
+        let (fixed, _) = EvalScope::split_fixed(scopes);
         self.get_cached_select_verified(select, fixed, key, first_row)
+    }
+
+    /// Does a subquery that is not in the cache yet run for each row? If so, it is noted there.
+    fn is_correlated(&self, select: &SelectStmt, scopes: &[EvalScope<'_>]) -> bool {
+        let (_, varying) = EvalScope::split_fixed(scopes);
+        let is_correlated = !self.subqueries.is_select_uncorrelated(select, varying);
+        if is_correlated {
+            let mut cache = self.subquery_cache.borrow_mut();
+            cache.push((select_key(select), None));
+        }
+        is_correlated
     }
 
     /// Adds what subqueries gave here to `kept`.
@@ -1884,6 +1898,12 @@ fn eval_binary(
 ) -> SqlResult<(SqlValue, bool)> {
     // SQL 3-valued logic with short-circuiting for AND/OR
     let enc = env.options.collations.encoding();
+    let is_logic = matches!(op, BinaryOp::And | BinaryOp::Or);
+    let (left, right) = if is_logic && env.right_goes_first(left, right, scopes) {
+        (right, left)
+    } else {
+        (left, right)
+    };
     match op {
         BinaryOp::And => {
             let (lv, _) = eval_expr_tagged(left, scopes, env)?;

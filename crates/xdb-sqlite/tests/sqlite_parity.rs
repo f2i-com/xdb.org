@@ -12599,3 +12599,62 @@ fn subqueries_run_once_for_equal_values() {
         "SELECT count(DISTINCT (SELECT p.at + random() FROM p WHERE p.id = u.org + 1)) FROM u";
     assert_eq!(run(sql).0, "[[Int(1000)]]");
 }
+
+/// The operand of `AND` and `OR` without a subquery for each row comes first, and one that runs once
+/// stays where it is.
+#[test]
+fn operands_with_subqueries_wait_like_in_sqlite() {
+    let setup = [
+        r#"CREATE TABLE d(id INTEGER PRIMARY KEY, j, n INT)"#,
+        r#"INSERT INTO d VALUES(1, '{"a":1}', 1), (2, 'bad', 2), (3, x'00ff', NULL), (4, '{"a":3}', 1), (5, NULL, 2), (6, '{"a":1}', NULL), (7, 'bad', 1), (8, '{"a":2}', 2)"#,
+        r#"CREATE TABLE ok(id INTEGER PRIMARY KEY, n INT)"#,
+        r#"INSERT INTO ok VALUES(1, 1), (4, 1), (5, NULL), (6, 2), (8, 2)"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT id FROM d WHERE (SELECT json_extract(d.j, '$.a') FROM ok WHERE ok.n = 1) > 0 AND d.id IN (1, 4, 8)"#,
+            r#"1; 4; 8"#,
+        ),
+        (
+            r#"SELECT id FROM d WHERE EXISTS (SELECT 1 FROM ok WHERE json_extract(d.j, '$.a') = ok.n) AND d.id NOT IN (2, 3, 7)"#,
+            r#"1; 6; 8"#,
+        ),
+        (
+            r#"SELECT id FROM d WHERE id IN (SELECT id FROM ok) AND json_extract(j, '$.a') > 0"#,
+            r#"1; 4; 6; 8"#,
+        ),
+        (
+            r#"SELECT id FROM d WHERE EXISTS (SELECT 1 FROM ok WHERE ok.id = d.id) AND json_extract(j, '$.a') > 0"#,
+            r#"error: malformed JSON"#,
+        ),
+        (
+            r#"SELECT id, (SELECT json_extract(d.j, '$.a') FROM ok LIMIT 1) = 1 AND id IN (1, 4) FROM d"#,
+            r#"1,1; 2,0; 3,0; 4,0; 5,0; 6,0; 7,0; 8,0"#,
+        ),
+        (
+            r#"SELECT id, (SELECT json_extract(d.j, '$.a') FROM ok LIMIT 1) = 1 OR id IN (2, 3, 7) FROM d"#,
+            r#"1,1; 2,1; 3,1; 4,0; 5,NULL; 6,1; 7,1; 8,0"#,
+        ),
+        (
+            r#"SELECT id, EXISTS (SELECT 1 FROM ok WHERE ok.id = d.id) AND n > 1, n > 1 AND EXISTS (SELECT 1 FROM ok WHERE ok.id = d.id) FROM d"#,
+            r#"1,0,0; 2,0,0; 3,0,0; 4,0,0; 5,1,1; 6,NULL,NULL; 7,0,0; 8,1,1"#,
+        ),
+        (
+            r#"SELECT id, EXISTS (SELECT 1 FROM ok WHERE ok.id = d.id) OR n > 1, (SELECT ok.n > 1 FROM ok WHERE ok.id = d.id) OR n > 1, (SELECT ok.n > 1 FROM ok WHERE ok.id = d.id) AND n > 1 FROM d"#,
+            r#"1,1,0,0; 2,1,1,NULL; 3,NULL,NULL,NULL; 4,1,0,0; 5,1,1,NULL; 6,1,1,NULL; 7,0,NULL,0; 8,1,1,1"#,
+        ),
+        (
+            r#"SELECT count(*) FROM d WHERE EXISTS (SELECT 1 FROM ok WHERE ok.id = d.id) AND (SELECT max(ok.n) FROM ok WHERE ok.n >= d.n) = 2 AND d.id > 1"#,
+            r#"3"#,
+        ),
+        (
+            r#"SELECT n, count(*) FROM d GROUP BY n HAVING EXISTS (SELECT 1 FROM ok WHERE ok.n = d.n) AND count(*) > 2"#,
+            r#"1,3; 2,3"#,
+        ),
+        (
+            r#"SELECT id FROM d WHERE NOT (EXISTS (SELECT 1 FROM ok WHERE ok.id = d.id) AND n = 1) AND id < 7"#,
+            r#"2; 3; 5"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
