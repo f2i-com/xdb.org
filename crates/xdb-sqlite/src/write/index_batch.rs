@@ -1,10 +1,10 @@
-//! Adding many entries to an index at once: they are sorted, and each leaf page gets all of its
-//! new ones together.
+//! Adding or deleting many entries of an index at once: they are sorted, and all those of a leaf
+//! page are written together.
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
 
-use xdb_core::value::mem_compare;
+use xdb_core::value::{mem_compare, BuiltinCollation, Collation};
 use xdb_core::{SqlValue, TextEncoding};
 
 use crate::access::KeyInfo;
@@ -15,7 +15,8 @@ use crate::format::{
     serial_type_length, BtreePageType, BTREE_MAX_DEPTH, HEADER_SIZE,
 };
 use crate::write::btree::{
-    decode_record_fields, index_bulk_load_sorted_flat, index_bulk_load_sorted_two_int,
+    decode_record_fields, delete_index_leaf_and_next, delete_leaf_cells,
+    index_bulk_load_sorted_flat, index_bulk_load_sorted_two_int, index_delete_at,
     index_insert_with_values, index_rebuild_leaf_with, read_full_payload, BtreePath,
 };
 use crate::write::leaf_space::{self, defragment};
@@ -30,8 +31,8 @@ pub(super) struct IndexBatch {
     /// Otherwise cells: the size of a record, and the record.
     bytes: Vec<u8>,
     cells: Vec<Cell>,
-    /// The index has the order of [`rank`] for its first column.
-    by_rank: bool,
+    /// The columns that [`prefix`] looks at.
+    columns: Vec<ColumnOrder>,
     schema_format: u32,
     record: Vec<u8>,
 }
@@ -39,28 +40,31 @@ pub(super) struct IndexBatch {
 #[derive(Clone, Copy)]
 struct Cell {
     /// Orders the entries, except for those where it is the same.
-    rank: u64,
+    prefix: u128,
     start: usize,
     record: usize,
     end: usize,
 }
 
-/// Where an entry goes, or already is.
+/// Where an entry is, or where it goes.
 struct Place {
-    leaf: u32,
+    pgno: u32,
     slot: usize,
     path: BtreePath,
+    is_there: bool,
+    is_leaf: bool,
 }
 
 impl IndexBatch {
-    /// For an index with the order of `key_info`.
-    pub fn new(key_info: &KeyInfo, schema_format: u32) -> Self {
-        let first = (key_info.collations.first(), key_info.desc.first());
+    /// For an index with the order of `key_info`. If it is a unique one, `key` is the number of
+    /// columns for that.
+    pub fn new(key_info: &KeyInfo, key: Option<usize>, schema_format: u32) -> Self {
+        let columns = key.unwrap_or(key_info.n_all_field);
         Self {
             pairs: key_info.is_two_int_asc().then(Vec::new),
             bytes: Vec::new(),
             cells: Vec::new(),
-            by_rank: matches!(first, (Some(None), Some(false))),
+            columns: (0..columns).map(|i| ColumnOrder::of(key_info, i)).collect(),
             schema_format,
             record: Vec::new(),
         }
@@ -85,10 +89,10 @@ impl IndexBatch {
         }
         let mut record = std::mem::take(&mut self.record);
         record.clear();
-        append_record(&mut record, values, self.schema_format);
+        append_record(&mut record, values.clone(), self.schema_format);
         let fits = record.len() <= largest;
         if fits {
-            self.push_record(first, &record);
+            self.push_record(prefix(&self.columns, values), &record);
         }
         self.record = record;
         fits
@@ -99,17 +103,18 @@ impl IndexBatch {
         let mut record = [0u8; 20];
         for (key, rowid) in self.pairs.take().into_iter().flatten() {
             let len = encode_two_int_record_stack(key, rowid, self.schema_format, &mut record);
-            self.push_record(&SqlValue::Int(key), &record[..len]);
+            let values = [SqlValue::Int(key), SqlValue::Int(rowid)];
+            self.push_record(prefix(&self.columns, values.iter()), &record[..len]);
         }
     }
 
-    fn push_record(&mut self, first: &SqlValue, record: &[u8]) {
+    fn push_record(&mut self, prefix: u128, record: &[u8]) {
         let start = self.bytes.len();
         put_varint(record.len() as u64, &mut self.bytes);
         let at = self.bytes.len();
         self.bytes.extend_from_slice(record);
         self.cells.push(Cell {
-            rank: if self.by_rank { rank(first) } else { 0 },
+            prefix,
             start,
             record: at,
             end: self.bytes.len(),
@@ -145,15 +150,15 @@ impl IndexBatch {
         }
         let bytes = &self.bytes;
         let record = |c: &Cell| &bytes[c.record..c.end];
-        if !self.cells.is_sorted_by_key(|c| c.rank) {
-            self.cells.sort_by_key(|c| c.rank);
+        if !self.cells.is_sorted_by_key(|c| c.prefix) {
+            self.cells.sort_by_key(|c| c.prefix);
         }
         let compare = |a: &Cell, b: &Cell| {
             // The records are well formed.
             compare_records(record(a), record(b), key_info, usize::MAX).unwrap_or(Ordering::Equal)
         };
-        // Often the rows come in the order of the other columns.
-        for same in self.cells.chunk_by_mut(|a, b| a.rank == b.rank) {
+        // Often the rows come in the order of what is left.
+        for same in self.cells.chunk_by_mut(|a, b| a.prefix == b.prefix) {
             if !same.is_sorted_by(|a, b| compare(a, b).is_le()) {
                 same.sort_unstable_by(compare);
             }
@@ -179,7 +184,7 @@ impl IndexBatch {
             )
         };
         for i in 1..self.cells.len() {
-            if self.cells[i - 1].rank == self.cells[i].rank
+            if self.cells[i - 1].prefix == self.cells[i].prefix
                 && same(self.record(i - 1), self.record(i))?
             {
                 return Ok(true);
@@ -192,10 +197,11 @@ impl IndexBatch {
         let mut slots = Vec::new();
         let mut next = 0;
         while next < self.cells.len() {
-            let Ok(place) = locate(pager, root, self.record(next), key_info)? else {
+            let place = locate(pager, root, self.record(next), key_info)?;
+            if place.is_there {
                 return Ok(true);
-            };
-            let page = Page::new(pager, place.leaf)?;
+            }
+            let page = Page::new(pager, place.pgno)?;
             let after = divider(pager, &place.path, Side::After)?;
             self.slots_on(&page, &place, after.as_deref(), next, key_info, &mut slots)?;
             for (i, &slot) in slots.iter().enumerate() {
@@ -259,8 +265,9 @@ impl IndexBatch {
         slots.clear();
         slots.push(place.slot as u16);
         let mut slot = place.slot;
+        let mut wanted = Wanted::new(self.record(next))?;
         for i in next + 1..last {
-            let record = self.record(i);
+            wanted.set(self.record(i))?;
             let mut high = page.cells;
             // It is often close to the one before.
             let mut step = Some(1);
@@ -269,7 +276,7 @@ impl IndexBatch {
                     Some(step) => (slot + step - 1).min(high - 1),
                     None => slot + (high - slot) / 2,
                 };
-                match compare_records(record, &page.record(probe)?, key_info, whole)? {
+                match wanted.compare(&page.record(probe)?, key_info)? {
                     Ordering::Equal => return Ok(()),
                     Ordering::Less => {
                         high = probe;
@@ -304,20 +311,21 @@ impl IndexBatch {
         let mut slots = Vec::new();
         let mut next = 0;
         while next < self.cells.len() {
-            let Ok(place) = locate(pager, root, self.record(next), key_info)? else {
+            let place = locate(pager, root, self.record(next), key_info)?;
+            if place.is_there {
                 // An entry without a row was left there.
                 let record = self.record(next);
                 let values = decode_record_fields(record, key_info)?;
                 index_insert_with_values(pager, root, &values, record, key_info, true)?;
                 next += 1;
                 continue;
-            };
+            }
             let after = divider(pager, &place.path, Side::After)?;
-            let page = Page::new(pager, place.leaf)?;
+            let page = Page::new(pager, place.pgno)?;
             self.slots_on(&page, &place, after.as_deref(), next, key_info, &mut slots)?;
             // As many as there is room for.
             let mut room =
-                leaf_space::free_bytes(page.data, place.leaf, usable as usize).unwrap_or(0);
+                leaf_space::free_bytes(page.data, place.pgno, usable as usize).unwrap_or(0);
             let mut size = 0;
             let mut count = 0;
             while count < slots.len() {
@@ -331,49 +339,246 @@ impl IndexBatch {
             }
             if count == 0 {
                 let cell = self.cell(next);
-                index_rebuild_leaf_with(pager, root, place.leaf, &place.path, place.slot, cell)?;
+                index_rebuild_leaf_with(pager, root, place.pgno, &place.path, place.slot, cell)?;
                 next += 1;
                 continue;
             }
             let limits = pager.payload_limits();
-            let buf = pager.write_page_mut(place.leaf)?;
-            if !leaf_space::gap_holds(buf, place.leaf, size + 2 * count) {
-                defragment(buf, place.leaf, usable, limits)?;
+            let buf = pager.write_page_mut(place.pgno)?;
+            if !leaf_space::gap_holds(buf, place.pgno, size + 2 * count) {
+                defragment(buf, place.pgno, usable, limits)?;
             }
             let cells = (next..next + count).map(|i| self.cell(i));
-            leaf_space::place_cells(buf, place.leaf, &slots[..count], cells);
+            leaf_space::place_cells(buf, place.pgno, &slots[..count], cells);
             next += count;
         }
         Ok(())
     }
+
+    /// Delete the entries, which are sorted, from the index. Those that are not there are left
+    /// out.
+    pub fn delete(
+        &self,
+        pager: &mut WritePager,
+        root: u32,
+        key_info: &KeyInfo,
+    ) -> SqliteResult<()> {
+        // Pairs are only left if the index is empty.
+        let mut slots = Vec::new();
+        let mut next = 0;
+        while next < self.cells.len() {
+            let place = locate(pager, root, self.record(next), key_info)?;
+            if !place.is_leaf {
+                let values = decode_record_fields(self.record(next), key_info)?;
+                let Place {
+                    pgno, slot, path, ..
+                } = place;
+                index_delete_at(pager, root, pgno, slot, path, &values, key_info)?;
+                next += 1;
+                continue;
+            }
+            let page = Page::new(pager, place.pgno)?;
+            next += self.found_on(&page, place.slot, next, key_info, &mut slots)?;
+            if slots.is_empty() {
+                continue;
+            }
+            if slots.len() == page.cells && next < self.cells.len() {
+                // Often the entry between this page and the next one has to go, too.
+                let is_next = match place.path.last() {
+                    Some(&(parent, slot)) => {
+                        let parent = Page::new(pager, parent)?;
+                        slot < parent.cells
+                            && compare_records(
+                                self.record(next),
+                                &parent.record(slot)?,
+                                key_info,
+                                usize::MAX,
+                            )?
+                            .is_eq()
+                    }
+                    None => false,
+                };
+                if is_next && delete_index_leaf_and_next(pager, place.pgno, &place.path)? {
+                    next += 1;
+                    continue;
+                }
+            }
+            delete_leaf_cells(pager, root, place.pgno, &place.path, &slots)?;
+        }
+        Ok(())
+    }
+
+    /// Find the entries from `next` on that are on a leaf page, the first of them not before
+    /// `slot`. Returns how many entries cannot be on another page, which is at least one.
+    fn found_on(
+        &self,
+        page: &Page<'_>,
+        mut slot: usize,
+        next: usize,
+        key_info: &KeyInfo,
+        slots: &mut Vec<u16>,
+    ) -> SqliteResult<usize> {
+        slots.clear();
+        let mut wanted = Wanted::new(self.record(next))?;
+        for i in next..self.cells.len() {
+            wanted.set(self.record(i))?;
+            let mut high = page.cells;
+            // It is often close to the one before.
+            let mut step = Some(1);
+            while slot < high {
+                let probe = match step {
+                    Some(step) => (slot + step - 1).min(high - 1),
+                    None => slot + (high - slot) / 2,
+                };
+                match wanted.compare(&page.record(probe)?, key_info)? {
+                    Ordering::Equal => {
+                        slots.push(probe as u16);
+                        slot = probe + 1;
+                        break;
+                    }
+                    Ordering::Less => {
+                        high = probe;
+                        step = None;
+                    }
+                    Ordering::Greater => {
+                        slot = probe + 1;
+                        step = step.map(|step| step * 2);
+                    }
+                }
+            }
+            if slot == page.cells {
+                // Those after it are not before the end of the page.
+                let is_found = slots.last().is_some_and(|&s| usize::from(s) + 1 == slot);
+                let done = i - next + usize::from(is_found);
+                return Ok(done.max(1));
+            }
+        }
+        Ok(self.cells.len() - next)
+    }
 }
 
-/// A number with the order that values have in an index with the `BINARY` collation, except that
-/// different values can have the same one.
-fn rank(value: &SqlValue) -> u64 {
-    let of_bytes = |bytes: &[u8]| {
-        let mut first = [0u8; 8];
-        let len = bytes.len().min(8);
-        first[..len].copy_from_slice(&bytes[..len]);
-        u64::from_be_bytes(first) >> 2
-    };
-    let of_number = |r: f64| {
-        // Zero may be negative.
-        let bits = (r + 0.0).to_bits();
-        let ordered = if bits >> 63 == 0 {
-            bits | 1 << 63
-        } else {
-            !bits
+/// How the values of a column of an index are ordered.
+struct ColumnOrder {
+    /// How texts are, if [`prefix`] knows that order.
+    text: Option<BuiltinCollation>,
+    desc: bool,
+}
+
+impl ColumnOrder {
+    fn of(key_info: &KeyInfo, column: usize) -> Self {
+        let collation = key_info.collations.get(column).and_then(Option::as_ref);
+        Self {
+            text: match collation {
+                None => Some(BuiltinCollation::Binary),
+                Some(&Collation::Builtin {
+                    kind: kind @ BuiltinCollation::Nocase,
+                    ..
+                }) => Some(kind),
+                Some(_) => None,
+            },
+            desc: key_info.desc.get(column).copied().unwrap_or(false),
+        }
+    }
+}
+
+/// The first bytes of a form of `values` that has the order of the index if its bytes are
+/// compared. Ends early with a value that this form does not tell from all others.
+#[inline]
+fn prefix<'v>(columns: &[ColumnOrder], values: impl Iterator<Item = &'v SqlValue>) -> u128 {
+    let mut form = Form::default();
+    for (column, value) in columns.iter().zip(values) {
+        let start = form.len;
+        let is_whole = match value {
+            SqlValue::Null => {
+                form.push(1);
+                true
+            }
+            SqlValue::Real(r) if r.is_nan() => {
+                form.push(1);
+                true
+            }
+            SqlValue::Int(i) => form.push_number(*i as f64),
+            SqlValue::Real(r) => form.push_number(*r),
+            SqlValue::Text(bytes) => {
+                form.push(3);
+                match column.text {
+                    Some(BuiltinCollation::Nocase) => {
+                        // Only the number of bytes counts after a zero.
+                        let zero = bytes.iter().take(16).position(|&b| b == 0);
+                        let compared = &bytes[..zero.map_or(bytes.len(), |zero| zero + 1)];
+                        form.push_bytes(compared, |b| b.to_ascii_lowercase());
+                        zero.is_none()
+                    }
+                    Some(_) => {
+                        form.push_bytes(bytes, |b| b);
+                        true
+                    }
+                    None => false,
+                }
+            }
+            SqlValue::Blob(bytes) => {
+                form.push(4);
+                form.push_bytes(bytes, |b| b);
+                true
+            }
         };
-        1 << 62 | ordered >> 2
-    };
-    match value {
-        SqlValue::Null => 0,
-        SqlValue::Int(i) => of_number(*i as f64),
-        SqlValue::Real(r) if r.is_nan() => 0,
-        SqlValue::Real(r) => of_number(*r),
-        SqlValue::Text(bytes) => 2 << 62 | of_bytes(bytes),
-        SqlValue::Blob(bytes) => 3 << 62 | of_bytes(bytes),
+        if column.desc {
+            form.bytes[start..form.len]
+                .iter_mut()
+                .for_each(|b| *b = !*b);
+        }
+        if !is_whole || form.len == form.bytes.len() {
+            break;
+        }
+    }
+    u128::from_be_bytes(form.bytes)
+}
+
+#[derive(Default)]
+struct Form {
+    bytes: [u8; 16],
+    len: usize,
+}
+
+impl Form {
+    #[inline]
+    fn push(&mut self, byte: u8) {
+        if let Some(next) = self.bytes.get_mut(self.len) {
+            *next = byte;
+            self.len += 1;
+        }
+    }
+
+    /// Returns whether no other number has the same bytes.
+    #[inline]
+    fn push_number(&mut self, number: f64) -> bool {
+        self.push(2);
+        // Zero may be negative.
+        let bits = (number + 0.0).to_bits();
+        let ordered = match bits >> 63 {
+            0 => bits | 1 << 63,
+            _ => !bits,
+        };
+        let len = (self.bytes.len() - self.len).min(8);
+        self.bytes[self.len..self.len + len].copy_from_slice(&ordered.to_be_bytes()[..len]);
+        self.len += len;
+        number.abs() < (1u64 << 53) as f64
+    }
+
+    /// Ends with a byte that is less than any other one would be.
+    #[inline]
+    fn push_bytes(&mut self, bytes: &[u8], order: impl Fn(u8) -> u8) {
+        for &byte in bytes {
+            if self.len == self.bytes.len() {
+                return;
+            }
+            self.push(order(byte));
+            if byte == 0 {
+                self.push(0xff);
+            }
+        }
+        self.push(0);
+        self.push(1);
     }
 }
 
@@ -476,15 +681,11 @@ fn is_empty(pager: &WritePager, root: u32) -> SqliteResult<bool> {
     Ok(page.is_leaf && page.cells == 0)
 }
 
-/// Find where `record` goes. The inner error tells that it is there already.
-fn locate(
-    pager: &WritePager,
-    root: u32,
-    record: &[u8],
-    key_info: &KeyInfo,
-) -> SqliteResult<Result<Place, ()>> {
+/// Find where `record` is or goes.
+fn locate(pager: &WritePager, root: u32, record: &[u8], key_info: &KeyInfo) -> SqliteResult<Place> {
     let mut path = BtreePath::new();
     let mut pgno = root;
+    let wanted = Wanted::new(record)?;
     loop {
         if path.len() >= BTREE_MAX_DEPTH {
             return Err(SqliteError::corrupt(format!(
@@ -493,17 +694,26 @@ fn locate(
         }
         let page = Page::new(pager, pgno)?;
         let (mut low, mut high) = (0, page.cells);
+        let mut is_there = false;
         while low < high {
             let mid = low + (high - low) / 2;
-            match compare_records(record, &page.record(mid)?, key_info, usize::MAX)? {
-                Ordering::Equal => return Ok(Err(())),
+            match wanted.compare(&page.record(mid)?, key_info)? {
+                Ordering::Equal => {
+                    (low, is_there) = (mid, true);
+                    break;
+                }
                 Ordering::Less => high = mid,
                 Ordering::Greater => low = mid + 1,
             }
         }
-        if page.is_leaf {
-            let (leaf, slot) = (pgno, low);
-            return Ok(Ok(Place { leaf, slot, path }));
+        if page.is_leaf || is_there {
+            return Ok(Place {
+                pgno,
+                slot: low,
+                path,
+                is_there,
+                is_leaf: page.is_leaf,
+            });
         }
         path.push((pgno, low));
         pgno = page.child(low)?;
@@ -530,6 +740,9 @@ fn divider(pager: &WritePager, path: &BtreePath, side: Side) -> SqliteResult<Opt
     }
     Ok(None)
 }
+
+/// The serial type and the bytes of a field.
+type Field<'r> = (u32, &'r [u8]);
 
 /// The fields of a record.
 struct Fields<'r> {
@@ -561,9 +774,8 @@ impl<'r> Fields<'r> {
         })
     }
 
-    /// The serial type and the bytes of the next field.
-    #[inline]
-    fn next(&mut self) -> SqliteResult<Option<(u32, &'r [u8])>> {
+    #[inline(always)]
+    fn next(&mut self) -> SqliteResult<Option<Field<'r>>> {
         if self.header >= self.end {
             return Ok(None);
         }
@@ -586,16 +798,17 @@ fn damaged_record() -> SqliteError {
     SqliteError::corrupt("damaged index record")
 }
 
-#[inline]
-fn integer(serial: u32, bytes: &[u8]) -> Option<i64> {
-    match serial {
-        8 => Some(0),
-        9 => Some(1),
-        1..=6 => {
-            let negative = bytes[0] & 0x80 != 0;
-            let start = if negative { -1i64 } else { 0 };
-            Some(bytes.iter().fold(start, |v, &b| v << 8 | i64::from(b)))
-        }
+#[inline(always)]
+fn integer((serial, bytes): Field<'_>) -> Option<i64> {
+    match (serial, bytes) {
+        (8, _) => Some(0),
+        (9, _) => Some(1),
+        (1, &[a]) => Some(i64::from(a as i8)),
+        (2, &[a, b]) => Some(i64::from(i16::from_be_bytes([a, b]))),
+        (3, &[a, b, c]) => Some(i64::from(i32::from_be_bytes([a, b, c, 0]) >> 8)),
+        (4, &[a, b, c, d]) => Some(i64::from(i32::from_be_bytes([a, b, c, d]))),
+        (5, &[a, b, c, d, e, f]) => Some(i64::from_be_bytes([a, b, c, d, e, f, 0, 0]) >> 16),
+        (6, bytes) => Some(i64::from_be_bytes(bytes.try_into().ok()?)),
         _ => None,
     }
 }
@@ -610,32 +823,89 @@ fn compare_records(
 ) -> SqliteResult<Ordering> {
     let (mut a, mut b) = (Fields::new(a)?, Fields::new(b)?);
     for i in 0..fields.min(key_info.n_all_field) {
-        let ((a_serial, a), (b_serial, b)) = match (a.next()?, b.next()?) {
-            (Some(a), Some(b)) => (a, b),
+        let order = match (a.next()?, b.next()?) {
+            (Some(a), Some(b)) => compare_fields(a, integer(a), b, key_info, i),
             (a, b) => return Ok(a.is_some().cmp(&b.is_some())),
         };
-        let order = match (integer(a_serial, a), integer(b_serial, b)) {
-            (Some(a), Some(b)) => a.cmp(&b),
-            _ => {
-                let collation = key_info.collations.get(i).and_then(Option::as_ref);
-                let is_text = |serial: u32| serial >= 13 && serial & 1 == 1;
-                match (is_text(a_serial) && is_text(b_serial), collation) {
-                    (true, None) => a.cmp(b),
-                    (true, Some(collation)) => collation.compare_utf8(a, b),
-                    (false, _) => {
-                        let a = decode_serial_value(a, a_serial, TextEncoding::Utf8);
-                        let b = decode_serial_value(b, b_serial, TextEncoding::Utf8);
-                        mem_compare(&a, &b, collation)
-                    }
-                }
-            }
-        };
         if order.is_ne() {
-            let desc = key_info.desc.get(i).copied().unwrap_or(false);
-            return Ok(if desc { order.reverse() } else { order });
+            return Ok(order);
         }
     }
     Ok(Ordering::Equal)
+}
+
+/// Compare field number `i` of two records, of which the first may be an integer.
+#[inline(always)]
+fn compare_fields(
+    a: Field<'_>,
+    a_integer: Option<i64>,
+    b: Field<'_>,
+    key_info: &KeyInfo,
+    i: usize,
+) -> Ordering {
+    let order = match (a_integer, integer(b)) {
+        (Some(a), Some(b)) => a.cmp(&b),
+        _ => {
+            let collation = key_info.collations.get(i).and_then(Option::as_ref);
+            let is_text = |serial: u32| serial >= 13 && serial & 1 == 1;
+            match (is_text(a.0) && is_text(b.0), collation) {
+                (true, None) => a.1.cmp(b.1),
+                (true, Some(collation)) => collation.compare_utf8(a.1, b.1),
+                (false, _) => {
+                    let a = decode_serial_value(a.1, a.0, TextEncoding::Utf8);
+                    let b = decode_serial_value(b.1, b.0, TextEncoding::Utf8);
+                    mem_compare(&a, &b, collation)
+                }
+            }
+        }
+    };
+    match key_info.desc.get(i) {
+        Some(true) => order.reverse(),
+        _ => order,
+    }
+}
+
+/// A record to compare with several others.
+struct Wanted<'r> {
+    fields: Vec<(Field<'r>, Option<i64>)>,
+}
+
+impl<'r> Wanted<'r> {
+    fn new(record: &'r [u8]) -> SqliteResult<Self> {
+        let mut wanted = Self {
+            fields: Vec::with_capacity(4),
+        };
+        wanted.set(record)?;
+        Ok(wanted)
+    }
+
+    /// Take another record.
+    #[inline]
+    fn set(&mut self, record: &'r [u8]) -> SqliteResult<()> {
+        self.fields.clear();
+        let mut fields = Fields::new(record)?;
+        while let Some(field) = fields.next()? {
+            self.fields.push((field, integer(field)));
+        }
+        Ok(())
+    }
+
+    /// [`compare_records`] of this one and `other`.
+    #[inline]
+    fn compare(&self, other: &[u8], key_info: &KeyInfo) -> SqliteResult<Ordering> {
+        let mut other = Fields::new(other)?;
+        let mut fields = self.fields.iter();
+        for i in 0..key_info.n_all_field {
+            let order = match (fields.next(), other.next()?) {
+                (Some(&(a, integer)), Some(b)) => compare_fields(a, integer, b, key_info, i),
+                (a, b) => return Ok(a.is_some().cmp(&b.is_some())),
+            };
+            if order.is_ne() {
+                return Ok(order);
+            }
+        }
+        Ok(Ordering::Equal)
+    }
 }
 
 /// Is one of the first `fields` fields `NULL`?
@@ -649,4 +919,85 @@ fn starts_with_null(record: &[u8], fields: usize) -> SqliteResult<bool> {
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefixes_have_the_order_of_the_records() {
+        let mut seed = 11u64;
+        let mut random = move |n: usize| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040);
+            (seed >> 33) as usize % n
+        };
+        let numbers = [
+            0,
+            1,
+            -1,
+            255,
+            1 << 40,
+            (1 << 53) - 1,
+            1 << 53,
+            (1 << 53) + 1,
+            i64::MAX,
+            i64::MAX - 1,
+            i64::MIN,
+        ];
+        let collation = |kind| Collation::builtin(kind, TextEncoding::Utf8);
+        let collations = [
+            None,
+            Some(collation(BuiltinCollation::Nocase)),
+            Some(collation(BuiltinCollation::Rtrim)),
+        ];
+        let mut told_apart = 0;
+        for _ in 0..200 {
+            let key_info = KeyInfo {
+                encoding: TextEncoding::Utf8,
+                n_key_field: 3,
+                n_all_field: 3,
+                collations: (0..3).map(|_| collations[random(3)].clone()).collect(),
+                desc: (0..3).map(|_| random(3) == 0).collect(),
+            };
+            let columns: Vec<_> = (0..3).map(|i| ColumnOrder::of(&key_info, i)).collect();
+            let rows: Vec<_> = (0..60)
+                .map(|_| {
+                    let row: Vec<SqlValue> = (0..3)
+                        .map(|_| {
+                            let most = random(20) + 1;
+                            let len = random(most);
+                            let letters = b"aAb \0\xff";
+                            let bytes = (0..len).map(|_| letters[random(4 + len % 3)]).collect();
+                            match random(6) {
+                                0 => SqlValue::Null,
+                                1 => SqlValue::Int(numbers[random(numbers.len())]),
+                                2 => SqlValue::Int(random(5) as i64),
+                                3 => SqlValue::Real(random(9) as f64 / 2.0 - 1.0),
+                                4 => SqlValue::Blob(bytes),
+                                _ => SqlValue::Text(bytes),
+                            }
+                        })
+                        .collect();
+                    let mut record = Vec::new();
+                    append_record(&mut record, row.iter(), 4);
+                    (prefix(&columns, row.iter()), record)
+                })
+                .collect();
+            for (a, a_record) in &rows {
+                let wanted = Wanted::new(a_record).unwrap();
+                for (b, b_record) in &rows {
+                    let order = compare_records(a_record, b_record, &key_info, 3).unwrap();
+                    assert_eq!(wanted.compare(b_record, &key_info).unwrap(), order);
+                    if a != b {
+                        assert_eq!(a.cmp(b), order, "{a_record:?} {b_record:?} {key_info:?}");
+                        told_apart += 1;
+                    }
+                }
+            }
+        }
+        assert!(told_apart > 500_000, "{told_apart}");
+    }
 }

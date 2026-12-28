@@ -11,14 +11,112 @@ use super::*;
 use crate::database::{decode_field, passes};
 use crate::ordered_scan::rowid_span;
 use crate::schema::ColumnInfo;
-use crate::write::btree::table_descend;
+use crate::write::btree::{table_descend, BtreePath};
 use crate::write::leaf_edits::{last_rowid_for, Fields, LeafEdits, StoredRow, TableLeaf};
 
-/// The rows to look at, in ascending order.
-enum Rows {
-    /// All those with a rowid from the first to the second.
-    Between(i64, i64),
-    These(Vec<i64>),
+/// Goes over rows of a table, one leaf page after the other.
+pub(super) struct Walk {
+    /// The rowids to look at next, and at most.
+    next: i64,
+    last: i64,
+    /// Only these, in ascending order, from the one with this number on.
+    rowids: Option<Vec<i64>>,
+    at: usize,
+}
+
+impl Walk {
+    /// Over all rows with a rowid from the first to the second.
+    fn between(next: i64, last: i64) -> Self {
+        Self {
+            next,
+            last,
+            rowids: None,
+            at: 0,
+        }
+    }
+
+    fn over(rowids: Vec<i64>) -> Self {
+        let ends = rowids.first().zip(rowids.last());
+        let (next, last) = ends.map_or((1, 0), |(&first, &last)| (first, last));
+        Self {
+            next,
+            last,
+            rowids: Some(rowids),
+            at: 0,
+        }
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.next > self.last
+    }
+
+    /// The page with the next row, the way to it, and the last rowid to look at there.
+    pub fn page(&self, pager: &WritePager, root: u32) -> SqliteResult<(u32, BtreePath, i64)> {
+        let (leaf, path) = table_descend(pager, root, self.next)?;
+        let last = last_rowid_for(pager, &path)?.unwrap_or(i64::MAX);
+        Ok((leaf, path, last.min(self.last)))
+    }
+
+    /// Where to start on that page.
+    pub fn first_cell(&self, cells: &TableLeaf<'_>) -> SqliteResult<usize> {
+        match cells.row(0)? {
+            Some(first) if first.rowid < self.next => cells.seek_after(self.next, 0),
+            _ => Ok(0),
+        }
+    }
+
+    /// The next row of a page with a rowid up to `last`. Moves `cell` to the one after it.
+    #[inline(always)]
+    pub fn row<'p>(
+        &mut self,
+        cells: &TableLeaf<'p>,
+        cell: &mut usize,
+        last: i64,
+    ) -> SqliteResult<Option<StoredRow<'p>>> {
+        while let Some(row) = cells.row(*cell)? {
+            if row.rowid > last {
+                break;
+            }
+            if let Some(rowids) = &self.rowids {
+                // Go on to the next one of these that is there.
+                self.at += count_below(&rowids[self.at..], row.rowid);
+                match rowids.get(self.at) {
+                    Some(&wanted) if wanted == row.rowid => {}
+                    Some(&wanted) if wanted <= last => {
+                        *cell = cells.seek_after(wanted, *cell)?;
+                        continue;
+                    }
+                    _ => break,
+                }
+            }
+            *cell += 1;
+            return Ok(Some(row));
+        }
+        Ok(None)
+    }
+
+    /// Go on after `rowid`.
+    pub fn go_on_after(&mut self, rowid: i64) {
+        let Some(mut next) = rowid.checked_add(1) else {
+            (self.next, self.last) = (1, 0);
+            return;
+        };
+        if let Some(rowids) = &self.rowids {
+            self.at += count_below(&rowids[self.at..], next);
+            match rowids.get(self.at) {
+                Some(&rowid) => next = rowid,
+                None => self.last = i64::MIN,
+            }
+        }
+        self.next = next;
+    }
+}
+
+/// How many of the ascending `rowids` are less than `rowid`?
+#[inline]
+fn count_below(rowids: &[i64], rowid: i64) -> usize {
+    let first_after = rowids.iter().position(|&r| r >= rowid);
+    first_after.unwrap_or(rowids.len())
 }
 
 /// A column with its field in the stored rows. The rowid has none.
@@ -136,10 +234,10 @@ impl SqliteConnection {
         let env = EvalEnv::new(qopts, params, &NoSubqueries);
         let names = Names::of_table(dml, alias);
         let mut update = LeafUpdate::new(dml, qopts, &env, names, condition, set)?;
-        if update.compiled.needs_validation() {
+        if update.needs_validation() {
             self.check_names(table, alias, &stmt.set, condition, None, qopts)?;
         }
-        let rows = self.rows_to_update(dml, alias, condition, &env)?;
+        let rows = self.rows_to_change(dml, alias, condition, &env)?;
         let changed = update.run(self, rows)?;
         self.clear_append_leaf_for(table.root_page);
         if changed == 0 {
@@ -232,29 +330,29 @@ impl SqliteConnection {
     }
 
     /// The rows that can satisfy `condition`.
-    fn rows_to_update(
+    pub(super) fn rows_to_change(
         &self,
         dml: &DmlTableState,
         alias: &str,
         condition: Option<&Expr>,
         env: &EvalEnv<'_>,
-    ) -> SqliteResult<Rows> {
+    ) -> SqliteResult<Walk> {
         let Some(condition) = condition else {
-            return Ok(Rows::Between(i64::MIN, i64::MAX));
+            return Ok(Walk::between(i64::MIN, i64::MAX));
         };
         if let Some(rowids) = self.rowids_by_index(dml, alias, condition, env.params)? {
-            return Ok(Rows::These(rowids));
+            return Ok(Walk::over(rowids));
         }
         let table = &dml.table.name;
         let view = self.live_view()?;
         let catalog = crate::sql::live_catalog_for(&view, env.options);
         let runner = CatalogSubqueryRunner::with_ctes(&catalog, env.options, env.params, None)?;
         Ok(match runner.scan_hint(table, alias, condition, &[], env)? {
-            TableScanHint::FullScan => Rows::Between(i64::MIN, i64::MAX),
-            TableScanHint::Empty => Rows::These(Vec::new()),
+            TableScanHint::FullScan => Walk::between(i64::MIN, i64::MAX),
+            TableScanHint::Empty => Walk::over(Vec::new()),
             TableScanHint::RowidRange { low, high } => {
                 let (low, high) = rowid_span(&low, &high);
-                Rows::Between(low, high)
+                Walk::between(low, high)
             }
             hint => {
                 let mut mem = ConnMemGuard::new(&self.pager);
@@ -267,20 +365,9 @@ impl SqliteConnection {
                     rowids.extend(rowid);
                     Ok(true)
                 })?;
-                Rows::These(rowids)
+                Walk::over(rowids)
             }
         })
-    }
-}
-
-/// Leave out those of the ascending `rowids` that are less than `rowid`.
-#[inline]
-fn skip_below(rowids: &mut &[i64], rowid: i64) {
-    while let [first, rest @ ..] = *rowids {
-        if *first >= rowid {
-            break;
-        }
-        *rowids = rest;
     }
 }
 
@@ -383,48 +470,16 @@ impl<'a, 'env> LeafUpdate<'a, 'env> {
         self.fields = Fields::new(last.map_or(0, |field| field + 1));
     }
 
-    fn run(&mut self, conn: &mut SqliteConnection, rows: Rows) -> SqliteResult<i64> {
+    fn run(&mut self, conn: &mut SqliteConnection, mut rows: Walk) -> SqliteResult<i64> {
         let root = self.dml.table.root_page;
         let mut changed = 0;
-        let (mut next, last, rowids) = match rows {
-            Rows::Between(first, last) => (first, last, None),
-            Rows::These(rowids) => {
-                let Some((&first, &last)) = rowids.first().zip(rowids.last()) else {
-                    return Ok(0);
-                };
-                (first, last, Some(rowids))
-            }
-        };
-        let mut wanted = rowids.as_deref();
-        while next <= last {
-            let (leaf, path) = table_descend(&conn.pager, root, next)?;
-            let last_here = last_rowid_for(&conn.pager, &path)?
-                .unwrap_or(i64::MAX)
-                .min(last);
+        while !rows.is_done() {
+            let (leaf, path, last_here) = rows.page(&conn.pager, root)?;
             let page = conn.pager.shared_page(leaf)?;
             let cells = TableLeaf::new(&conn.pager, &page, leaf)?;
-            let mut cell = cells.seek(next, 0)?;
+            let mut cell = rows.first_cell(&cells)?;
             let mut whole = None;
-            while let Some(row) = cells.row(cell)? {
-                if row.rowid > last_here {
-                    break;
-                }
-                if let Some(rowids) = &mut wanted {
-                    // Go on to the next one of these that is there.
-                    skip_below(rowids, row.rowid);
-                    match rowids.first() {
-                        None => break,
-                        Some(&r) if r > row.rowid => {
-                            if r > last_here {
-                                break;
-                            }
-                            cell = cells.seek(r, cell + 1)?;
-                            continue;
-                        }
-                        Some(_) => {}
-                    }
-                }
-                cell += 1;
+            while let Some(row) = rows.row(&cells, &mut cell, last_here)? {
                 match self.change(conn, &row)? {
                     Outcome::Unchanged => {}
                     Outcome::Changed => changed += 1,
@@ -435,32 +490,28 @@ impl<'a, 'env> LeafUpdate<'a, 'env> {
                 }
             }
             self.edits.apply(&mut conn.pager, root, leaf, &path)?;
-            if !conn.pager.is_noop_meter() {
-                conn.pager
-                    .meter()
-                    .charge_steps(std::mem::take(&mut self.steps))?;
-            }
+            self.charge(&conn.pager)?;
             // Pages may have been split, so that the next one has to be looked up.
-            let done = match whole {
-                Some(rowid) => {
-                    changed += i64::from(self.change_whole(conn, rowid)?);
-                    rowid
-                }
-                None => last_here,
-            };
-            let Some(after) = done.checked_add(1) else {
-                break;
-            };
-            next = after;
-            if let Some(rowids) = &mut wanted {
-                skip_below(rowids, next);
-                match rowids.first() {
-                    Some(&rowid) => next = rowid,
-                    None => break,
-                }
+            if let Some(rowid) = whole {
+                changed += i64::from(self.change_whole(conn, rowid)?);
             }
+            rows.go_on_after(whole.unwrap_or(last_here));
         }
         Ok(changed)
+    }
+
+    /// The names in the condition have not all been looked up; the caller has to.
+    pub fn needs_validation(&self) -> bool {
+        self.compiled.needs_validation()
+    }
+
+    /// Charge the steps since the last time.
+    pub fn charge(&mut self, pager: &WritePager) -> SqliteResult<()> {
+        let steps = std::mem::take(&mut self.steps);
+        if !pager.is_noop_meter() {
+            pager.meter().charge_steps(steps)?;
+        }
+        Ok(())
     }
 
     /// Take the values for the names that do not belong to the row out of those of a new row with
@@ -482,30 +533,11 @@ impl<'a, 'env> LeafUpdate<'a, 'env> {
         conn: &mut SqliteConnection,
         row: &StoredRow<'_>,
     ) -> SqliteResult<Outcome> {
-        self.steps += 1;
-        if !self.fields.find(row) {
-            return Ok(Outcome::Whole);
+        match self.accepts(row)? {
+            Some(true) => {}
+            Some(false) => return Ok(Outcome::Unchanged),
+            None => return Ok(Outcome::Whole),
         }
-        for StoredTest { field, test } in &self.tests {
-            let passes = match *field {
-                None => test.check.integer(row.rowid),
-                Some(field) => (self.fields.get(field))
-                    .and_then(|f| passes(&test.check, row.payload, f.serial, f.start, f.end, true)),
-            };
-            match passes {
-                Some(true) => {}
-                Some(false) => return Ok(Outcome::Unchanged),
-                None => break,
-            }
-        }
-        Self::decode(&self.for_condition, &self.fields, row, &mut self.row);
-        self.steps += self.for_condition.len() as u64;
-        let scope = self.names.scope(&self.row);
-        if !self.compiled.accepts(&scope, self.env)? {
-            return Ok(Outcome::Unchanged);
-        }
-        Self::decode(&self.for_values, &self.fields, row, &mut self.row);
-        self.steps += self.for_values.len() as u64;
         self.compute(conn)?;
         let (changes, values) = (&self.changes, &self.values);
         if !(self.edits).set(&conn.pager, row, &self.fields, changes, values) {
@@ -515,6 +547,55 @@ impl<'a, 'env> LeafUpdate<'a, 'env> {
             self.change_entries(conn, row.rowid)?;
         }
         Ok(Outcome::Changed)
+    }
+
+    /// Does the condition hold for a row? If it does, its values are in `self.row` then. Returns
+    /// `None` if it has to be read as a whole.
+    #[inline(always)]
+    fn accepts(&mut self, row: &StoredRow<'_>) -> SqliteResult<Option<bool>> {
+        self.steps += 1;
+        if !self.fields.find(row) {
+            return Ok(None);
+        }
+        for StoredTest { field, test } in &self.tests {
+            let passes = match *field {
+                None => test.check.integer(row.rowid),
+                Some(field) => (self.fields.get(field))
+                    .and_then(|f| passes(&test.check, row.payload, f.serial, f.start, f.end, true)),
+            };
+            match passes {
+                Some(true) => {}
+                Some(false) => return Ok(Some(false)),
+                None => break,
+            }
+        }
+        Self::decode(&self.for_condition, &self.fields, row, &mut self.row);
+        self.steps += self.for_condition.len() as u64;
+        let scope = self.names.scope(&self.row);
+        if !self.compiled.accepts(&scope, self.env)? {
+            return Ok(Some(false));
+        }
+        Self::decode(&self.for_values, &self.fields, row, &mut self.row);
+        self.steps += self.for_values.len() as u64;
+        Ok(Some(true))
+    }
+
+    /// The values that the condition and the indexes need if the condition holds for a row.
+    #[inline]
+    pub fn accepted(
+        &mut self,
+        conn: &SqliteConnection,
+        row: &StoredRow<'_>,
+    ) -> SqliteResult<Option<&[SqlValue]>> {
+        let accepts = match self.accepts(row)? {
+            Some(accepts) => accepts,
+            None => {
+                self.read_whole(conn, row.rowid)?;
+                let scope = self.names.scope(&self.row);
+                self.compiled.accepts(&scope, self.env)?
+            }
+        };
+        Ok(accepts.then_some(&self.row))
     }
 
     #[inline(always)]
@@ -620,11 +701,7 @@ impl<'a, 'env> LeafUpdate<'a, 'env> {
     #[cold]
     pub fn change_whole(&mut self, conn: &mut SqliteConnection, rowid: i64) -> SqliteResult<bool> {
         let table = &*self.dml.table;
-        let Some(old) = conn.fetch_rowid_row_direct(table, rowid, self.qopts)? else {
-            return Err(SqliteError::corrupt(format!("missing rowid {rowid}")));
-        };
-        self.row[..self.names.own].fill(SqlValue::Int(rowid));
-        self.row[..old.len()].clone_from_slice(&old);
+        let old = self.read_whole(conn, rowid)?;
         let scope = self.names.scope(&self.row);
         if !self.compiled.accepts(&scope, self.env)? {
             return Ok(false);
@@ -641,5 +718,17 @@ impl<'a, 'env> LeafUpdate<'a, 'env> {
             return Err(SqliteError::corrupt(format!("cannot update rowid {rowid}")));
         }
         Ok(true)
+    }
+
+    /// Read a row into `self.row`.
+    #[cold]
+    fn read_whole(&mut self, conn: &SqliteConnection, rowid: i64) -> SqliteResult<Vec<SqlValue>> {
+        let row = conn.fetch_rowid_row_direct(&self.dml.table, rowid, self.qopts)?;
+        let Some(row) = row else {
+            return Err(SqliteError::corrupt(format!("missing rowid {rowid}")));
+        };
+        self.row[..self.names.own].fill(SqlValue::Int(rowid));
+        self.row[..row.len()].clone_from_slice(&row);
+        Ok(row)
     }
 }

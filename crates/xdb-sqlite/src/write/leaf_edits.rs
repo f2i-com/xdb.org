@@ -130,7 +130,8 @@ impl<'p> TableLeaf<'p> {
         }))
     }
 
-    /// [`Self::seek`] for a cell that is probably close to `from`.
+    /// The first cell from `from` on, and probably close to it, whose rowid is not less than
+    /// `rowid`.
     #[inline]
     pub fn seek_near(&self, rowid: i64, from: usize) -> SqliteResult<usize> {
         let (mut low, mut step) = (from, 1);
@@ -148,9 +149,21 @@ impl<'p> TableLeaf<'p> {
         Ok(self.cells)
     }
 
-    /// The first cell from `from` on whose rowid is not less than `rowid`.
-    pub fn seek(&self, rowid: i64, from: usize) -> SqliteResult<usize> {
-        self.seek_until(rowid, from, self.cells)
+    /// The first cell whose rowid is not less than `rowid`, which is greater than the one of the
+    /// cell `from`.
+    #[inline]
+    pub fn seek_after(&self, rowid: i64, from: usize) -> SqliteResult<usize> {
+        // It is exactly this far if there are no gaps between the rowids.
+        let distance = rowid.abs_diff(self.rowid(from)?);
+        let left = self.cells - from;
+        if distance >= left as u64 {
+            return self.seek_until(rowid, from + 1, self.cells);
+        }
+        let probe = from + distance as usize;
+        match self.rowid(probe)? == rowid {
+            true => Ok(probe),
+            false => self.seek_until(rowid, from + 1, probe),
+        }
     }
 
     /// The first cell in a range whose rowid is not less than `rowid`, or its end.

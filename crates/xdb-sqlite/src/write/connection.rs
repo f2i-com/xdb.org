@@ -88,6 +88,7 @@ use crate::write::trigger::{
 };
 
 mod batch_inserts;
+mod leaf_deletes;
 mod leaf_upserts;
 mod leaf_updates;
 
@@ -12435,6 +12436,15 @@ impl SqliteConnection {
                 let condition = stmt.where_clause.as_ref();
                 self.check_names(table, alias, &[], condition, None, &qopts)?;
             }
+        } else if let Some(deleted) = self.delete_leaves(stmt, &dml, alias, params, &qopts)? {
+            self.changes = deleted;
+            self.total_changes += deleted;
+            return Ok(ExecResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+                changes: deleted,
+                last_insert_rowid: self.last_insert_rowid,
+            });
         } else {
             let view = self.live_view()?;
             let catalog = crate::sql::live_catalog_for(&view, &qopts);

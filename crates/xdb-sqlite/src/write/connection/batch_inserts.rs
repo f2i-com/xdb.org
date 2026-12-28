@@ -270,11 +270,12 @@ impl SqliteConnection {
 
         let schema_format = self.pager.schema_format();
         let mut entries = Vec::with_capacity(table.indexes.len());
-        for key_info in &dml.index_key_infos {
+        for (index, key_info) in table.indexes.iter().zip(&dml.index_key_infos) {
             let Some(key_info) = key_info else {
                 return Ok(None);
             };
-            entries.push(IndexBatch::new(key_info, schema_format));
+            let key = index.unique.then_some(index.key_count);
+            entries.push(IndexBatch::new(key_info, key, schema_format));
         }
         let last_rowid = match self.get_known_max_rowid(table.root_page) {
             Some(last) => last,

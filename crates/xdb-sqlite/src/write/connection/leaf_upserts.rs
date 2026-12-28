@@ -264,10 +264,7 @@ impl SqliteConnection {
                 next = rows.next();
             }
             update.edits.apply(&mut self.pager, root, leaf, &path)?;
-            if !self.pager.is_noop_meter() {
-                let steps = std::mem::take(&mut update.steps);
-                self.pager.meter().charge_steps(steps)?;
-            }
+            update.charge(&self.pager)?;
             // Pages may have been split, so that the one for the next row has to be looked up.
             let Some((exists, (rowid, new))) = whole.zip(next.as_mut()) else {
                 continue;

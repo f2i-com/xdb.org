@@ -39,12 +39,36 @@ pub fn drop_btree(pager: &mut WritePager, root_pgno: u32) -> SqliteResult<()> {
     if root_pgno <= 1 {
         return Ok(());
     }
+    free_children(pager, root_pgno)?;
+    pager.free_page(root_pgno)
+}
+
+/// Delete everything in a B-tree and return how many entries it had.
+pub(super) fn clear_btree(pager: &mut WritePager, root_pgno: u32) -> SqliteResult<usize> {
+    let entries = free_children(pager, root_pgno)?;
+    if entries > 0 {
+        let header = if root_pgno == 1 { HEADER_SIZE } else { 0 };
+        let kind = BtreePageType::from_byte(pager.read_page(root_pgno)?[header]);
+        let leaf = match kind.is_some_and(|kind| kind.is_table()) {
+            true => BtreePageType::TableLeaf,
+            false => BtreePageType::IndexLeaf,
+        };
+        let usable = pager.usable_size();
+        let page = pager.write_page_mut(root_pgno)?;
+        init_empty_btree_page(page, root_pgno, leaf, usable);
+    }
+    Ok(entries)
+}
+
+/// Free all pages of a B-tree but its root. Returns the number of entries.
+fn free_children(pager: &mut WritePager, root_pgno: u32) -> SqliteResult<usize> {
     let usable = pager.usable_size();
     let usable_len = usable as usize;
     let limits = payload_limits(usable);
     let mut stack = vec![root_pgno];
     let mut seen = HashSet::new();
     let mut to_free = Vec::new();
+    let mut entries = 0;
 
     while let Some(pgno) = stack.pop() {
         if !seen.insert(pgno) {
@@ -52,7 +76,7 @@ pub fn drop_btree(pager: &mut WritePager, root_pgno: u32) -> SqliteResult<()> {
                 "drop_btree: cycle or shared page {pgno}"
             )));
         }
-        let data = pager.read_page(pgno)?.to_vec();
+        let data = pager.shared_page(pgno)?;
         let bound = usable_len.min(data.len());
         let hdr = if pgno == 1 { HEADER_SIZE } else { 0 };
         if hdr + 8 > bound {
@@ -76,6 +100,9 @@ pub fn drop_btree(pager: &mut WritePager, root_pgno: u32) -> SqliteResult<()> {
             )));
         }
 
+        if is_leaf || !is_table {
+            entries += n_cell;
+        }
         if !is_leaf {
             let right_child = read_u32_be(&data, hdr + 8);
             if right_child != 0 {
@@ -123,13 +150,109 @@ pub fn drop_btree(pager: &mut WritePager, root_pgno: u32) -> SqliteResult<()> {
                 free_overflow_chain_tracked(pager, ovfl, &mut seen)?;
             }
         }
-        to_free.push(pgno);
+        if pgno != root_pgno {
+            to_free.push(pgno);
+        }
     }
 
     for pgno in to_free {
         pager.free_page(pgno)?;
     }
-    Ok(())
+    Ok(entries)
+}
+
+/// Delete the cells with the numbers `slots`, in ascending order, from the leaf page `leaf` of a
+/// table or index with the root `root`, to which `path` leads.
+pub(super) fn delete_leaf_cells(
+    pager: &mut WritePager,
+    root: u32,
+    leaf: u32,
+    path: &BtreePath,
+    slots: &[u16],
+) -> SqliteResult<()> {
+    let kind = free_overflow_of(pager, leaf, slots)?;
+    let (usable, limits) = (pager.usable_size(), pager.payload_limits());
+    let header = if leaf == 1 { HEADER_SIZE } else { 0 };
+    if slots.len() < usize::from(read_u16_be(pager.read_page(leaf)?, header + 3)) {
+        return leaf_space::remove_cells(pager.write_page_mut(leaf)?, leaf, usable, limits, slots);
+    }
+    if path.is_empty() {
+        init_empty_btree_page(pager.write_page_mut(leaf)?, leaf, kind, usable);
+        return Ok(());
+    }
+    pager.free_page(leaf)?;
+    match kind {
+        BtreePageType::TableLeaf => table_remove_empty_child(pager, root, path),
+        _ => index_remove_empty_child(pager, root, path),
+    }
+}
+
+/// Delete the leaf page of an index to which `path` leads, together with the entry after it, which
+/// is on the page above. `false`, with nothing done, if that is not as simple as that.
+pub(super) fn delete_index_leaf_and_next(
+    pager: &mut WritePager,
+    leaf: u32,
+    path: &BtreePath,
+) -> SqliteResult<bool> {
+    let Some(&(parent, slot)) = path.last() else {
+        return Ok(false);
+    };
+    let (usable, limits) = (pager.usable_size(), pager.payload_limits());
+    let page = pager.read_page(parent)?;
+    let header = if parent == 1 { HEADER_SIZE } else { 0 };
+    let cells = usize::from(read_u16_be(page, header + 3));
+    if slot >= cells || leaf_space::removable_child(page, parent, usable, limits, slot).is_none() {
+        return Ok(false);
+    }
+    let count = read_u16_be(pager.read_page(leaf)?, header_of(leaf) + 3);
+    free_overflow_of(pager, leaf, &(0..count).collect::<Vec<_>>())?;
+    pager.free_page(leaf)?;
+    remove_child_in_place(pager, parent, slot)
+}
+
+fn header_of(pgno: u32) -> usize {
+    match pgno {
+        1 => HEADER_SIZE,
+        _ => 0,
+    }
+}
+
+/// Free the overflow pages of cells of a leaf page. Returns the kind of the page.
+fn free_overflow_of(
+    pager: &mut WritePager,
+    leaf: u32,
+    slots: &[u16],
+) -> SqliteResult<BtreePageType> {
+    let (usable, limits) = (pager.usable_size(), pager.payload_limits());
+    let page = pager.read_page(leaf)?;
+    let kind = page.get(header_of(leaf)).copied();
+    let kind = match kind.and_then(BtreePageType::from_byte) {
+        Some(kind) if kind.is_leaf() => kind,
+        _ => return Err(SqliteError::corrupt(format!("page {leaf} is not a leaf"))),
+    };
+    let mut chains = Vec::new();
+    for &slot in slots {
+        let (_, _, first) = inspect_leaf_cell(page, leaf, usable, limits, usize::from(slot))?;
+        if first != 0 {
+            chains.push(first);
+        }
+    }
+    for first in chains {
+        free_overflow_chain(pager, first)?;
+    }
+    Ok(kind)
+}
+
+/// Take child number `slot`, which no longer exists, and the cell between it and the next one off
+/// an interior page. `false`, with nothing done, if the page has to be written anew.
+fn remove_child_in_place(pager: &mut WritePager, pgno: u32, slot: usize) -> SqliteResult<bool> {
+    let (usable, limits) = (pager.usable_size(), pager.payload_limits());
+    let page = pager.read_page(pgno)?;
+    let Some(cell) = leaf_space::removable_child(page, pgno, usable, limits, slot) else {
+        return Ok(false);
+    };
+    leaf_space::remove_child(pager.write_page_mut(pgno)?, pgno, slot, cell);
+    Ok(true)
 }
 
 // ───────────────────────────── Overflow helpers ─────────────────────────────
@@ -458,6 +581,21 @@ pub(super) fn inspect_index_leaf_cell(
         0
     };
     Ok((pc, cell_len, ovfl))
+}
+
+/// The same for a leaf page of either kind.
+#[inline(always)]
+pub(super) fn inspect_leaf_cell(
+    data: &[u8],
+    pgno: u32,
+    usable: u32,
+    limits: PayloadLimits,
+    cell_idx: usize,
+) -> SqliteResult<(usize, usize, u32)> {
+    match data[header_of(pgno)] == BtreePageType::TableLeaf as u8 {
+        true => inspect_table_leaf_cell(data, pgno, usable, limits, cell_idx),
+        false => inspect_index_leaf_cell(data, pgno, usable, limits, cell_idx),
+    }
 }
 
 /// Fast-path in-place deletion of cell `hit_idx` from a non-empty `TableLeaf` or `IndexLeaf`
@@ -3365,6 +3503,9 @@ fn table_remove_empty_child(
     path: &[(u32, usize)],
 ) -> SqliteResult<()> {
     let (parent_pg, child_slot) = *path.last().expect("path non-empty");
+    if remove_child_in_place(pager, parent_pg, child_slot)? {
+        return Ok(());
+    }
     let (mut cells, mut right_child) = {
         let data = pager.read_page(parent_pg)?;
         parse_table_interior_cells(data, parent_pg)?
@@ -5761,7 +5902,7 @@ pub fn index_delete(
     index_delete_at(pager, root_pgno, hit_pgno, hit_idx, path, key_vals, key_info)
 }
 
-fn index_delete_at(
+pub(super) fn index_delete_at(
     pager: &mut WritePager,
     root_pgno: u32,
     hit_pgno: u32,

@@ -7,14 +7,19 @@
 
 use crate::errors::{SqliteError, SqliteResult};
 use crate::format::page::read_u16_be;
-use crate::format::{BtreePageType, PayloadLimits, HEADER_SIZE};
-use crate::write::btree::{inspect_index_leaf_cell, inspect_table_leaf_cell};
+use crate::format::{
+    get_payload_size_varint, get_varint, BtreePageType, PayloadLimits, HEADER_SIZE,
+};
+use crate::write::btree::inspect_leaf_cell;
 
 /// The most bytes of a page that may be lost in fragments.
 pub(super) const MAX_FRAGMENTED: usize = 60;
 
 /// Pages with a longer chain of freeblocks are rebuilt instead of searched.
 const MAX_FREEBLOCKS: usize = 64;
+
+/// Up to this many cells are deleted one by one. For more, the page is written anew.
+const SINGLE_CELLS: usize = 2;
 
 /// Where a leaf page has room for one more cell.
 pub(super) enum Room {
@@ -271,6 +276,73 @@ pub(super) fn defragment(
     usable: u32,
     limits: PayloadLimits,
 ) -> SqliteResult<()> {
+    keep_cells(buf, pgno, usable, limits, &[])
+}
+
+/// Delete the cells of a leaf page with the numbers `slots`, in ascending order.
+pub(super) fn remove_cells(
+    buf: &mut [u8],
+    pgno: u32,
+    usable: u32,
+    limits: PayloadLimits,
+    slots: &[u16],
+) -> SqliteResult<()> {
+    let mut slots = slots;
+    if slots.len() <= SINGLE_CELLS {
+        while let Some((&slot, before)) = slots.split_last() {
+            if !remove_cell(buf, pgno, usable, limits, usize::from(slot))? {
+                break;
+            }
+            slots = before;
+        }
+        if slots.is_empty() {
+            return Ok(());
+        }
+    }
+    keep_cells(buf, pgno, usable, limits, slots)
+}
+
+/// Delete one cell. `false`, with nothing done, if the page has to be written anew.
+fn remove_cell(
+    buf: &mut [u8],
+    pgno: u32,
+    usable: u32,
+    limits: PayloadLimits,
+    slot: usize,
+) -> SqliteResult<bool> {
+    let hdr = header_offset(pgno);
+    let (at, len, _) = inspect_leaf_cell(buf, pgno, usable, limits, slot)?;
+    let (alloc, usable) = (len.max(4), usable as usize);
+    let place = find_freeblock_insert_pos(buf, pgno, usable, at, alloc);
+    let Some((before, before_size, after)) = place else {
+        return Ok(false);
+    };
+    let (ptr_off, n_cell) = (hdr + 8, usize::from(read_u16_be(buf, hdr + 3)));
+    let ptr_end = ptr_off + 2 * n_cell;
+    buf.copy_within(ptr_off + 2 * (slot + 1)..ptr_end, ptr_off + 2 * slot);
+    buf[ptr_end - 2..ptr_end].fill(0);
+    put_u16(buf, hdr + 3, n_cell - 1);
+    free_leaf_region_in_place_at(
+        buf,
+        pgno,
+        usable,
+        at,
+        alloc,
+        before,
+        before_size,
+        after,
+    );
+    Ok(true)
+}
+
+/// Write a leaf page anew, without the cells in `left_out`, which is in ascending order.
+fn keep_cells(
+    buf: &mut [u8],
+    pgno: u32,
+    usable: u32,
+    limits: PayloadLimits,
+    left_out: &[u16],
+) -> SqliteResult<()> {
     let hdr = header_offset(pgno);
     let end = usable as usize;
     let ptr_off = hdr + 8;
@@ -280,28 +352,108 @@ pub(super) fn defragment(
     if ptr_end > end {
         return Err(overfull());
     }
-    let is_table = buf[hdr] == BtreePageType::TableLeaf as u8;
     let mut page = vec![0u8; end];
     let mut pos = end;
+    let mut left_out = left_out.iter().map(|&slot| usize::from(slot)).peekable();
+    let mut kept = 0;
+    // Cells that are next to each other, as they mostly are, are copied together.
+    let mut together = 0..0;
     for i in 0..n_cell {
-        let (at, len, _) = if is_table {
-            inspect_table_leaf_cell(buf, pgno, usable, limits, i)?
-        } else {
-            inspect_index_leaf_cell(buf, pgno, usable, limits, i)?
-        };
+        if left_out.next_if_eq(&i).is_some() {
+            continue;
+        }
+        let (at, len, _) = inspect_leaf_cell(buf, pgno, usable, limits, i)?;
         let alloc = len.max(4);
-        if pos < ptr_end + alloc {
+        if pos < ptr_end + alloc || at + alloc > end {
             return Err(overfull());
         }
+        if at + alloc != together.start {
+            page[pos..pos + together.len()].copy_from_slice(&buf[together.clone()]);
+            together.end = at + alloc;
+        }
+        together.start = at;
         pos -= alloc;
-        page[pos..pos + len].copy_from_slice(&buf[at..at + len]);
-        put_u16(&mut page, ptr_off + 2 * i, pos);
+        put_u16(&mut page, ptr_off + 2 * kept, pos);
+        kept += 1;
     }
+    page[pos..pos + together.len()].copy_from_slice(&buf[together]);
     buf[ptr_off..end].copy_from_slice(&page[ptr_off..]);
+    put_u16(buf, hdr + 3, kept);
     put_u16(buf, hdr + 1, 0);
     put_u16(buf, hdr + 5, pos);
     buf[hdr + 7] = 0;
     Ok(())
+}
+
+/// The cell of an interior page that goes with child number `slot`, as its position and size: the
+/// one after the child, or the one before it if that is the last child. `None` if the page has no
+/// other cell, is not packed or if the cell goes on elsewhere.
+pub(super) fn removable_child(
+    page: &[u8],
+    pgno: u32,
+    usable: u32,
+    limits: PayloadLimits,
+    slot: usize,
+) -> Option<(usize, usize)> {
+    let hdr = header_offset(pgno);
+    let end = (usable as usize).min(page.len());
+    if hdr + 12 > end {
+        return None;
+    }
+    let is_table = match BtreePageType::from_byte(page[hdr])? {
+        BtreePageType::TableInterior => true,
+        BtreePageType::IndexInterior => false,
+        _ => return None,
+    };
+    let n_cell = usize::from(read_u16_be(page, hdr + 3));
+    let start = content_start(page, hdr);
+    let ptr_off = hdr + 12;
+    let is_packed = read_u16_be(page, hdr + 1) == 0 && page[hdr + 7] == 0;
+    if n_cell < 2 || slot > n_cell || !is_packed || ptr_off + 2 * n_cell > start || start > end {
+        return None;
+    }
+    let at = usize::from(read_u16_be(page, ptr_off + 2 * slot.min(n_cell - 1)));
+    if at < start || at + 4 >= end {
+        return None;
+    }
+    let size = if is_table {
+        4 + get_varint(page, at + 4).1
+    } else {
+        let (size, len) = get_payload_size_varint(page, at + 4);
+        if size > limits.max_local {
+            return None;
+        }
+        4 + len + size as usize
+    };
+    (at + size <= end).then_some((at, size))
+}
+
+/// Take child number `slot` off an interior page with the `cell` that [`removable_child`] found.
+pub(super) fn remove_child(
+    buf: &mut [u8],
+    pgno: u32,
+    slot: usize,
+    (at, size): (usize, usize),
+) {
+    let hdr = header_offset(pgno);
+    let ptr_off = hdr + 12;
+    let n_cell = usize::from(read_u16_be(buf, hdr + 3));
+    if slot == n_cell {
+        buf.copy_within(at..at + 4, hdr + 8);
+    }
+    // Close the hole.
+    let start = content_start(buf, hdr);
+    buf.copy_within(start..at, start + size);
+    buf[start..start + size].fill(0);
+    let mut to = ptr_off;
+    for i in (0..n_cell).filter(|&i| i != slot.min(n_cell - 1)) {
+        let pos = usize::from(read_u16_be(buf, ptr_off + 2 * i));
+        put_u16(buf, to, if pos < at { pos + size } else { pos });
+        to += 2;
+    }
+    buf[to..to + 2].fill(0);
+    put_u16(buf, hdr + 3, n_cell - 1);
+    put_u16(buf, hdr + 5, start + size);
 }
 
 /// Find where the bytes `[region_start .. region_start + region_len)` go in the chain of
@@ -453,6 +605,7 @@ pub(super) fn free_leaf_region_in_place(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::write::btree::inspect_index_leaf_cell;
     use crate::format::payload_limits;
 
     const USABLE: usize = 512;
@@ -526,6 +679,15 @@ mod tests {
                     };
                     place_cell(&mut page, pgno, idx, pos, &cell);
                     model.insert(idx, cell);
+                } else if random(50) == 0 {
+                    // Several at once.
+                    let some: Vec<u16> = (0..model.len() as u16).filter(|_| random(3) == 0).collect();
+                    remove_cells(&mut page, pgno, USABLE as u32, limits, &some).unwrap();
+                    let mut i = 0;
+                    model.retain(|_| {
+                        i += 1;
+                        !some.contains(&(i - 1))
+                    });
                 } else {
                     let idx = random(model.len());
                     let (at, len, _) =
@@ -540,7 +702,75 @@ mod tests {
                 }
                 check(&page, pgno, &model);
             }
-            assert!(full > 100, "the page was full {full} times");
+            assert!(full > 20, "the page was full {full} times");
+        }
+    }
+
+    #[test]
+    fn children_leave_a_packed_interior_page() {
+        let mut seed = 5u64;
+        let mut random = move |n: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040);
+            (seed >> 33) as usize % n
+        };
+        let limits = payload_limits(USABLE as u32);
+        for (round, kind) in (0..200).flat_map(|round| {
+            [BtreePageType::TableInterior, BtreePageType::IndexInterior].map(|kind| (round, kind))
+        }) {
+            let pgno = 1 + round % 2;
+            let hdr = header_offset(pgno);
+            // Cells of a child and a rowid or record, and the last child.
+            let mut cells: Vec<Vec<u8>> = (0..2 + random(12) as u8)
+                .map(|i| {
+                    let key = match kind {
+                        BtreePageType::TableInterior => vec![0x81, i],
+                        _ => {
+                            let len = random(20);
+                            let mut cell = vec![len as u8];
+                            cell.extend((0..len).map(|_| random(256) as u8));
+                            cell
+                        }
+                    };
+                    [&[0, 0, 1, i][..], &key].concat()
+                })
+                .collect();
+            let mut last = [0u8, 0, 2, 0];
+            let mut page = vec![0u8; USABLE];
+            page[hdr] = kind as u8;
+            page[hdr + 8..hdr + 12].copy_from_slice(&last);
+            let mut pos = USABLE;
+            for (i, cell) in cells.iter().enumerate() {
+                pos -= cell.len();
+                page[pos..pos + cell.len()].copy_from_slice(cell);
+                put_u16(&mut page, hdr + 12 + 2 * i, pos);
+            }
+            put_u16(&mut page, hdr + 3, cells.len());
+            put_u16(&mut page, hdr + 5, pos);
+            loop {
+                let slot = random(cells.len() + 1);
+                let found = removable_child(&page, pgno, USABLE as u32, limits, slot);
+                assert_eq!(found.is_some(), cells.len() > 1);
+                let Some(cell) = found else {
+                    break;
+                };
+                remove_child(&mut page, pgno, slot, cell);
+                if slot < cells.len() {
+                    cells.remove(slot);
+                } else {
+                    last.copy_from_slice(&cells.pop().unwrap()[..4]);
+                }
+                assert_eq!(usize::from(read_u16_be(&page, hdr + 3)), cells.len());
+                assert_eq!(page[hdr + 8..hdr + 12], last);
+                let mut size = 0;
+                for (i, cell) in cells.iter().enumerate() {
+                    let at = usize::from(read_u16_be(&page, hdr + 12 + 2 * i));
+                    assert_eq!(&page[at..at + cell.len()], &cell[..]);
+                    size += cell.len();
+                }
+                let gap = hdr + 12 + 2 * cells.len()..USABLE - size;
+                assert_eq!(content_start(&page, hdr), gap.end);
+                assert!(page[gap].iter().all(|&b| b == 0));
+            }
         }
     }
 }
