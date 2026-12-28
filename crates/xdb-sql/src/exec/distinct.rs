@@ -119,7 +119,7 @@ impl QueryExec<'_> {
             return Ok(None);
         };
         let rel = &source.rel;
-        let expanded = expand_result_columns(core, rel)?;
+        let expanded = expand_result_columns(self, core, rel)?;
         let order_by = order_by.unwrap_or(&[]).iter().map(|t| &t.expr);
         if expanded.iter().map(|p| &p.expr).chain(order_by).any(|e| {
             expr_contains_aggregate(e, self.options) || expr_contains_window(e)

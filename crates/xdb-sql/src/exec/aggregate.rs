@@ -194,7 +194,7 @@ impl QueryExec<'_> {
             return Ok(None);
         };
         let rel = &source.rel;
-        let expanded = expand_result_columns(core, rel)?;
+        let expanded = expand_result_columns(self, core, rel)?;
         let order_by = outer_order_by.unwrap_or(&[]).iter().map(|t| &t.expr);
         let evaluated = expanded.iter().map(|p| &p.expr).chain(&core.having);
         if evaluated.chain(order_by).any(expr_contains_window) {

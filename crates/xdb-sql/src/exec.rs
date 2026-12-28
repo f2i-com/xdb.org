@@ -1,5 +1,6 @@
 //! Full SQLite 3.54.1 + XDB dialect `SELECT` query planner and executor.
 
+use std::cell::{Cell, OnceCell};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -42,6 +43,7 @@ mod cte;
 mod distinct;
 mod hashing;
 mod joins;
+mod names;
 mod ordered;
 mod planner;
 mod probe;
@@ -53,6 +55,8 @@ use aggregate::{group_key_items, Having};
 use cte::CteMap;
 use distinct::RowDedup;
 use joins::JoinedRows;
+pub use names::{expr_that_names, unique_column_names};
+use names::{naming_core, Found, Naming, Sources};
 use planner::expr_is_seek_const;
 use sorting::{FromNames, OrderTermPlan};
 use table_functions::FunctionJoin;
@@ -318,6 +322,8 @@ struct QueryExec<'a> {
     now_julian_ms: i64,
     in_trigger: bool,
     validate_only: bool,
+    /// The `SELECT` whose results are not named like those of a subquery.
+    naming: Cell<Option<(*const SelectCore, Naming)>>,
 }
 
 /// See `QueryExec::order_term`.
@@ -390,6 +396,7 @@ impl<'a> QueryExec<'a> {
             now_julian_ms: options.effective_now_julian_ms(),
             in_trigger: options.in_trigger,
             validate_only: false,
+            naming: Cell::default(),
         }
     }
 
@@ -411,6 +418,7 @@ impl<'a> QueryExec<'a> {
             now_julian_ms: self.now_julian_ms,
             in_trigger: self.in_trigger,
             validate_only: self.validate_only,
+            naming: self.naming.clone(),
         }
     }
 
@@ -513,7 +521,12 @@ impl<'a> QueryExec<'a> {
             return self.execute_select_stmt_meta(select, outer_scopes);
         }
         match self.push_into(select, names, reader) {
-            Some(p) => self.execute_select_stmt_capped(&p.select, outer_scopes, p.cap),
+            Some(p) => {
+                let (before, after) = (naming_core(&select.body), naming_core(&p.select.body));
+                self.with_rewritten(before, after, || {
+                    self.execute_select_stmt_capped(&p.select, outer_scopes, p.cap)
+                })
+            }
             None => {
                 let cap = reader.cap.filter(|_| reader.filter.is_none());
                 self.execute_select_stmt_capped(select, outer_scopes, cap)
@@ -591,7 +604,7 @@ impl<'a> QueryExec<'a> {
                 Ok((out_cols, out_expl, final_rows))
             }
             SelectBody::Compound { .. } => {
-                let mut branches: Vec<Vec<CompoundColumn<'_>>> = Vec::new();
+                let mut branches: Vec<CompoundBranch<'_>> = Vec::new();
                 let (out_cols, out_expl, out_rows) = self.execute_select_body_depth(
                     &stmt.body,
                     outer_scopes,
@@ -627,7 +640,7 @@ impl<'a> QueryExec<'a> {
         body: &'s SelectBody,
         outer_scopes: &[EvalScope<'_>],
         depth: usize,
-        mut branches: Option<&mut Vec<Vec<CompoundColumn<'s>>>>,
+        mut branches: Option<&mut Vec<CompoundBranch<'s>>>,
     ) -> SqlResult<SelectRowsMeta> {
         self.check_depth(depth)?;
         match body {
@@ -635,7 +648,7 @@ impl<'a> QueryExec<'a> {
                 let (cols, expl, rows, _) =
                     self.execute_select_core(core, outer_scopes, None, None, None, None)?;
                 if let Some(b) = &mut branches {
-                    b.push(compound_columns(&cols, Some(core)));
+                    b.push(self.compound_branch(&cols, Some(core)));
                 }
                 Ok((cols, expl, rows))
             }
@@ -680,7 +693,7 @@ impl<'a> QueryExec<'a> {
                     })
                     .collect();
                 if let Some(b) = &mut branches {
-                    b.push(compound_columns(&cols, None));
+                    b.push(self.compound_branch(&cols, None));
                 }
                 Ok((cols, vec![ExprCollation::none(); w], rows))
             }
@@ -842,16 +855,29 @@ impl<'a> QueryExec<'a> {
         outer_limit: Option<&LimitClause>,
         reader_cap: Option<usize>,
     ) -> SqlResult<SelectCoreResult> {
-        if let Some((core, terms)) = self.expand_aliases(core, outer_order_by, outer_scopes)? {
-            return self.execute_select_core(
-                &core,
-                outer_scopes,
-                terms.as_deref(),
-                outer_order_by_all,
-                outer_limit,
-                reader_cap,
-            );
+        let (all, limit) = (outer_order_by_all, outer_limit);
+        match self.expand_aliases(core, outer_order_by, outer_scopes)? {
+            Some((expanded, terms)) => self.with_rewritten(Some(core), Some(&expanded), || {
+                let terms = terms.as_deref();
+                self.execute_expanded_core(&expanded, outer_scopes, terms, all, limit, reader_cap)
+            }),
+            None => {
+                let terms = outer_order_by;
+                self.execute_expanded_core(core, outer_scopes, terms, all, limit, reader_cap)
+            }
         }
+    }
+
+    /// Run `core`, whose `WHERE` and aggregates do not use the aliases of results.
+    fn execute_expanded_core(
+        &self,
+        core: &SelectCore,
+        outer_scopes: &[EvalScope<'_>],
+        outer_order_by: Option<&[OrderingTerm]>,
+        outer_order_by_all: Option<&OrderByAll>,
+        outer_limit: Option<&LimitClause>,
+        reader_cap: Option<usize>,
+    ) -> SqlResult<SelectCoreResult> {
         let env = self.make_env();
 
         // 0. Fast-path `SELECT count(*) FROM single_table` without decoding row payloads.
@@ -899,7 +925,7 @@ impl<'a> QueryExec<'a> {
                                 )? {
                                     let output_name = match &re.alias {
                                         Some(a) => a.name.clone(),
-                                        None => derive_column_name(&re.expr, &re.text),
+                                        None => re.text.trim().to_string(),
                                     };
                                     let out_cols = vec![ScopeColumn {
                                         table: None,
@@ -1253,7 +1279,7 @@ impl<'a> QueryExec<'a> {
                 }
 
                 // 3. Expand SELECT list (*, t.*, * EXCLUDE/REPLACE, FROM-first empty columns -> *)
-                let expanded = expand_result_columns(core, &rel)?;
+                let expanded = expand_result_columns(self, core, &rel)?;
 
                 // Validate non-direct SELECT expression column/subquery references unconditionally
                 // (catches short-circuited `0 AND bogus`, `coalesce(1, bogus)`, `NULL IN (bogus)`,
@@ -1899,7 +1925,7 @@ impl<'a> QueryExec<'a> {
         }
         let output_name = match &re.alias {
             Some(a) => a.name.clone(),
-            None => derive_column_name(&re.expr, &re.text),
+            None => re.text.trim().to_string(),
         };
         let out_cols = vec![ScopeColumn {
             table: None,
@@ -1965,7 +1991,7 @@ impl<'a> QueryExec<'a> {
             return Ok(None);
         }
         let rel_meta = Self::build_table_rel_meta(&tmeta, alias);
-        let expanded = expand_result_columns(core, &rel_meta)?;
+        let expanded = expand_result_columns(self, core, &rel_meta)?;
         if !expanded.iter().all(|p| p.direct_col.is_some()) {
             return Ok(None);
         }
@@ -2141,7 +2167,7 @@ impl<'a> QueryExec<'a> {
             return Ok(None);
         }
         let rel_meta = Self::build_table_rel_meta(&tmeta, alias);
-        let expanded = expand_result_columns(core, &rel_meta)?;
+        let expanded = expand_result_columns(self, core, &rel_meta)?;
 
         enum WinStreamProj {
             Col(usize),
@@ -2752,10 +2778,13 @@ impl<'a> QueryExec<'a> {
                 JoinProjSrc::RightProj(rslot)
             });
             let col = &combined_cols[didx];
-            let output_name = match &re.alias {
-                Some(a) => a.name.clone(),
-                None => derive_column_name(&re.expr, &re.text),
-            };
+            let output_name = self.result_name(
+                core,
+                re,
+                &combined_cols,
+                &combined_using_hidden,
+                &combined_sids,
+            );
             let norm_coll = if col.collation.is_empty() {
                 "BINARY".to_string()
             } else {
@@ -3960,6 +3989,7 @@ impl<'a> QueryExec<'a> {
                     view_runner.active_views.push(vlower);
                     view_runner.in_trigger = false;
                     let view_select = self.view_select(&vmeta)?;
+                    let view_runner = view_runner.naming(&view_select, Naming::Declared);
                     if !self.validate_only && crate::eval::select_contains_raise(&view_select) {
                         return Err(SqlError::runtime(
                             "RAISE() may only be used within a trigger-program",
@@ -3984,6 +4014,7 @@ impl<'a> QueryExec<'a> {
                             c.name = ename.clone();
                         }
                     }
+                    unique_column_names(vcols.iter_mut().map(|c| &mut c.name));
                     for c in &mut vcols {
                         c.table = Some(alias.clone());
                     }
@@ -4098,6 +4129,7 @@ impl<'a> QueryExec<'a> {
                         outer_scopes,
                     )?;
                 let alias = fs.alias.as_ref().map(|n| n.name.clone());
+                unique_column_names(cols.iter_mut().map(|c| &mut c.name));
                 for c in &mut cols {
                     c.table = alias.clone();
                 }
@@ -6611,7 +6643,7 @@ impl<'a> QueryExec<'a> {
         out_cols: &[ScopeColumn],
         mut rows: Vec<Vec<SqlValue>>,
         order_ctx: Option<&OrderEvalContext>,
-        compound: Option<&[Vec<CompoundColumn<'_>>]>,
+        compound: Option<&[CompoundBranch<'_>]>,
         order_by: Option<&[OrderingTerm]>,
         order_by_all: Option<&OrderByAll>,
         limit: Option<&LimitClause>,
@@ -6664,7 +6696,7 @@ impl<'a> QueryExec<'a> {
                     let branches =
                         compound.filter(|_| integer_ordinal_with_collation(&term.expr).is_none());
                     if let Some(branches) = branches {
-                        let Some(pos) = resolve_compound_order_term(&term.expr, branches) else {
+                        let Some(pos) = self.resolve_compound_order_term(&term.expr, branches) else {
                             return Err(SqlError::runtime(format!(
                                 "{} ORDER BY term does not match any column in the result set",
                                 ordinal_label(tidx + 1)
@@ -7817,7 +7849,11 @@ impl ProjectedItem {
     }
 }
 
-fn expand_result_columns(core: &SelectCore, rel: &Relation) -> SqlResult<Vec<ProjectedItem>> {
+fn expand_result_columns(
+    exec: &QueryExec<'_>,
+    core: &SelectCore,
+    rel: &Relation,
+) -> SqlResult<Vec<ProjectedItem>> {
     // XDB dialect FROM-first query with omitted SELECT list implies `SELECT *`.
     if core.columns.is_empty() && core.from_first {
         return expand_star(None, None, None, rel);
@@ -7838,10 +7874,13 @@ fn expand_result_columns(core: &SelectCore, rel: &Relation) -> SqlResult<Vec<Pro
                 out.extend(items);
             }
             ResultColumn::Expr(re) => {
-                let output_name = match &re.alias {
-                    Some(a) => a.name.clone(),
-                    None => derive_column_name(&re.expr, &re.text),
-                };
+                let output_name = exec.result_name(
+                    core,
+                    re,
+                    &rel.columns,
+                    &rel.using_hidden,
+                    &rel.source_ids,
+                );
                 let direct_col = match &re.expr {
                     Expr::Column(c) => resolve_direct_from_col(
                         c,
@@ -7939,14 +7978,6 @@ fn expand_star(
     Ok(out)
 }
 
-fn derive_column_name(expr: &Expr, raw_text: &str) -> String {
-    match expr {
-        Expr::Column(c) => c.column.name.clone(),
-        Expr::Collate { operand, .. } => derive_column_name(operand, raw_text),
-        _ => raw_text.trim().to_string(),
-    }
-}
-
 fn apply_cte_column_names(
     cte: &CommonTableExpr,
     cols: &[ScopeColumn],
@@ -7960,31 +7991,18 @@ fn apply_cte_column_names(
                 explicit.len()
             )));
         }
-        Ok(cols
-            .iter()
-            .zip(explicit.iter())
-            .map(|(c, i)| ScopeColumn {
-                table: None,
-                name: i.name.name.clone(),
-                affinity: c.affinity,
-                collation: c.collation.clone(),
-                is_rowid_alias: false,
-                holds_json: false,
-            })
-            .collect())
-    } else {
-        Ok(cols
-            .iter()
-            .map(|c| ScopeColumn {
-                table: None,
-                name: c.name.clone(),
-                affinity: c.affinity,
-                collation: c.collation.clone(),
-                is_rowid_alias: false,
-                holds_json: false,
-            })
-            .collect())
     }
+    let mut columns = cols.to_vec();
+    for (i, column) in columns.iter_mut().enumerate() {
+        column.table = None;
+        column.is_rowid_alias = false;
+        column.holds_json = false;
+        if let Some(explicit) = &cte.columns {
+            column.name.clone_from(&explicit[i].name.name);
+        }
+    }
+    unique_column_names(columns.iter_mut().map(|c| &mut c.name));
+    Ok(columns)
 }
 
 fn relation_from_tvf(alias: &str, tvf: crate::functions::TableValuedResult) -> Relation {
@@ -8570,7 +8588,14 @@ fn single_from_source_alias(from: Option<&FromSource>) -> Option<&str> {
     }
 }
 
-/// One result column of one `SELECT` in a compound, as its `ORDER BY` may refer to it.
+/// One `SELECT` of a compound, as the `ORDER BY` may refer to its results.
+struct CompoundBranch<'s> {
+    /// `None` for `VALUES`.
+    core: Option<&'s SelectCore>,
+    sources: OnceCell<Option<Sources<'s>>>,
+    columns: Vec<CompoundColumn<'s>>,
+}
+
 struct CompoundColumn<'s> {
     alias: Option<String>,
     /// Table (if known) and name of a column selected as is.
@@ -8586,75 +8611,90 @@ fn strip_collate(mut expr: &Expr) -> &Expr {
     expr
 }
 
-/// Describe the results `cols` of one `SELECT` in a compound; `core` is `None` for `VALUES`.
-fn compound_columns<'s>(
-    cols: &[ScopeColumn],
-    core: Option<&'s SelectCore>,
-) -> Vec<CompoundColumn<'s>> {
-    let single_tbl = core.and_then(|c| single_from_source_alias(c.from.as_ref()));
-    let exprs = core.map(|c| c.columns.as_slice()).filter(|c| {
-        c.len() == cols.len() && c.iter().all(|rc| matches!(rc, ResultColumn::Expr(_)))
-    });
-    cols.iter()
-        .enumerate()
-        .map(|(i, col)| match exprs.map(|e| &e[i]) {
+impl QueryExec<'_> {
+    /// Describe the results `cols` of one `SELECT` in a compound; `core` is `None` for `VALUES`.
+    fn compound_branch<'s>(
+        &self,
+        cols: &[ScopeColumn],
+        core: Option<&'s SelectCore>,
+    ) -> CompoundBranch<'s> {
+        let single_tbl = core.and_then(|c| single_from_source_alias(c.from.as_ref()));
+        let exprs = core.map(|c| c.columns.as_slice()).filter(|c| {
+            c.len() == cols.len() && c.iter().all(|rc| matches!(rc, ResultColumn::Expr(_)))
+        });
+        let columns = cols.iter().enumerate().map(|(i, col)| match exprs.map(|e| &e[i]) {
             Some(ResultColumn::Expr(re)) => {
                 let expr = strip_collate(&re.expr);
                 CompoundColumn {
                     alias: re.alias.as_ref().map(|a| a.name.clone()),
                     source: match expr {
-                        Expr::Column(c) => Some((
-                            c.table.as_ref().map(|t| t.name.as_str()).or(single_tbl).map(str::to_string),
-                            c.column.name.clone(),
-                        )),
+                        Expr::Column(c) => {
+                            let table = c.table.as_ref().map(|t| t.name.as_str()).or(single_tbl);
+                            Some((table.map(str::to_string), c.column.name.clone()))
+                        }
                         _ => None,
                     },
                     expr: Some(expr),
                 }
             }
             _ => CompoundColumn {
-                alias: col.table.is_none().then(|| col.name.clone()),
+                alias: Some(col.name.clone()),
                 source: col.table.is_some().then(|| (col.table.clone(), col.name.clone())),
                 expr: None,
             },
-        })
-        .collect()
-}
-
-/// Which result an `ORDER BY` term of a compound means: the first `SELECT`, from the left, that
-/// has it as an alias or else as an expression decides (`resolveCompoundOrderBy`).
-fn resolve_compound_order_term(
-    term: &Expr,
-    branches: &[Vec<CompoundColumn<'_>>],
-) -> Option<usize> {
-    let term = strip_collate(term);
-    let Expr::Column(c) = term else {
-        return branches.iter().find_map(|cols| {
-            cols.iter()
-                .position(|col| col.expr.is_some_and(|e| crate::eval::expr_structural_eq_ci(e, term)))
         });
-    };
-    if !is_valid_schema_name(c.schema.as_ref().map(|s| s.name.as_str())) {
-        return None;
+        CompoundBranch {
+            core,
+            sources: OnceCell::new(),
+            columns: columns.collect(),
+        }
     }
-    let name = c.column.name.as_str();
-    branches.iter().find_map(|cols| {
-        let alias = || {
-            cols.iter()
-                .position(|col| col.alias.as_ref().is_some_and(|a| a.eq_ignore_ascii_case(name)))
+
+    /// Which result an `ORDER BY` term of a compound means: the first `SELECT`, from the left, that
+    /// has it as an alias or else as an expression decides (`resolveCompoundOrderBy`).
+    fn resolve_compound_order_term(
+        &self,
+        term: &Expr,
+        branches: &[CompoundBranch<'_>],
+    ) -> Option<usize> {
+        let term = strip_collate(term);
+        let Expr::Column(c) = term else {
+            let is_term = |e: &Expr| crate::eval::expr_structural_eq_ci(e, term);
+            let same = |col: &CompoundColumn<'_>| col.expr.is_some_and(is_term);
+            return branches.iter().find_map(|b| b.columns.iter().position(same));
         };
-        let source = || {
-            cols.iter().position(|col| {
-                col.source.as_ref().is_some_and(|(table, column)| {
-                    column.eq_ignore_ascii_case(name)
-                        && c.table.as_ref().is_none_or(|want| {
-                            table.as_ref().is_some_and(|t| t.eq_ignore_ascii_case(&want.name))
-                        })
+        if !is_valid_schema_name(c.schema.as_ref().map(|s| s.name.as_str())) {
+            return None;
+        }
+        let name = c.column.name.as_str();
+        let table = c.table.as_ref().map(|t| t.name.as_str());
+        branches.iter().find_map(|b| {
+            let alias = || {
+                let is_name = |a: &String| a.eq_ignore_ascii_case(name);
+                b.columns.iter().position(|col| col.alias.as_ref().is_some_and(is_name))
+            };
+            let source = || {
+                let sources = b.sources.get_or_init(|| b.core.map(|core| self.sources(core)));
+                let sources = sources.as_ref()?;
+                let meant = sources.find(self, table, name);
+                b.columns.iter().position(|col| {
+                    let Some((of, column)) = &col.source else {
+                        return false;
+                    };
+                    let of = of.as_deref();
+                    match meant {
+                        Found::Nothing => false,
+                        Found::Column { .. } => sources.find(self, of, column) == meant,
+                        Found::Unknown => {
+                            let is_table = |t: &str| of.is_some_and(|of| of.eq_ignore_ascii_case(t));
+                            column.eq_ignore_ascii_case(name) && table.is_none_or(is_table)
+                        }
+                    }
                 })
-            })
-        };
-        c.table.is_none().then(alias).flatten().or_else(source)
-    })
+            };
+            c.table.is_none().then(alias).flatten().or_else(source)
+        })
+    }
 }
 
 fn collect_referenced_window_names(
@@ -10793,8 +10833,21 @@ pub fn execute_select_stmt_with_scopes(
     options: &QueryOptions,
     outer_scopes: &[EvalScope<'_>],
 ) -> SqlResult<(Vec<ScopeColumn>, Vec<Vec<SqlValue>>)> {
-    let exec = QueryExec::new(catalog, options, params);
+    let exec = QueryExec::new(catalog, options, params).naming(stmt, Naming::Result);
     exec.execute_select_stmt(stmt, outer_scopes)
+}
+
+/// Execute `stmt` for `CREATE TABLE ... AS`: with the column names the table gets.
+pub fn execute_select_stmt_as_table(
+    catalog: &dyn SqlCatalog,
+    stmt: &SelectStmt,
+    params: &QueryParams,
+    options: &QueryOptions,
+) -> SqlResult<(Vec<ScopeColumn>, Vec<Vec<SqlValue>>)> {
+    let exec = QueryExec::new(catalog, options, params).naming(stmt, Naming::Declared);
+    let (mut cols, rows) = exec.execute_select_stmt(stmt, &[])?;
+    unique_column_names(cols.iter_mut().map(|c| &mut c.name));
+    Ok((cols, rows))
 }
 
 /// Execute a parsed [`SelectStmt`] against `catalog` with both caller-supplied outer scopes
@@ -10833,6 +10886,19 @@ pub fn validate_select_stmt_schema(
         None => base,
     };
     let (cols, _rows) = exec.execute_select_stmt(stmt, outer_scopes)?;
+    Ok(cols)
+}
+
+/// The columns of a view that is `stmt`, which is checked like by [`validate_select_stmt_schema`].
+pub fn view_columns(
+    catalog: &dyn SqlCatalog,
+    stmt: &SelectStmt,
+    options: &QueryOptions,
+) -> SqlResult<Vec<ScopeColumn>> {
+    let params = QueryParams::default();
+    let exec = QueryExec::new(catalog, options, &params).with_validate_only();
+    let (mut cols, _) = exec.naming(stmt, Naming::Declared).execute_select_stmt(stmt, &[])?;
+    unique_column_names(cols.iter_mut().map(|c| &mut c.name));
     Ok(cols)
 }
 

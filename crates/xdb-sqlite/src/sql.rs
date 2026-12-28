@@ -17,7 +17,9 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::Arc;
 
-use xdb_core::value::{mem_compare, BuiltinCollation, Collation, CollationRegistry, TextEncoding};
+use xdb_core::value::{
+    affinity_of_decl_type, mem_compare, BuiltinCollation, Collation, CollationRegistry, TextEncoding,
+};
 use xdb_core::{Affinity, Meter, SqlValue};
 use xdb_parser::{expr_children, Expr, IndexOrigin, SelectStmt};
 use xdb_sql::{
@@ -1901,12 +1903,9 @@ impl<'a> SqliteSqlCatalog<'a> {
     /// AST + catalog schema, avoiding view materialization, runtime errors, and `pragma_table_list`
     /// recursion, and handling `NATURAL JOIN` / `USING` deduplication accurately.
     fn infer_expr_decl_type(
-        mut expr: &xdb_parser::Expr,
+        expr: &xdb_parser::Expr,
         all_from_cols: &[(Option<String>, String, String)],
     ) -> (Option<String>, String) {
-        while let xdb_parser::Expr::Collate { operand, .. } = expr {
-            expr = operand;
-        }
         match expr {
             xdb_parser::Expr::Column(c) => {
                 let want_tbl = c.table.as_ref().map(|t| t.name.as_str());
@@ -1923,34 +1922,45 @@ impl<'a> SqliteSqlCatalog<'a> {
                 }
                 (None, String::new())
             }
-            xdb_parser::Expr::Cast { type_name, .. } => (
-                None,
-                type_name
-                    .as_ref()
-                    .map(|t| t.text.clone())
-                    .unwrap_or_default(),
-            ),
             _ => (None, String::new()),
         }
     }
 
-    fn deduplicate_view_col_names(cols: &mut [(String, String)]) {
-        let mut seen: HashSet<String> = HashSet::with_capacity(cols.len());
-        for (name, _) in cols.iter_mut() {
-            let lower = name.to_ascii_lowercase();
-            if seen.insert(lower) {
-                continue;
+    /// Name and type of `expr` as a result, if it is the rowid of a table that `core` reads.
+    fn infer_rowid(
+        &self,
+        core: &xdb_parser::SelectCore,
+        expr: &xdb_parser::Expr,
+    ) -> Option<(Option<String>, String)> {
+        let xdb_parser::Expr::Column(c) = expr else {
+            return None;
+        };
+        let is_rowid = |name| c.column.name.eq_ignore_ascii_case(name);
+        if !["rowid", "oid", "_rowid_"].into_iter().any(is_rowid) {
+            return None;
+        }
+        self.rowid_in(core.from.as_ref()?, c.table.as_ref().map(|t| t.name.as_str()))
+    }
+
+    fn rowid_in(
+        &self,
+        from: &xdb_parser::FromSource,
+        alias: Option<&str>,
+    ) -> Option<(Option<String>, String)> {
+        match from {
+            xdb_parser::FromSource::Table(ft) => {
+                let name = &ft.alias.as_ref().unwrap_or(&ft.name).name;
+                let is_meant = alias.is_none_or(|a| a.eq_ignore_ascii_case(name));
+                let table = self.db.schema().table(&ft.name.name).filter(|_| is_meant)?;
+                let key = table.ipk_column.map(|key| &table.columns[key]);
+                let (name, ty) = key.map_or(("rowid", "INTEGER"), |c| (&c.name, &c.decl_type));
+                (!table.without_rowid).then(|| (Some(name.to_string()), ty.to_string()))
             }
-            let base = name.clone();
-            let mut n = 1usize;
-            loop {
-                let cand = format!("{base}:{n}");
-                if seen.insert(cand.to_ascii_lowercase()) {
-                    *name = cand;
-                    break;
-                }
-                n += 1;
-            }
+            xdb_parser::FromSource::Join { left, right, .. } => self
+                .rowid_in(left, alias)
+                .or_else(|| self.rowid_in(right, alias)),
+            xdb_parser::FromSource::Group(group) => self.rowid_in(&group.source, alias),
+            _ => None,
         }
     }
 
@@ -2014,8 +2024,9 @@ impl<'a> SqliteSqlCatalog<'a> {
         // run full zero-row schema validation so circular views, missing tables in compound right
         // branches, compound arity mismatches, and invalid WHERE/GROUP BY/HAVING/ORDER BY columns
         // fail cleanly just like SQLite's `sqlite3ViewGetColumnNames`.
+        let mut validated = Vec::new();
         if strict_missing && visiting.len() <= 1 {
-            let _ = xdb_sql::validate_select_stmt_schema(self, &sel, self.options, &[], None)?;
+            validated = xdb_sql::view_columns(self, &sel, self.options)?;
         }
         let mut cols = self.infer_select_cols(
             &sel,
@@ -2024,7 +2035,17 @@ impl<'a> SqliteSqlCatalog<'a> {
             visiting,
             eff_meter,
             strict_missing,
+            true,
         )?;
+        if validated.len() == cols.len() {
+            // Per SQLite: without a declared type that fits, it is a standard one.
+            for ((name, ty), column) in cols.iter_mut().zip(&validated) {
+                name.clone_from(&column.name);
+                if ty.is_empty() || affinity_of_decl_type(Some(ty.as_bytes())) != column.affinity {
+                    *ty = standard_type(column.affinity).to_string();
+                }
+            }
+        }
         if let Some(names) = explicit_names {
             if names.len() == cols.len() {
                 for (i, n) in names.iter().enumerate() {
@@ -2047,7 +2068,7 @@ impl<'a> SqliteSqlCatalog<'a> {
                     .collect();
             }
         }
-        Self::deduplicate_view_col_names(&mut cols);
+        xdb_sql::unique_column_names(cols.iter_mut().map(|(name, _)| name));
         Ok(cols)
     }
 
@@ -2060,6 +2081,7 @@ impl<'a> SqliteSqlCatalog<'a> {
         visiting: &mut Vec<String>,
         meter: Option<&dyn Meter>,
         strict_missing: bool,
+        of_view: bool,
     ) -> SqlResult<Vec<(String, String)>> {
         if let Some(m) = meter {
             m.charge_steps(1)?;
@@ -2070,25 +2092,21 @@ impl<'a> SqliteSqlCatalog<'a> {
         let mut ctes: Vec<(String, Vec<(String, String)>)> = outer_ctes.to_vec();
         if let Some(ref with) = sel.with {
             for cte in &with.ctes {
-                let cols = if let Some(ref explicit) = cte.columns {
-                    explicit
-                        .iter()
-                        .map(|n| (n.name.name.clone(), String::new()))
-                        .collect()
-                } else {
-                    self.infer_select_cols(
-                        &cte.select,
-                        raw_sql,
-                        &ctes,
-                        visiting,
-                        meter,
-                        strict_missing,
-                    )?
-                };
+                // One that is not used may be wrong. Those that are have been checked.
+                let strict = false;
+                let mut cols = self
+                    .infer_select_cols(&cte.select, raw_sql, &ctes, visiting, meter, strict, false)?;
+                for (i, explicit) in cte.columns.iter().flatten().enumerate() {
+                    match cols.get_mut(i) {
+                        Some((name, _)) => name.clone_from(&explicit.name.name),
+                        None => cols.push((explicit.name.name.clone(), String::new())),
+                    }
+                }
+                xdb_sql::unique_column_names(cols.iter_mut().map(|(name, _)| name));
                 ctes.push((cte.name.name.to_ascii_lowercase(), cols));
             }
         }
-        self.infer_body_cols(&sel.body, raw_sql, &ctes, visiting, meter, strict_missing)
+        self.infer_body_cols(&sel.body, raw_sql, &ctes, visiting, meter, strict_missing, of_view)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2100,10 +2118,12 @@ impl<'a> SqliteSqlCatalog<'a> {
         visiting: &mut Vec<String>,
         meter: Option<&dyn Meter>,
         strict_missing: bool,
+        of_view: bool,
     ) -> SqlResult<Vec<(String, String)>> {
         if let Some(m) = meter {
             m.charge_steps(1)?;
         }
+        let is_top = visiting.len() <= 1;
         match body {
             xdb_parser::SelectBody::Values(vals) => Ok(vals
                 .rows
@@ -2114,8 +2134,18 @@ impl<'a> SqliteSqlCatalog<'a> {
                         .collect()
                 })
                 .unwrap_or_default()),
-            xdb_parser::SelectBody::Compound { left, .. } => {
-                self.infer_body_cols(left, raw_sql, ctes, visiting, meter, strict_missing)
+            xdb_parser::SelectBody::Compound { left, right, .. } => {
+                let mut infer = |body, of_view| {
+                    self.infer_body_cols(body, raw_sql, ctes, visiting, meter, strict_missing, of_view)
+                };
+                let mut cols = infer(left, of_view)?;
+                if !(of_view && is_top) {
+                    // Per SQLite, a table made from a compound has the types of the last `SELECT`.
+                    for ((_, ty), (_, last)) in cols.iter_mut().zip(infer(right, false)?) {
+                        *ty = last;
+                    }
+                }
+                Ok(cols)
             }
             xdb_parser::SelectBody::Core(core) => {
                 let all_from_cols = if let Some(ref from) = core.from {
@@ -2135,12 +2165,19 @@ impl<'a> SqliteSqlCatalog<'a> {
                 for rc in &core.columns {
                     match rc {
                         xdb_parser::ResultColumn::Expr(re) => {
-                            let (decl_name, inferred_type) =
-                                Self::infer_expr_decl_type(&re.expr, &all_from_cols);
-                            let mut base_expr = &re.expr;
-                            while let xdb_parser::Expr::Collate { operand, .. } = base_expr {
-                                base_expr = operand;
-                            }
+                            let base_expr =
+                                xdb_sql::expr_that_names(&re.expr, of_view, self.options);
+                            let infer = |expr| {
+                                let of_column = Self::infer_expr_decl_type(expr, &all_from_cols);
+                                of_column.0.is_none().then(|| self.infer_rowid(core, expr)).flatten()
+                                    .unwrap_or(of_column)
+                            };
+                            // Only a plain column keeps its type.
+                            let inferred_type = match &re.expr {
+                                column @ xdb_parser::Expr::Column(_) => infer(column).1,
+                                _ => String::new(),
+                            };
+                            let decl_name = of_view.then(|| infer(base_expr).0).flatten();
                             let col_name = if let Some(ref a) = re.alias {
                                 a.name.clone()
                             } else if let Some(dn) = decl_name {
@@ -2310,15 +2347,17 @@ impl<'a> SqliteSqlCatalog<'a> {
                     }
                 }
                 let src_tag = eff_alias.map(str::to_string);
-                Ok(self
-                    .infer_select_cols(
-                        &fs.select,
-                        raw_sql,
-                        ctes,
-                        visiting,
-                        meter,
-                        strict_missing,
-                    )?
+                let mut cols = self.infer_select_cols(
+                    &fs.select,
+                    raw_sql,
+                    ctes,
+                    visiting,
+                    meter,
+                    strict_missing,
+                    false,
+                )?;
+                xdb_sql::unique_column_names(cols.iter_mut().map(|(name, _)| name));
+                Ok(cols
                     .into_iter()
                     .map(|(n, ty)| (src_tag.clone(), n, ty))
                     .collect())
@@ -2401,6 +2440,18 @@ impl<'a> SqliteSqlCatalog<'a> {
             "generate_series" => Some(&["value"]),
             _ => None,
         }
+    }
+}
+
+/// The type of a view's column that has no declared one (`sqlite3SubqueryColumnTypes`).
+fn standard_type(affinity: Affinity) -> &'static str {
+    match affinity {
+        Affinity::None => "",
+        Affinity::Blob => "BLOB",
+        Affinity::Text => "TEXT",
+        Affinity::Integer => "INT",
+        Affinity::Real => "REAL",
+        Affinity::Numeric | Affinity::Flexnum => "NUM",
     }
 }
 

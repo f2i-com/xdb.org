@@ -4,6 +4,7 @@
 //! its branches. As the operand of a comparison (`x IN (SELECT ...)`, `x = (SELECT ...)`) it has
 //! those of its last branch.
 
+use super::names::Found;
 use super::{
     Affinity, BinaryOp, Expr, QueryExec, ResultColumn, SelectBody, SelectCore, SelectStmt,
     SelectWithMeta, UnaryOp,
@@ -104,8 +105,8 @@ impl QueryExec<'_> {
     /// Types `e` may produce (`sqlite3ExprDataType`, `expr.c`), `affinity` being its own.
     fn possible_types(&self, e: &Expr, core: Option<&SelectCore>, affinity: Affinity) -> u8 {
         match e {
-            Expr::Collate { operand, .. }
-            | Expr::Unary {
+            Expr::Collate { operand, .. } => self.possible_types(operand, core, affinity),
+            Expr::Unary {
                 op: UnaryOp::Pos,
                 operand,
                 ..
@@ -115,6 +116,16 @@ impl QueryExec<'_> {
                     _ => affinity,
                 };
                 self.possible_types(operand, core, affinity)
+            }
+            Expr::Column(c)
+                // Only a stored table can have a column with that name.
+                if crate::eval::truth_keyword(e).is_some()
+                    && !core.is_some_and(|core| {
+                        let column = self.sources(core).find(self, None, &c.column.name);
+                        matches!(column, Found::Column { .. })
+                    }) =>
+            {
+                NUMBER
             }
             Expr::Null { .. } => 0,
             Expr::String(_) => TEXT,
@@ -149,9 +160,13 @@ impl QueryExec<'_> {
     /// Affinity of a column or `CAST` inside a result of `core`, if that is easy to tell.
     fn column_affinity(&self, e: &Expr, core: Option<&SelectCore>) -> Affinity {
         let found = match e {
-            Expr::Column(c) => core
-                .and_then(|core| self.table_column(core.from.as_ref()?, c))
-                .map(|c| c.affinity),
+            Expr::Column(c) => core.and_then(|core| {
+                let table = c.table.as_ref().map(|t| t.name.as_str());
+                match self.sources(core).find(self, table, &c.column.name) {
+                    Found::Column { column: None, .. } => Some(Affinity::Integer),
+                    _ => Some(self.table_column(core.from.as_ref()?, c)?.affinity),
+                }
+            }),
             _ => crate::eval::expr_affinity(e, &[]),
         };
         found.unwrap_or(Affinity::None)

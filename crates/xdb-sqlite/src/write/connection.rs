@@ -1518,7 +1518,7 @@ impl SqliteConnection {
                                 re.alias
                                     .as_ref()
                                     .map(|a| a.name.clone())
-                                    .unwrap_or_else(|| c.column.name.clone()),
+                                    .unwrap_or_else(|| table.result_name(&c.column.name)),
                             );
                             proj_cids.push(None);
                         } else {
@@ -1832,7 +1832,7 @@ impl SqliteConnection {
                                 re.alias
                                     .as_ref()
                                     .map(|a| a.name.clone())
-                                    .unwrap_or_else(|| c.column.name.clone()),
+                                    .unwrap_or_else(|| table.result_name(&c.column.name)),
                             );
                             slots.push(FastSelectSlot::Rowid);
                         } else {
@@ -1995,7 +1995,7 @@ impl SqliteConnection {
                             re.alias
                                 .as_ref()
                                 .map(|a| a.name.clone())
-                                .unwrap_or_else(|| c.column.name.clone()),
+                                .unwrap_or_else(|| table.result_name(&c.column.name)),
                         );
                         proj_cids.push(None);
                     } else {
@@ -2200,7 +2200,7 @@ impl SqliteConnection {
                             re.alias
                                 .as_ref()
                                 .map(|a| a.name.clone())
-                                .unwrap_or_else(|| c.column.name.clone()),
+                                .unwrap_or_else(|| table.result_name(&c.column.name)),
                         );
                         slots.push(DirectTableSlot::Rowid);
                     } else {
@@ -2389,9 +2389,10 @@ impl SqliteConnection {
             let ResultColumn::Expr(re) = rc else {
                 return None;
             };
-            let out_name = match &re.alias {
-                Some(a) => a.name.clone(),
-                None => re.text.trim().to_string(),
+            let out_name = match (&re.alias, &re.expr) {
+                (Some(a), _) => a.name.clone(),
+                (None, Expr::Column(c)) => table.result_name(&c.column.name),
+                _ => re.text.trim().to_string(),
             };
             match &re.expr {
                 Expr::Column(c) => {
@@ -2615,7 +2616,7 @@ impl SqliteConnection {
                             re.alias
                                 .as_ref()
                                 .map(|a| a.name.clone())
-                                .unwrap_or_else(|| c.column.name.clone()),
+                                .unwrap_or_else(|| table.result_name(&c.column.name)),
                         );
                         outputs.push(DirectCumulOut::TableSlot(DirectTableSlot::Rowid));
                     } else {
@@ -2858,11 +2859,7 @@ impl SqliteConnection {
                 None => match &re.expr {
                     Expr::Column(c) => {
                         let tbl = if is_right { rtbl } else { ltbl };
-                        tbl.columns
-                            .iter()
-                            .find(|col| col.name.eq_ignore_ascii_case(&c.column.name))
-                            .map(|col| col.name.clone())
-                            .unwrap_or_else(|| c.column.name.clone())
+                        tbl.result_name(&c.column.name)
                     }
                     _ => re.text.trim().to_string(),
                 },
@@ -6499,25 +6496,13 @@ impl SqliteConnection {
         if let Some(ref sel) = stmt.as_select {
             let view = self.live_view()?;
             let opts = self.query_options(dialect);
-            let (qcols, qrows) = self.eval_select_stmt_detailed(&view, sel, params, &opts)?;
+            let catalog = crate::sql::live_catalog_for(&view, &opts);
+            let (qcols, qrows) =
+                xdb_sql::execute_select_stmt_as_table(&catalog, sel, params, &opts)?;
             drop(view);
 
-            let mut used_names: HashSet<String> = HashSet::with_capacity(qcols.len());
             let mut col_defs = Vec::with_capacity(qcols.len());
-            for sc in &qcols {
-                let cname = &sc.name;
-                let mut unique_name = cname.clone();
-                if !used_names.insert(unique_name.to_ascii_lowercase()) {
-                    let mut suffix = 1u64;
-                    loop {
-                        let cand = format!("{cname}:{suffix}");
-                        if used_names.insert(cand.to_ascii_lowercase()) {
-                            unique_name = cand;
-                            break;
-                        }
-                        suffix += 1;
-                    }
-                }
+            for sc in qcols {
                 let col_type = match sc.affinity {
                     Affinity::Integer => "INT",
                     Affinity::Text => "TEXT",
@@ -6525,7 +6510,7 @@ impl SqliteConnection {
                     Affinity::Numeric | Affinity::Flexnum => "NUM",
                     Affinity::Blob | Affinity::None => "",
                 };
-                col_defs.push((unique_name, col_type));
+                col_defs.push((sc.name, col_type));
             }
             let synth_sql = create_table_sql(tname, &col_defs);
             let root_pg = create_btree(&mut self.pager, BtreePageType::TableLeaf)?;
@@ -20586,7 +20571,7 @@ fn returning_column_names(table: &TableInfo, ret: &[ResultColumn]) -> SqliteResu
                 let name = match &re.alias {
                     Some(a) => a.name.clone(),
                     None => match &re.expr {
-                        Expr::Column(c) => c.column.name.clone(),
+                        Expr::Column(c) => table.result_name(&c.column.name),
                         _ => re.text.trim().to_string(),
                     },
                 };

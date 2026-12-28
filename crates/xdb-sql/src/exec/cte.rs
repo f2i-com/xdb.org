@@ -21,14 +21,14 @@ use std::rc::Rc;
 
 use super::pushdown::Reader;
 use super::{
-    apply_cte_column_names, compare_ordered_val, compound_columns, estimate_row_bytes,
+    apply_cte_column_names, compare_ordered_val, estimate_row_bytes,
     eval_expr, eval_limit_int, expand_result_columns, expr_contains_aggregate,
     expr_contains_window, flatten_compound_branches,
     integer_ordinal_with_collation, join_flag, ordinal_label,
-    resolve_compound_order_term, select_body_count_direct_table_refs, select_body_references_table,
+    select_body_count_direct_table_refs, select_body_references_table,
     select_body_references_table_in_subquery, select_stmt_is_uncorrelated,
     select_stmt_references_table, Affinity, CommonTableExpr,
-    CompiledRowPred, CompoundColumn, CompoundOperator, EvalEnv, EvalScope, Expr, FromSource,
+    CompiledRowPred, CompoundBranch, CompoundOperator, EvalEnv, EvalScope, Expr, FromSource,
     ProjectedItem, QueryExec, Relation, ResultColumn, RowDedup, ScopeColumn,
     SelectBody, SelectCore, SelectStmt, SortOrder,
 };
@@ -610,15 +610,14 @@ impl<'a> QueryExec<'a> {
             }
         }
         let runner = self.child_with_ctes(existing.clone());
-        if !self.validate_only
-            && (outer_scopes.is_empty()
-                || select_stmt_is_uncorrelated(
-                    &cte.select,
-                    outer_scopes,
-                    self.catalog,
-                    existing,
-                    self.options,
-                ))
+        if outer_scopes.is_empty()
+            || select_stmt_is_uncorrelated(
+                &cte.select,
+                outer_scopes,
+                self.catalog,
+                existing,
+                self.options,
+            )
         {
             return Ok(CteTable::deferred(Deferred {
                 exec: runner,
@@ -852,7 +851,7 @@ impl<'a> QueryExec<'a> {
             let term_affinities = cols.iter().map(|c| c.affinity);
             checker.add_branch_affinities(&t.stmt.body, term_affinities, &mut affinities);
             if let SelectBody::Core(core) = &t.stmt.body {
-                branches.push(compound_columns(&cols, Some(core)));
+                branches.push(checker.compound_branch(&cols, Some(core)));
             }
         }
         for (col, affinity) in columns.iter_mut().zip(affinities) {
@@ -968,7 +967,7 @@ impl<'a> QueryExec<'a> {
         &self,
         terms: &[OrderingTerm],
         collations: &[&'a Collation],
-        branches: &[Vec<CompoundColumn<'_>>],
+        branches: &[CompoundBranch<'_>],
     ) -> SqlResult<QueueOrder<'a>> {
         let width = collations.len();
         let mut out = Vec::with_capacity(terms.len());
@@ -989,7 +988,7 @@ impl<'a> QueryExec<'a> {
                     )));
                 }
                 Some((ord, _)) => ord - 1,
-                None => resolve_compound_order_term(inner, branches).ok_or_else(|| {
+                None => self.resolve_compound_order_term(inner, branches).ok_or_else(|| {
                     SqlError::runtime(format!(
                         "{} ORDER BY term does not match any column in the result set",
                         ordinal_label(tidx + 1)
@@ -1033,7 +1032,7 @@ impl<'a> QueryExec<'a> {
         Ok(Some(SimpleTerm {
             distinct: term.distinct,
             filter: core.where_clause.clone(),
-            items: expand_result_columns(core, &from)?,
+            items: expand_result_columns(checker, core, &from)?,
             from,
         }))
     }

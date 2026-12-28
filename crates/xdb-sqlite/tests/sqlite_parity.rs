@@ -11377,3 +11377,222 @@ fn rowid_ranges_narrow_index_lookups() {
         assert!(steps < 600, "{steps} steps for {sql}");
     }
 }
+
+/// Result columns have the names SQLite gives them, which is what a caller finds them by.
+#[test]
+fn result_names_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE k(id INTEGER PRIMARY KEY, a, B TEXT)"#,
+        r#"CREATE TABLE n(a INT, z)"#,
+        r#"CREATE TABLE r(Rowid TEXT, k INTEGER PRIMARY KEY)"#,
+        r#"CREATE INDEX k_a ON k(a)"#,
+        r#"INSERT INTO k VALUES(1, 5, 'x'), (2, 1, 'y')"#,
+        r#"INSERT INTO n VALUES(1, 2)"#,
+        r#"INSERT INTO r VALUES('t', 5)"#,
+        r#"CREATE VIEW dup AS SELECT a, id AS a, rowid, a + 0 AS id FROM k"#,
+        r#"CREATE VIEW named(x, x) AS SELECT id, a FROM k"#,
+        r#"CREATE VIEW hints AS SELECT likely(A), ID COLLATE nocase, true, +b FROM k"#,
+        r#"CREATE VIEW mixed AS SELECT a FROM n UNION ALL SELECT B FROM k"#,
+        r#"CREATE VIEW cast_as AS SELECT CAST(B AS INTEGER) AS c, B COLLATE nocase, oid FROM k"#,
+        r#"CREATE VIEW unused AS WITH w AS (SELECT nosuch FROM k) SELECT id FROM k"#,
+        r#"CREATE TABLE made AS SELECT A, a, oid, id + 1, likely(B) FROM k"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT A, ID, b FROM k WHERE id = 1"#,
+            r#"a | id | B -> 5,1,'x'"#,
+        ),
+        (
+            r#"SELECT rowid, OID, _rowid_ FROM k WHERE id = 1"#,
+            r#"id | id | id -> 1,1,1"#,
+        ),
+        (
+            r#"SELECT rowid, A FROM k ORDER BY a"#,
+            r#"id | a -> 2,1; 1,5"#,
+        ),
+        (r#"SELECT rowid FROM k WHERE a = 5"#, r#"id -> 1"#),
+        (
+            r#"SELECT rowid, t.oid FROM n AS t"#,
+            r#"rowid | rowid -> 1,1"#,
+        ),
+        (r#"SELECT rowid, oid FROM r"#, r#"Rowid | k -> 't',5"#),
+        (
+            r#"SELECT k.rowid, n.rowid FROM k JOIN n USING (a)"#,
+            r#"id | rowid -> 2,1"#,
+        ),
+        (
+            r#"SELECT A COLLATE nocase, (A), +A, likely(A) FROM k WHERE id = 1"#,
+            r#"A COLLATE nocase | a | +A | likely(A) -> 5,5,5,5"#,
+        ),
+        (
+            r#"SELECT A, count(*) FROM k GROUP BY a ORDER BY 1"#,
+            r#"a | count(*) -> 1,1; 5,1"#,
+        ),
+        (r#"SELECT DISTINCT A FROM k ORDER BY 1"#, r#"a -> 1; 5"#),
+        (
+            r#"SELECT rowid AS "Row", A x FROM k WHERE id = 2"#,
+            r#"Row | x -> 2,1"#,
+        ),
+        (
+            r#"SELECT * FROM (SELECT ROWID, A, a FROM k WHERE id = 1)"#,
+            r#"ROWID | A | a:1 -> 1,5,5"#,
+        ),
+        (
+            r#"SELECT "A:1" FROM (SELECT a, id AS A FROM k WHERE id = 2)"#,
+            r#"A:1 -> 2"#,
+        ),
+        (
+            r#"SELECT * FROM (SELECT 1 AS x, 2 AS x, 3 AS X)"#,
+            r#"x | x:1 | X:2 -> 1,2,3"#,
+        ),
+        (
+            r#"SELECT * FROM (SELECT true, false FROM n)"#,
+            r#"column1 | column2 -> 1,0"#,
+        ),
+        (r#"SELECT column1 FROM (SELECT true)"#, r#"column1 -> 1"#),
+        (
+            r#"WITH c AS (SELECT Rowid, A COLLATE nocase, A FROM k) SELECT * FROM c ORDER BY 1"#,
+            r#"Rowid | A | A:1 -> 1,5,5; 2,1,1"#,
+        ),
+        (
+            r#"WITH c(q, q) AS (SELECT id, a FROM k) SELECT "q:1", Q FROM c ORDER BY 1"#,
+            r#"q:1 | q -> 1,2; 5,1"#,
+        ),
+        (
+            r#"SELECT * FROM dup ORDER BY 2"#,
+            r#"a | a:1 | id | id:1 -> 5,1,1,5; 1,2,2,1"#,
+        ),
+        (
+            r#"SELECT * FROM dup WHERE id = 1"#,
+            r#"a | a:1 | id | id:1 -> 5,1,1,5"#,
+        ),
+        (
+            r#"SELECT * FROM named ORDER BY 1"#,
+            r#"x | x:1 -> 1,5; 2,1"#,
+        ),
+        (
+            r#"SELECT * FROM hints WHERE id = 1"#,
+            r#"a | id | column3 | +b -> 5,1,1,'x'"#,
+        ),
+        (
+            r#"SELECT * FROM made ORDER BY 1"#,
+            r#"a | a:1 | id | id + 1 | B -> 1,1,2,3,'y'; 5,5,1,2,'x'"#,
+        ),
+        (
+            r#"SELECT A FROM k WHERE id = 1 UNION ALL SELECT z FROM n"#,
+            r#"a -> 2; 5"#,
+        ),
+        (
+            r#"INSERT INTO k(a) VALUES(9) RETURNING rowid, A, a COLLATE nocase, a + 1"#,
+            r#"id | a | a COLLATE nocase | a + 1 -> 3,9,9,10"#,
+        ),
+        (
+            r#"UPDATE n SET a = a RETURNING OID, A, *"#,
+            r#"rowid | a | a | z -> 1,1,1,2"#,
+        ),
+        (
+            r#"SELECT rowid FROM k UNION ALL SELECT 0 ORDER BY id"#,
+            r#"id -> 0; 1; 2"#,
+        ),
+        (
+            r#"SELECT id FROM k UNION ALL SELECT 0 ORDER BY rowid"#,
+            r#"id -> 0; 1; 2"#,
+        ),
+        (
+            r#"SELECT * FROM k UNION SELECT * FROM k ORDER BY oid DESC"#,
+            r#"id | a | B -> 2,1,'y'; 1,5,'x'"#,
+        ),
+        (
+            r#"SELECT oid FROM r UNION SELECT 1 ORDER BY rowid"#,
+            r#"error: 1st ORDER BY term does not match any column in the result set"#,
+        ),
+        (
+            r#"SELECT oid FROM r UNION SELECT 1 ORDER BY _rowid_"#,
+            r#"k -> 1; 5"#,
+        ),
+        (
+            r#"SELECT x.a FROM k x, k y UNION SELECT 1 ORDER BY a"#,
+            r#"error: 1st ORDER BY term does not match any column in the result set"#,
+        ),
+        (
+            r#"SELECT k.a FROM k JOIN n USING (a) UNION SELECT 0 ORDER BY a"#,
+            r#"a -> 0; 1"#,
+        ),
+        (
+            r#"SELECT likely(a) FROM k UNION SELECT 1 ORDER BY a"#,
+            r#"error: 1st ORDER BY term does not match any column in the result set"#,
+        ),
+        (
+            r#"SELECT x.rowid FROM k x, dup UNION SELECT 7 ORDER BY oid"#,
+            r#"id -> 1; 2; 7"#,
+        ),
+        (
+            r#"SELECT name, type FROM pragma_table_info('dup') ORDER BY cid"#,
+            r#"name | type -> 'a','BLOB'; 'a:1','INTEGER'; 'id','INTEGER'; 'id:1',''"#,
+        ),
+        (
+            r#"SELECT name, type FROM pragma_table_info('hints') ORDER BY cid"#,
+            r#"name | type -> 'a',''; 'id','INT'; 'column3',''; '+b',''"#,
+        ),
+        (
+            r#"SELECT name, type FROM pragma_table_info('mixed') ORDER BY cid"#,
+            r#"name | type -> 'a','BLOB'"#,
+        ),
+        (
+            r#"SELECT name, type FROM pragma_table_info('cast_as') ORDER BY cid"#,
+            r#"name | type -> 'c','INT'; 'B','TEXT'; 'id','INTEGER'"#,
+        ),
+        (
+            r#"SELECT name, type FROM pragma_table_info('unused') ORDER BY cid"#,
+            r#"name | type -> 'id','INTEGER'"#,
+        ),
+        (
+            r#"SELECT x AS x FROM k WHERE x < 5"#,
+            r#"error: no such column: x"#,
+        ),
+        (
+            r#"SELECT 1 AS y, x AS x FROM k WHERE y = 1"#,
+            r#"error: no such column: x"#,
+        ),
+        (
+            r#"SELECT rowid AS rowid FROM (SELECT a FROM k) WHERE rowid = 1"#,
+            r#"error: no such column: rowid"#,
+        ),
+        (
+            r#"SELECT nosuch AS n, count(*) FROM k GROUP BY a HAVING sum(n) > 1"#,
+            r#"error: no such column: nosuch"#,
+        ),
+        (
+            r#"SELECT nosuch AS n FROM k ORDER BY sum(n)"#,
+            r#"error: no such column: nosuch"#,
+        ),
+        (
+            r#"SELECT (SELECT v AS v FROM k WHERE v = 7 LIMIT 1) FROM (SELECT 7 AS v)"#,
+            r#"(SELECT v AS v FROM k WHERE v = 7 LIMIT 1) -> 7"#,
+        ),
+        (r#"SELECT a + 1 AS a FROM k WHERE a = 1"#, r#"a -> 2"#),
+    ];
+    let mut wrong = Vec::new();
+    for (sql, expected) in cases {
+        let mut conn = SqliteConnection::open_in_memory(ConnectionOptions::default()).unwrap();
+        for s in setup {
+            conn.execute(s).unwrap();
+        }
+        let got = match conn.execute(sql) {
+            Err(e) => format!("error: {e}"),
+            Ok(res) => {
+                let row =
+                    |r: &Vec<SqlValue>| r.iter().map(render_value).collect::<Vec<_>>().join(",");
+                let mut rows: Vec<String> = res.rows.iter().map(row).collect();
+                if !sql.to_ascii_lowercase().contains("order by") {
+                    rows.sort();
+                }
+                format!("{} -> {}", res.columns.join(" | "), rows.join("; "))
+            }
+        };
+        if got != expected {
+            wrong.push(format!("{sql}\n  expected {expected}\n  got      {got}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

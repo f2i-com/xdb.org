@@ -20,8 +20,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::aliases::rewrite_columns;
+use super::names::{unique_column_names, Naming};
 use super::{
-    collect_and_conjuncts, derive_column_name, expr_contains_aggregate, expr_contains_window,
+    collect_and_conjuncts, expr_contains_aggregate, expr_contains_window,
     expr_is_uncorrelated_depth, is_valid_schema_name, join_flag, parse_statement_metered,
     Affinity, BinaryOp, CompoundOperator, EvalScope, Expr, FromSource, LimitClause, OrderingTerm, ParseOptions,
     QueryExec, ResultColumn,
@@ -444,7 +445,11 @@ impl<'a> QueryExec<'a> {
             let mut target = self.target(core)?;
             let names = names.map_or_else(
                 || targets.first().map(|t| t.outputs.iter().map(|o| o.name.clone()).collect()),
-                |names| Some(names.to_vec()),
+                |names| {
+                    let mut names = names.to_vec();
+                    unique_column_names(&mut names);
+                    Some(names)
+                },
             );
             if let Some(names) = names {
                 if names.len() != target.outputs.len() {
@@ -695,10 +700,7 @@ impl<'a> QueryExec<'a> {
             let star = match rc {
                 ResultColumn::Expr(re) => {
                     out.push(Output {
-                        name: match &re.alias {
-                            Some(a) => a.name.clone(),
-                            None => derive_column_name(&re.expr, &re.text),
-                        },
+                        name: self.likely_result_name(core, re)?,
                         source: match &re.expr {
                             Expr::Column(c) => Some(c.clone()),
                             _ => None,
@@ -729,11 +731,12 @@ impl<'a> QueryExec<'a> {
                 }
             }
         }
+        unique_column_names(out.iter_mut().map(|o| &mut o.name));
         (!implied_star).then_some(out)
     }
 
     /// `(table, column)` for each column `*` stands for.
-    fn star_columns(&self, source: &FromSource) -> Option<Vec<(String, String)>> {
+    pub(super) fn star_columns(&self, source: &FromSource) -> Option<Vec<(String, String)>> {
         match source {
             FromSource::Table(ft) => {
                 let alias = &ft.alias.as_ref().unwrap_or(&ft.name).name;
@@ -752,12 +755,13 @@ impl<'a> QueryExec<'a> {
                     return with_alias(visible.map(|c| c.name.clone()).collect());
                 }
                 let view = self.catalog.get_view(schema, &ft.name.name).ok()??;
-                if let Some(names) = view.columns {
+                if let Some(mut names) = view.columns {
+                    unique_column_names(&mut names);
                     return with_alias(names);
                 }
                 let select = self.view_select(&view).ok()?;
                 // Deep enough for any sensible nesting, and an end to circular views.
-                let inner = self.child_with_ctes(HashMap::new());
+                let inner = self.child_with_ctes(HashMap::new()).naming(&select, Naming::Declared);
                 (inner.query_depth < 32).then_some(())?;
                 with_alias(inner.output_names(&select.body)?)
             }

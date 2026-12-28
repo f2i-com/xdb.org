@@ -120,6 +120,17 @@ pub struct TableInfo {
     pub(crate) sql_meta: std::sync::OnceLock<Arc<xdb_sql::TableMeta>>,
 }
 
+impl TableInfo {
+    /// What a result column is called that is `column` of this table, or its rowid if it has none
+    /// with that name.
+    pub(crate) fn result_name(&self, column: &str) -> String {
+        let named = |c: &&ColumnInfo| c.name.eq_ignore_ascii_case(column);
+        let key = || self.columns.get(self.ipk_column?);
+        let found = self.columns.iter().find(named).or_else(key);
+        found.map_or_else(|| "rowid".to_string(), |c| c.name.clone())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ViewInfo {
     pub name: String,

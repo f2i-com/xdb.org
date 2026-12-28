@@ -3559,7 +3559,7 @@ fn audit3_fk_three_counter_ddl_analyze_and_view_pragmas() {
         &[
             vec![t("MyCol"), t("INTEGER")],
             vec![t("MyCol:1"), t("INTEGER")],
-            vec![t("c_int"), t("INTEGER")],
+            vec![t("c_int"), t("INT")],
         ],
     );
     // Broken view errors in table_info/table_xinfo and reports ncol = 0 in table_list!
@@ -5679,7 +5679,7 @@ fn audit5_batch3_fk_ddl_maintenance_pragmas_and_catalog() {
     assert_rows_eq(&conn.execute("PRAGMA application_id").unwrap().rows, &[vec![i(0)]]);
     assert_rows_eq(&conn.execute("PRAGMA busy_timeout").unwrap().rows, &[vec![i(0)]]);
 
-    // 10. PRAGMA table_info(view): COLLATE preserves type; circular view, compound right-branch
+    // 10. PRAGMA table_info(view): COLLATE preserves affinity; circular view, compound right-branch
     //     missing table, and invalid WHERE fail cleanly!
     conn.execute(
         "CREATE TABLE ti_src(a INTEGER, b TEXT);
@@ -5695,7 +5695,7 @@ fn audit5_batch3_fk_ddl_maintenance_pragmas_and_catalog() {
         .rows;
     assert_rows_eq(
         &ti_c,
-        &[vec![t("ac"), t("INTEGER")], vec![t("bc"), t("TEXT")]],
+        &[vec![t("ac"), t("INT")], vec![t("bc"), t("TEXT")]],
     );
     assert!(conn
         .query("SELECT * FROM pragma_table_info('ti_circ')")
