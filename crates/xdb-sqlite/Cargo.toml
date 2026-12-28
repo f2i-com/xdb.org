@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "Pure safe Rust SQLite 3 file format, WAL/hot-journal snapshots, and B-tree reader for XDB."
 
 [lints]

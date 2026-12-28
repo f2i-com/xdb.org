@@ -4,6 +4,8 @@ version = "0.1.5"
 edition = "2021"
 rust-version = "1.92"
 license = "Apache-2.0"
+repository = "https://github.com/f2i-com/xdb.org"
+homepage = "https://xdb.org"
 description = "Hardened WebAssembly embedding of XDB for browsers, Node/Bun/Deno, and ZIPP."
 
 [workspace]
