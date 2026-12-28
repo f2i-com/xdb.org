@@ -12,9 +12,9 @@ use crate::write::index_batch::IndexBatch;
 use crate::write::table_batch::TableBatch;
 
 /// With fewer rows than this, there is nothing to gain.
-const FEWEST_ROWS: usize = 4;
+pub(super) const FEWEST_ROWS: usize = 4;
 /// Memory is reserved in steps of this many bytes.
-const MEMORY_STEP: u64 = 16 * 1024;
+pub(super) const MEMORY_STEP: u64 = 16 * 1024;
 
 /// Where the values of a column come from.
 #[derive(Clone, Copy)]
@@ -24,7 +24,7 @@ enum Source {
     Rowid,
 }
 
-struct Column {
+struct RowColumn {
     source: Source,
     affinity: Affinity,
     not_null: bool,
@@ -32,17 +32,136 @@ struct Column {
     class: Option<StorageClass>,
 }
 
+/// Makes rows of a table out of the values that a statement has for some of the columns.
+pub(super) struct RowMaker<'a> {
+    table: &'a TableInfo,
+    columns: Vec<RowColumn>,
+    /// How many values a row gets.
+    pub width: usize,
+    /// Which of them is the rowid.
+    pub rowid: Option<usize>,
+    /// The values that had to be converted for the row, by column.
+    converted: Vec<Option<SqlValue>>,
+    has_converted: bool,
+}
+
+impl<'a> RowMaker<'a> {
+    /// `targets` are the columns that get values, with `None` for the rowid. Returns `None` if
+    /// there is one more than once.
+    pub fn new(
+        table: &'a TableInfo,
+        targets: impl ExactSizeIterator<Item = Option<usize>>,
+    ) -> Option<Self> {
+        let mut columns: Vec<RowColumn> = Vec::with_capacity(table.columns.len());
+        for (cid, column) in table.columns.iter().enumerate() {
+            let is_rowid = Some(cid) == table.ipk_column;
+            let class = || {
+                Some(
+                    match column.decl_type.trim().to_ascii_uppercase().as_str() {
+                        "INT" | "INTEGER" => StorageClass::Integer,
+                        "REAL" => StorageClass::Real,
+                        "TEXT" => StorageClass::Text,
+                        "BLOB" => StorageClass::Blob,
+                        _ => return None,
+                    },
+                )
+            };
+            let class = table.strict.then(class).flatten();
+            let takes_any = table.strict && class.is_none();
+            columns.push(RowColumn {
+                source: if is_rowid {
+                    Source::Rowid
+                } else {
+                    Source::Default
+                },
+                affinity: if takes_any {
+                    Affinity::None
+                } else {
+                    column.affinity
+                },
+                not_null: column.not_null && !is_rowid,
+                class,
+            });
+        }
+        let width = targets.len();
+        let mut rowid = None;
+        for (i, target) in targets.enumerate() {
+            let source = match target.filter(|cid| Some(*cid) != table.ipk_column) {
+                None if rowid.replace(i).is_some() => return None,
+                None => continue,
+                Some(cid) => &mut columns[cid].source,
+            };
+            if !matches!(source, Source::Default) {
+                return None;
+            }
+            *source = Source::Given(i);
+        }
+        Some(Self {
+            table,
+            converted: vec![None; columns.len()],
+            has_converted: false,
+            columns,
+            width,
+            rowid,
+        })
+    }
+
+    /// Get the row for `given` ready. Returns `false` if it may violate a constraint.
+    #[inline(always)]
+    pub fn prepare(&mut self, given: &[SqlValue]) -> bool {
+        if std::mem::take(&mut self.has_converted) {
+            self.converted.fill(None);
+        }
+        for (cid, column) in self.columns.iter().enumerate() {
+            let value = match column.source {
+                Source::Given(i) => &given[i],
+                Source::Default => &self.table.columns[cid].default_value,
+                Source::Rowid => continue,
+            };
+            let mut class = value.storage_class();
+            if class == StorageClass::Null {
+                if column.not_null {
+                    return false;
+                }
+                continue;
+            }
+            if let Some(converted) = apply_affinity_if_changed(value, column.affinity) {
+                class = converted.storage_class();
+                self.converted[cid] = Some(converted);
+                self.has_converted = true;
+            }
+            if column.class.is_some_and(|wanted| wanted != class) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The value of a column in the row for `given`, or `rowid` for the name of the rowid.
+    #[inline(always)]
+    pub fn value<'v>(
+        &'v self,
+        cid: usize,
+        given: &'v [SqlValue],
+        rowid: &'v SqlValue,
+    ) -> &'v SqlValue {
+        if let Some(converted) = &self.converted[cid] {
+            return converted;
+        }
+        match self.columns[cid].source {
+            Source::Given(i) => &given[i],
+            Source::Default => &self.table.columns[cid].default_value,
+            Source::Rowid => rowid,
+        }
+    }
+}
+
 /// Rows for a table and its indexes.
 pub(super) struct RowBatch<'a> {
-    table: &'a TableInfo,
+    maker: RowMaker<'a>,
     schema_format: u32,
     /// The largest record of an index that needs no overflow page.
     largest_entry: usize,
-    columns: Vec<Column>,
-    /// How many values a row gets.
-    width: usize,
-    /// Which of them is the rowid.
-    rowid: Option<usize>,
     /// The largest rowid so far.
     last_rowid: Option<i64>,
     /// What `AUTOINCREMENT` starts after.
@@ -50,9 +169,6 @@ pub(super) struct RowBatch<'a> {
     rows: TableBatch,
     /// The entries for each index.
     entries: Vec<IndexBatch>,
-    /// The values that had to be converted for the row, by column.
-    converted: Vec<Option<SqlValue>>,
-    has_converted: bool,
     memory: ConnMemGuard,
     reserved: u64,
     /// A row does not belong at the end, or may violate a constraint.
@@ -84,7 +200,7 @@ impl RowBatch<'_> {
             .last_rowid
             .unwrap_or(0)
             .max(self.sequence.unwrap_or(i64::MIN));
-        let rowid = match self.rowid.map(|i| &given[i]) {
+        let rowid = match self.maker.rowid.map(|i| &given[i]) {
             None | Some(SqlValue::Null) => after.checked_add(1),
             Some(SqlValue::Int(rowid)) => Some(*rowid),
             Some(other) => coerce_ipk_value(other).ok(),
@@ -94,47 +210,16 @@ impl RowBatch<'_> {
             return false;
         };
 
-        if std::mem::take(&mut self.has_converted) {
-            self.converted.fill(None);
-        }
-        for (cid, column) in self.columns.iter().enumerate() {
-            let value = match column.source {
-                Source::Given(i) => &given[i],
-                Source::Default => &self.table.columns[cid].default_value,
-                Source::Rowid => continue,
-            };
-            let mut class = value.storage_class();
-            if class == StorageClass::Null {
-                if column.not_null {
-                    return false;
-                }
-                continue;
-            }
-            if let Some(converted) = apply_affinity_if_changed(value, column.affinity) {
-                class = converted.storage_class();
-                self.converted[cid] = Some(converted);
-                self.has_converted = true;
-            }
-            if column.class.is_some_and(|wanted| wanted != class) {
-                return false;
-            }
+        if !self.maker.prepare(given) {
+            return false;
         }
 
-        let (table, columns, converted) = (self.table, &self.columns, &self.converted);
-        let value = |cid: usize, rowid| {
-            if let Some(converted) = &converted[cid] {
-                return converted;
-            }
-            match columns[cid].source {
-                Source::Given(i) => &given[i],
-                Source::Default => &table.columns[cid].default_value,
-                Source::Rowid => rowid,
-            }
-        };
-        let stored = (0..columns.len()).map(|cid| value(cid, &NULL_SQL_VAL));
+        let maker = &self.maker;
+        let value = |cid, rowid| maker.value(cid, given, rowid);
+        let stored = (0..maker.columns.len()).map(|cid| value(cid, &NULL_SQL_VAL));
         self.rows.push(rowid, stored, self.schema_format);
         let key = SqlValue::Int(rowid);
-        for (index, entries) in table.indexes.iter().zip(&mut self.entries) {
+        for (index, entries) in maker.table.indexes.iter().zip(&mut self.entries) {
             let values = index.columns.iter().map(|column| match column.cid {
                 -1 => &key,
                 cid => value(cid as usize, &key),
@@ -179,50 +264,9 @@ impl SqliteConnection {
         {
             return Ok(None);
         }
-        let mut columns: Vec<Column> = Vec::with_capacity(table.columns.len());
-        for (cid, column) in table.columns.iter().enumerate() {
-            let is_rowid = Some(cid) == table.ipk_column;
-            let class = || {
-                Some(
-                    match column.decl_type.trim().to_ascii_uppercase().as_str() {
-                        "INT" | "INTEGER" => StorageClass::Integer,
-                        "REAL" => StorageClass::Real,
-                        "TEXT" => StorageClass::Text,
-                        "BLOB" => StorageClass::Blob,
-                        _ => return None,
-                    },
-                )
-            };
-            let class = table.strict.then(class).flatten();
-            let takes_any = table.strict && class.is_none();
-            columns.push(Column {
-                source: if is_rowid {
-                    Source::Rowid
-                } else {
-                    Source::Default
-                },
-                affinity: if takes_any {
-                    Affinity::None
-                } else {
-                    column.affinity
-                },
-                not_null: column.not_null && !is_rowid,
-                class,
-            });
-        }
-        let width = targets.len();
-        let mut rowid = None;
-        for (i, target) in targets.enumerate() {
-            let source = match target.filter(|cid| Some(*cid) != table.ipk_column) {
-                None if rowid.replace(i).is_some() => return Ok(None),
-                None => continue,
-                Some(cid) => &mut columns[cid].source,
-            };
-            if !matches!(source, Source::Default) {
-                return Ok(None);
-            }
-            *source = Source::Given(i);
-        }
+        let Some(maker) = RowMaker::new(table, targets) else {
+            return Ok(None);
+        };
 
         let schema_format = self.pager.schema_format();
         let mut entries = Vec::with_capacity(table.indexes.len());
@@ -241,14 +285,9 @@ impl SqliteConnection {
             false => None,
         };
         Ok(Some(RowBatch {
-            table,
+            maker,
             schema_format,
             largest_entry: self.pager.payload_limits().max_local as usize,
-            converted: vec![None; columns.len()],
-            has_converted: false,
-            columns,
-            width,
-            rowid,
             last_rowid,
             sequence,
             rows: TableBatch::default(),
@@ -272,7 +311,7 @@ impl SqliteConnection {
         let streamed = {
             let view = self.live_view()?;
             let catalog = crate::sql::live_catalog_for(&view, qopts);
-            let width = batch.width;
+            let width = batch.maker.width;
             stream_select_rows(&catalog, select, params, qopts, width, &mut |row| {
                 batch.add(row).map_err(resource_error)
             })
@@ -299,7 +338,7 @@ impl SqliteConnection {
             return Ok(None);
         }
         for row in rows {
-            if row.len() != batch.width || !batch.add(row)? {
+            if row.len() != batch.maker.width || !batch.add(row)? {
                 return Ok(None);
             }
         }
@@ -323,7 +362,7 @@ impl SqliteConnection {
         mut batch: RowBatch<'_>,
         dml: &DmlTableState,
     ) -> SqliteResult<Option<i64>> {
-        let table = batch.table;
+        let table = batch.maker.table;
         let Some(last_rowid) = batch.rows.last_rowid() else {
             if table.definition.autoincrement && self.get_sqlite_sequence(&table.name)?.is_none() {
                 // As in SQLite, which registers the table even without rows.

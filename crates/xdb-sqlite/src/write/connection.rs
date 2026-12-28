@@ -88,6 +88,7 @@ use crate::write::trigger::{
 };
 
 mod batch_inserts;
+mod leaf_upserts;
 mod leaf_updates;
 
 type LazyBox<'c, T> = &'c OnceCell<Box<T>>;
@@ -9347,12 +9348,14 @@ impl SqliteConnection {
             false => Upserts::new(&stmt.upsert, &*self.schema_arc()?),
         };
 
-        // Rows that all go to the end of the table are added together.
+        // Rows that all go to the end of the table are added together, and those with ascending
+        // rowids page by page.
         let targets = target_cols.iter().map(|target| match *target {
             TargetCol::Col(cid) => Some(cid),
             TargetCol::Rowid => None,
         });
-        let mut batch = self.row_batch(stmt, &dml, targets)?;
+        let mut batch = self.row_batch(stmt, &dml, targets.clone())?;
+        let mut row_upserts = self.row_upserts(stmt, &dml, targets)?;
         if let Some(select) = stmt.select.as_deref().filter(|select| {
             stmt.with.is_none() && matches!(select.body, SelectBody::Core(_))
         }) {
@@ -9360,6 +9363,12 @@ impl SqliteConnection {
                 match self.insert_selected(ready, &dml, select, params, &qopts)? {
                     Ok(count) => return Ok(self.inserted(count)),
                     Err(unused) => batch = unused,
+                }
+            }
+            if let Some(ready) = row_upserts {
+                match self.upsert_selected(ready, &dml, target_alias, select, params, &qopts)? {
+                    Ok(count) => return Ok(self.inserted(count)),
+                    Err(unused) => row_upserts = unused,
                 }
             }
         }
@@ -9452,6 +9461,13 @@ impl SqliteConnection {
         };
         if let Some(batch) = batch {
             if let Some(count) = self.insert_collected(batch, &dml, &source_rows)? {
+                return Ok(self.inserted(count));
+            }
+        }
+        if let Some(upserts) = row_upserts {
+            if let Some(count) =
+                self.upsert_collected(upserts, &dml, target_alias, &source_rows, params, &qopts)?
+            {
                 return Ok(self.inserted(count));
             }
         }
@@ -17761,16 +17777,14 @@ impl SqliteConnection {
                             )
                             .map_err(wrap_err)?;
                         }
-                        for sc in &upd.set {
-                            validate_dml_expr_with_catalog(
-                                &sc.expr,
-                                &scopes,
-                                &live_cat,
-                                upd.with.as_ref(),
-                                &qopts,
-                            )
-                            .map_err(wrap_err)?;
-                        }
+                        validate_set_with_catalog(
+                            &upd.set,
+                            &scopes,
+                            &live_cat,
+                            upd.with.as_ref(),
+                            &qopts,
+                        )
+                        .map_err(wrap_err)?;
                     }
                     TriggerStep::Delete(del) => {
                         let tname = &del.table.name.name;
@@ -20571,9 +20585,7 @@ fn validate_upsert_targets(
                 scope_single = [sc];
                 &scope_single
             };
-            for s in sets {
-                validate_dml_expr_with_catalog(&s.expr, scopes, catalog, with_clause, qopts)?;
-            }
+            validate_set_with_catalog(sets, scopes, catalog, with_clause, qopts)?;
             if let Some(ref we) = up.where_clause {
                 validate_dml_expr_with_catalog(we, scopes, catalog, with_clause, qopts)?;
             }

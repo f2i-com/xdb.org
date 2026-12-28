@@ -34,35 +34,82 @@ struct StoredTest {
 }
 
 /// What became of a row.
-enum Outcome {
+pub(super) enum Outcome {
     Unchanged,
     Changed,
     /// It has to be read and written as a whole.
     Whole,
 }
 
-struct LeafUpdate<'a, 'env> {
+/// The columns that the expressions of an update can use.
+pub(super) struct Names {
+    /// Those of a row of the table and the names of its rowid, and then others.
+    columns: Arc<[ScopeColumn]>,
+    /// Which of them need a qualifier.
+    hidden: Option<Arc<[bool]>>,
+    /// How many belong to the row.
+    own: usize,
+}
+
+impl Names {
+    pub fn of_table(dml: &DmlTableState, alias: &str) -> Self {
+        let columns = dml.names(alias);
+        Self {
+            own: columns.len(),
+            columns,
+            hidden: None,
+        }
+    }
+
+    /// With those of `excluded`.
+    pub fn of_upsert(dml: &DmlTableState, alias: &str) -> Self {
+        let (columns, hidden) = dml.upsert_names(alias);
+        Self {
+            own: columns.len() / 2,
+            columns,
+            hidden: Some(hidden),
+        }
+    }
+
+    fn scope<'s>(&'s self, values: &'s [SqlValue]) -> EvalScope<'s> {
+        let mut scope = EvalScope::simple(&self.columns, values);
+        scope.hidden_unqualified = self.hidden.as_deref();
+        scope
+    }
+}
+
+/// What a statement sets.
+pub(super) struct Assignments<'a> {
+    pub exprs: Vec<&'a Expr>,
+    /// The columns, in the order of the statement.
+    pub columns: Vec<usize>,
+    /// The indexes with one of these columns.
+    pub indexes: Vec<usize>,
+    /// What the statement says to do about conflicts.
+    pub conflict: Option<ConflictAction>,
+}
+
+pub(super) struct LeafUpdate<'a, 'env> {
     dml: &'a DmlTableState,
     qopts: &'a QueryOptions,
     env: &'a EvalEnv<'env>,
-    names: Arc<[ScopeColumn]>,
+    names: Names,
     compiled: RowUpdate<'a, 'env>,
     tests: Vec<StoredTest>,
     for_condition: Vec<Needed<'a>>,
     for_values: Vec<Needed<'a>>,
-    /// The columns that are set, in the order of the statement.
-    assigned: Vec<usize>,
-    /// Their fields, in ascending order, and where they are in `assigned`.
+    /// Those of `names` that do not belong to the row and are used.
+    others: Vec<usize>,
+    set: Assignments<'a>,
+    /// The fields of the columns that are set, in ascending order, and where they are in `set`.
     changes: Vec<(usize, usize)>,
-    /// The indexes with one of these columns.
-    indexes: Vec<usize>,
-    /// The columns of a row, followed by the names of its rowid.
+    /// The values for `names`.
     row: Vec<SqlValue>,
     values: Vec<SqlValue>,
     fields: Fields,
-    edits: LeafEdits,
+    pub edits: LeafEdits,
     /// Steps to charge.
-    steps: u64,
+    pub steps: u64,
 }
 
 impl SqliteConnection {
@@ -77,44 +124,22 @@ impl SqliteConnection {
         params: &QueryParams,
         qopts: &QueryOptions,
     ) -> SqliteResult<Option<i64>> {
-        let Some(assigned) = self.columns_to_update(stmt, dml)? else {
+        let condition = stmt.where_clause.as_ref();
+        if stmt.from.is_some() || stmt.with.is_some() || stmt.returning.is_some() {
+            return Ok(None);
+        }
+        let conflict = self.active_conflict_override.or(stmt.or_conflict);
+        let Some(set) = self.assignments(&stmt.set, condition, conflict, dml)? else {
             return Ok(None);
         };
         let table = &*dml.table;
-        let mut indexes = Vec::new();
-        for (number, index) in table.indexes.iter().enumerate() {
-            if index.partial || index_needs_expr_scope(index) {
-                return Ok(None);
-            }
-            let key = &index.columns[..index.key_count];
-            if key.iter().any(|c| assigned.contains(&(c.cid as usize))) {
-                if index.unique {
-                    return Ok(None);
-                }
-                indexes.push(number);
-            }
-        }
-        let mut exprs: Vec<&Expr> = Vec::with_capacity(assigned.len());
-        for set in &stmt.set {
-            match &set.expr {
-                Expr::Vector { items, .. } if set.columns.len() > 1 => exprs.extend(items),
-                expr => exprs.push(expr),
-            }
-        }
-        if exprs.len() != assigned.len() {
-            return Ok(None);
-        }
-
-        let names = dml.names(alias);
         let env = EvalEnv::new(qopts, params, &NoSubqueries);
-        let condition = stmt.where_clause.as_ref();
-        let compiled = RowUpdate::new(condition, &exprs, &names, &env)?;
-        if compiled.needs_validation() {
+        let names = Names::of_table(dml, alias);
+        let mut update = LeafUpdate::new(dml, qopts, &env, names, condition, set)?;
+        if update.compiled.needs_validation() {
             self.check_names(table, alias, &stmt.set, condition, None, qopts)?;
         }
         let rows = self.rows_to_update(dml, alias, condition, &env)?;
-        let mut update = LeafUpdate::new(dml, qopts, &env, names, compiled, assigned, indexes);
-        update.choose_columns(condition, &exprs);
         let changed = update.run(self, rows)?;
         self.clear_append_leaf_for(table.root_page);
         if changed == 0 {
@@ -123,14 +148,15 @@ impl SqliteConnection {
         Ok(Some(changed))
     }
 
-    /// The columns that `stmt` sets if it does nothing but change them where they are.
-    fn columns_to_update(
+    /// What an update sets, if that does nothing but change columns where they are.
+    pub(super) fn assignments<'a>(
         &self,
-        stmt: &UpdateStmt,
+        clauses: &'a [SetClause],
+        condition: Option<&Expr>,
+        conflict: Option<ConflictAction>,
         dml: &DmlTableState,
-    ) -> SqliteResult<Option<Vec<usize>>> {
+    ) -> SqliteResult<Option<Assignments<'a>>> {
         let table = &*dml.table;
-        let conflict = self.active_conflict_override.or(stmt.or_conflict);
         if table.without_rowid
             || table.system
             || !dml.gen_order.is_empty()
@@ -139,20 +165,16 @@ impl SqliteConnection {
             || self.trigger_ctx.is_some()
             || !self.active_triggers.is_empty()
             || self.pager.encoding() != TextEncoding::Utf8
-            || stmt.from.is_some()
-            || stmt.with.is_some()
-            || stmt.returning.is_some()
             || !matches!(conflict, None | Some(ConflictAction::Abort))
-            || (stmt.where_clause.as_ref()).is_some_and(expr_has_subquery_or_intable)
-            || stmt
-                .set
+            || condition.is_some_and(expr_has_subquery_or_intable)
+            || clauses
                 .iter()
                 .any(|set| expr_has_subquery_or_intable(&set.expr))
         {
             return Ok(None);
         }
         let mut assigned = Vec::new();
-        for name in stmt.set.iter().flat_map(|set| &set.columns) {
+        for name in clauses.iter().flat_map(|set| &set.columns) {
             let Some(cid) = table.column_named(&name.name) else {
                 return Ok(None);
             };
@@ -181,7 +203,32 @@ impl SqliteConnection {
                 return Ok(None);
             }
         }
-        Ok(Some(assigned))
+        let mut indexes = Vec::new();
+        for (number, index) in table.indexes.iter().enumerate() {
+            if index.partial || index_needs_expr_scope(index) {
+                return Ok(None);
+            }
+            let key = &index.columns[..index.key_count];
+            if key.iter().any(|c| assigned.contains(&(c.cid as usize))) {
+                if index.unique {
+                    return Ok(None);
+                }
+                indexes.push(number);
+            }
+        }
+        let mut exprs = Vec::with_capacity(assigned.len());
+        for set in clauses {
+            match &set.expr {
+                Expr::Vector { items, .. } if set.columns.len() > 1 => exprs.extend(items),
+                expr => exprs.push(expr),
+            }
+        }
+        Ok((exprs.len() == assigned.len()).then_some(Assignments {
+            exprs,
+            columns: assigned,
+            indexes,
+            conflict,
+        }))
     }
 
     /// The rows that can satisfy `condition`.
@@ -245,55 +292,63 @@ pub(super) fn resource_error(e: SqliteError) -> SqlError {
 }
 
 impl<'a, 'env> LeafUpdate<'a, 'env> {
-    fn new(
+    pub fn new(
         dml: &'a DmlTableState,
         qopts: &'a QueryOptions,
         env: &'a EvalEnv<'env>,
-        names: Arc<[ScopeColumn]>,
-        compiled: RowUpdate<'a, 'env>,
-        assigned: Vec<usize>,
-        indexes: Vec<usize>,
-    ) -> Self {
+        names: Names,
+        condition: Option<&'a Expr>,
+        set: Assignments<'a>,
+    ) -> SqliteResult<Self> {
+        let compiled = RowUpdate::new(condition, &set.exprs, &names.scope(&[]), env)?;
         let field = |cid: usize| dml.table.columns[cid].storage_index;
-        let numbered = assigned.iter().enumerate();
+        let numbered = set.columns.iter().enumerate();
         let mut changes: Vec<(usize, usize)> = numbered
             .filter_map(|(i, &cid)| Some((field(cid)?, i)))
             .collect();
         changes.sort_unstable();
-        Self {
+        let mut update = Self {
             dml,
             qopts,
             env,
-            row: vec![SqlValue::Null; names.len()],
+            row: vec![SqlValue::Null; names.columns.len()],
             names,
             compiled,
             tests: Vec::new(),
             for_condition: Vec::new(),
             for_values: Vec::new(),
-            assigned,
+            others: Vec::new(),
+            set,
             changes,
-            indexes,
             values: Vec::new(),
             fields: Fields::new(0),
             edits: LeafEdits::default(),
             steps: 0,
-        }
+        };
+        update.choose_columns(condition);
+        Ok(update)
     }
 
     /// Find out which columns have to be decoded, and when.
-    fn choose_columns(&mut self, condition: Option<&Expr>, exprs: &[&Expr]) {
+    fn choose_columns(&mut self, condition: Option<&Expr>) {
         let table = &*self.dml.table;
         let width = table.columns.len();
-        let first = condition.map(|e| columns_named(e, &self.names));
-        let first = first.unwrap_or_else(|| vec![false; self.names.len()]);
-        let mut then = vec![false; self.names.len()];
-        for expr in exprs {
-            for (needed, named) in then.iter_mut().zip(columns_named(expr, &self.names)) {
+        let names = &self.names.columns;
+        let first = condition.map(|e| columns_named(e, names));
+        let mut first = first.unwrap_or_else(|| vec![false; names.len()]);
+        let mut then = vec![false; names.len()];
+        for expr in &self.set.exprs {
+            for (needed, named) in then.iter_mut().zip(columns_named(expr, names)) {
                 *needed |= named;
             }
         }
+        let own = self.names.own;
+        let others = own..names.len();
+        self.others = others.filter(|&i| first[i] || then[i]).collect();
+        first.truncate(own);
+        then.truncate(own);
         // The entries of an index are made of the old and the new values of its columns.
-        for &index in &self.indexes {
+        for &index in &self.set.indexes {
             let index = &table.indexes[index];
             for column in &index.columns[..index.key_count] {
                 if let Ok(cid) = usize::try_from(column.cid) {
@@ -408,9 +463,21 @@ impl<'a, 'env> LeafUpdate<'a, 'env> {
         Ok(changed)
     }
 
+    /// Take the values for the names that do not belong to the row out of those of a new row with
+    /// `rowid`.
+    #[inline]
+    pub fn take_others(&mut self, rowid: i64, new: &mut [SqlValue]) {
+        for &i in &self.others {
+            self.row[i] = match new.get_mut(i - self.names.own) {
+                Some(value) => std::mem::replace(value, SqlValue::Null),
+                None => SqlValue::Int(rowid),
+            };
+        }
+    }
+
     /// Change a row if the condition holds for it.
     #[inline]
-    fn change(
+    pub fn change(
         &mut self,
         conn: &mut SqliteConnection,
         row: &StoredRow<'_>,
@@ -433,7 +500,7 @@ impl<'a, 'env> LeafUpdate<'a, 'env> {
         }
         Self::decode(&self.for_condition, &self.fields, row, &mut self.row);
         self.steps += self.for_condition.len() as u64;
-        let scope = EvalScope::simple(&self.names, &self.row);
+        let scope = self.names.scope(&self.row);
         if !self.compiled.accepts(&scope, self.env)? {
             return Ok(Outcome::Unchanged);
         }
@@ -444,7 +511,7 @@ impl<'a, 'env> LeafUpdate<'a, 'env> {
         if !(self.edits).set(&conn.pager, row, &self.fields, changes, values) {
             return Ok(Outcome::Whole);
         }
-        if !self.indexes.is_empty() {
+        if !self.set.indexes.is_empty() {
             self.change_entries(conn, row.rowid)?;
         }
         Ok(Outcome::Changed)
@@ -480,19 +547,20 @@ impl<'a, 'env> LeafUpdate<'a, 'env> {
     #[inline]
     fn compute(&mut self, conn: &mut SqliteConnection) -> SqliteResult<()> {
         let table = &*self.dml.table;
-        let scope = EvalScope::simple(&self.names, &self.row);
+        let scope = self.names.scope(&self.row);
         self.compiled.values(&scope, self.env, &mut self.values)?;
         // In the order of the columns, which decides about the error if there are several.
         for &(_, i) in &self.changes {
-            let column = &table.columns[self.assigned[i]];
+            let column = &table.columns[self.set.columns[i]];
             if column.not_null && self.values[i].is_null() {
                 let on_null = table.definition.columns[column.cid].not_null_on_error;
                 let message = format!("NOT NULL constraint failed: {}.{}", table.name, column.name);
-                return Err(conn.constraint_err(resolve_conflict(None, on_null), message));
+                let action = resolve_conflict(self.set.conflict, on_null);
+                return Err(conn.constraint_err(action, message));
             }
         }
         for &(_, i) in &self.changes {
-            let column = &table.columns[self.assigned[i]];
+            let column = &table.columns[self.set.columns[i]];
             let value = &mut self.values[i];
             if table.strict {
                 let given = std::mem::replace(value, SqlValue::Null);
@@ -518,11 +586,12 @@ impl<'a, 'env> LeafUpdate<'a, 'env> {
     /// Replace the entries of `self.row` in the indexes where it gets others.
     fn change_entries(&mut self, conn: &mut SqliteConnection, rowid: i64) -> SqliteResult<()> {
         let table = &*self.dml.table;
-        let is_new = |i: usize| !sql_value_exact_eq(&self.row[self.assigned[i]], &self.values[i]);
-        let is_new: Vec<bool> = (0..self.assigned.len()).map(is_new).collect();
+        let assigned = &self.set.columns;
+        let is_new = |i: usize| !sql_value_exact_eq(&self.row[assigned[i]], &self.values[i]);
+        let is_new: Vec<bool> = (0..assigned.len()).map(is_new).collect();
         let changes = |index: usize| {
             let index = &table.indexes[index];
-            let mut assigned = self.assigned.iter().zip(&is_new);
+            let mut assigned = assigned.iter().zip(&is_new);
             assigned.any(|(&cid, &is_new)| {
                 is_new
                     && index.columns[..index.key_count]
@@ -530,8 +599,7 @@ impl<'a, 'env> LeafUpdate<'a, 'env> {
                         .any(|c| c.cid == cid as i32)
             })
         };
-        let indexes: Vec<usize> = self
-            .indexes
+        let indexes: Vec<usize> = (self.set.indexes)
             .iter()
             .copied()
             .filter(|&i| changes(i))
@@ -539,7 +607,7 @@ impl<'a, 'env> LeafUpdate<'a, 'env> {
         for &index in &indexes {
             conn.delete_index_entry(table, self.dml, index, Some(rowid), &self.row, self.qopts)?;
         }
-        for (value, &cid) in self.values.iter_mut().zip(&self.assigned) {
+        for (value, &cid) in self.values.iter_mut().zip(assigned) {
             std::mem::swap(&mut self.row[cid], value);
         }
         for &index in &indexes {
@@ -550,24 +618,24 @@ impl<'a, 'env> LeafUpdate<'a, 'env> {
 
     /// [`Self::change`] for a row that is not all on its page, or no longer fits there.
     #[cold]
-    fn change_whole(&mut self, conn: &mut SqliteConnection, rowid: i64) -> SqliteResult<bool> {
+    pub fn change_whole(&mut self, conn: &mut SqliteConnection, rowid: i64) -> SqliteResult<bool> {
         let table = &*self.dml.table;
         let Some(old) = conn.fetch_rowid_row_direct(table, rowid, self.qopts)? else {
             return Err(SqliteError::corrupt(format!("missing rowid {rowid}")));
         };
-        self.row.clone_from(&old);
-        self.row.resize(self.names.len(), SqlValue::Int(rowid));
-        let scope = EvalScope::simple(&self.names, &self.row);
+        self.row[..self.names.own].fill(SqlValue::Int(rowid));
+        self.row[..old.len()].clone_from_slice(&old);
+        let scope = self.names.scope(&self.row);
         if !self.compiled.accepts(&scope, self.env)? {
             return Ok(false);
         }
         self.compute(conn)?;
         let mut new = old.clone();
-        for (value, &cid) in self.values.iter().zip(&self.assigned) {
+        for (value, &cid) in self.values.iter().zip(&self.set.columns) {
             new[cid] = value.clone();
         }
         let mut updated = vec![false; table.columns.len()];
-        self.assigned.iter().for_each(|&cid| updated[cid] = true);
+        self.set.columns.iter().for_each(|&cid| updated[cid] = true);
         let (old, new) = ((Some(rowid), &old[..]), (Some(rowid), &new[..]));
         if !conn.update_in_place(table, self.dml, old, new, &updated, self.qopts)? {
             return Err(SqliteError::corrupt(format!("cannot update rowid {rowid}")));

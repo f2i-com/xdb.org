@@ -13375,5 +13375,190 @@ fn inserts_of_many_rows_match_sqlite() {
             r#"-> 3,501,151000,5.0,4,NULL,'2151000.0',NULL,'2c','00.0','00.0','v0'"#,
         ),
     ];
-    check(&setup, &cases, Some(r#"SELECT count(*), max(id), sum(a), sum(c), sum(length(b)), group_concat(CASE WHEN id % 97 < 2 THEN id || ':' || quote(a) || substr(quote(b), 1, 9) || quote(c) END), (SELECT count(*) || total(a) FROM t INDEXED BY t_a WHERE a > 30), (SELECT count(*) || group_concat(id) FROM (SELECT id FROM t INDEXED BY t_bc WHERE b = 'C1' COLLATE NOCASE ORDER BY c LIMIT 9)), (SELECT count(*) || max(b) FROM t INDEXED BY t_b WHERE b < 'e'), (SELECT count(*) || total(a * rowid) FROM u INDEXED BY u_a WHERE a > 3), (SELECT count(*) || total(a * id) FROM v INDEXED BY v_a WHERE a > 3), (SELECT group_concat(name || seq) FROM sqlite_sequence) FROM t"#));
+    check(
+        &setup,
+        &cases,
+        Some(
+            r#"SELECT count(*), max(id), sum(a), sum(c), sum(length(b)), group_concat(CASE WHEN id % 97 < 2 THEN id || ':' || quote(a) || substr(quote(b), 1, 9) || quote(c) END), (SELECT count(*) || total(a) FROM t INDEXED BY t_a WHERE a > 30), (SELECT count(*) || group_concat(id) FROM (SELECT id FROM t INDEXED BY t_bc WHERE b = 'C1' COLLATE NOCASE ORDER BY c LIMIT 9)), (SELECT count(*) || max(b) FROM t INDEXED BY t_b WHERE b < 'e'), (SELECT count(*) || total(a * rowid) FROM u INDEXED BY u_a WHERE a > 3), (SELECT count(*) || total(a * id) FROM v INDEXED BY v_a WHERE a > 3), (SELECT group_concat(name || seq) FROM sqlite_sequence) FROM t"#,
+        ),
+    );
+}
+
+/// Upserts of many rows, page by page: rows that are there already between others that are not, new
+/// values of other sizes, conditions, indexes and errors.
+#[test]
+fn upserts_of_many_rows_match_sqlite() {
+    let setup = [
+        r#"PRAGMA page_size = 512"#,
+        r#"CREATE TABLE s(i INTEGER PRIMARY KEY, a, b, c)"#,
+        r#"INSERT INTO s WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300) SELECT i, i * 7919 % 301, substr('abcdefghij', i % 9) || (i % 13), CASE i % 11 WHEN 0 THEN NULL WHEN 1 THEN i / 2.0 WHEN 2 THEN '' || i ELSE i END FROM n"#,
+        r#"CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b TEXT NOT NULL, c REAL, d DEFAULT 'dd')"#,
+        r#"CREATE INDEX t_a ON t(a)"#,
+        r#"CREATE INDEX t_bc ON t(b COLLATE NOCASE, c DESC)"#,
+        r#"INSERT INTO t SELECT i * 2, a, b, c, CASE i % 50 WHEN 7 THEN printf('%900d', i) ELSE i END FROM s WHERE i <= 200"#,
+        r#"CREATE TABLE u(k INTEGER PRIMARY KEY, n INT, v TEXT) STRICT"#,
+        r#"INSERT INTO u SELECT i * 3, 1, b FROM s"#,
+        r#"CREATE TABLE q(k INTEGER PRIMARY KEY, n INT NOT NULL ON CONFLICT ROLLBACK)"#,
+        r#"INSERT INTO q SELECT i, i FROM s WHERE i % 5 < 3"#,
+    ];
+    let cases = [
+        (
+            r#"INSERT INTO t(id, a, b, c) SELECT i, a, b, c FROM s WHERE true ON CONFLICT(id) DO UPDATE SET a = a + excluded.a"#,
+            r#"-> 350,400,75340,36605.0,2851,4383,'1:93'abcdefgh0.5'dd',97:292'ghij6'97.0'dd',98:126'defghij149.049,194:575'ghij6'97.097,195:75'fghij0'195.0'dd',291:274'cdefghij291.0'dd',292:99'bcdefghi146.0146,388:283'efghij12194.0194','32674976.0',NULL,'4319608.0efcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebc','1805409150.0',299"#,
+        ),
+        (
+            r#"INSERT INTO t(id, a, b, c) SELECT i, a, b, c FROM s WHERE true ON CONFLICT(id) DO UPDATE SET a = excluded.a, c = coalesce(excluded.c, t.c, 0) WHERE excluded.a > t.a"#,
+            r#"-> 350,400,58539,41744.5,2851,4383,'1:93'abcdefgh0.5'dd',97:292'ghij6'97.0'dd',98:84'defghij198.049,194:292'ghij6'97.097,195:75'fghij0'195.0'dd',291:274'cdefghij291.0'dd',292:66'bcdefghi292.0146,388:283'efghij12194.0194','32358130.0',NULL,'4319608.0efcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebc','1805409150.0',299"#,
+        ),
+        (
+            r#"INSERT INTO t(id, a, b, c) SELECT i, a, b, c FROM s WHERE true ON CONFLICT DO UPDATE SET d = t.b || excluded.b || excluded.id || excluded.rowid || t.id"#,
+            r#"-> 350,400,52713,36605.0,2851,4977,'1:93'abcdefgh0.5'dd',97:292'ghij6'97.0'dd',98:42'defghij149.0'defghij1,194:292'ghij6'97.0'ghij6efg,195:75'fghij0'195.0'dd',291:274'cdefghij291.0'dd',292:33'bcdefghi146.0'bcdefghi,388:283'efghij12194.0194','31652205.0',NULL,'4319608.0efcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebc','1805409150.0',299"#,
+        ),
+        (
+            r#"INSERT INTO t(id, a, b, c) SELECT i, a, b, c FROM s WHERE true ON CONFLICT(id) DO NOTHING"#,
+            r#"-> 350,400,52713,36605.0,2851,4383,'1:93'abcdefgh0.5'dd',97:292'ghij6'97.0'dd',98:42'defghij149.049,194:292'ghij6'97.097,195:75'fghij0'195.0'dd',291:274'cdefghij291.0'dd',292:33'bcdefghi146.0146,388:283'efghij12194.0194','31652205.0',NULL,'4319608.0efcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebc','1805409150.0',299"#,
+        ),
+        (
+            r#"INSERT INTO t(id, a, b, c) SELECT i, a, b, c FROM s WHERE true ON CONFLICT DO NOTHING"#,
+            r#"-> 350,400,52713,36605.0,2851,4383,'1:93'abcdefgh0.5'dd',97:292'ghij6'97.0'dd',98:42'defghij149.049,194:292'ghij6'97.097,195:75'fghij0'195.0'dd',291:274'cdefghij291.0'dd',292:33'bcdefghi146.0146,388:283'efghij12194.0194','31652205.0',NULL,'4319608.0efcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebc','1805409150.0',299"#,
+        ),
+        (
+            r#"INSERT INTO t(id, a, b, c) SELECT i, a, b, c FROM s WHERE true ON CONFLICT(rowid) DO UPDATE SET (b, d) = (excluded.b || d, length(b))"#,
+            r#"-> 350,400,52713,36605.0,5886,1551,'1:93'abcdefgh0.5'dd',97:292'ghij6'97.0'dd',98:42'hij749'49.09,194:292'efghij1297.05,195:75'fghij0'195.0'dd',291:274'cdefghij291.0'dd',292:33'defghij6146.010,388:283'efghij12194.0194','31652205.0',NULL,'4319608.0efcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebc','1805409150.0',299"#,
+        ),
+        (
+            r#"INSERT INTO t(id, a, b, c) SELECT i, a, b, c FROM s WHERE true ON CONFLICT(id) DO UPDATE SET b = nullif(excluded.b, 'hij12')"#,
+            r#"error: NOT NULL constraint failed: t.b -> 200,400,30190,17269.0,1628,4083,'98:42'defghij149.049,194:292'ghij6'97.097,292:33'bcdefghi146.0146,388:283'efghij12194.0194','18029880.0',NULL,'4319608.0efcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebc','1805409150.0',115"#,
+        ),
+        (
+            r#"INSERT INTO t(id, a, b, c) SELECT i, a, b, c FROM s WHERE true ON CONFLICT(id) DO UPDATE SET d = printf('%700d', id) WHERE id % 7 = 0"#,
+            r#"-> 350,400,52713,36605.0,2851,18136,'1:93'abcdefgh0.5'dd',97:292'ghij6'97.0'dd',98:42'defghij149.0'        ,194:292'ghij6'97.097,195:75'fghij0'195.0'dd',291:274'cdefghij291.0'dd',292:33'bcdefghi146.0146,388:283'efghij12194.0194','31652205.0',NULL,'4319608.0efcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebc','1805409150.0',299"#,
+        ),
+        (
+            r#"INSERT INTO t(id, a, b, c) SELECT i, a, b, c FROM s WHERE true ON CONFLICT(id) DO UPDATE SET b = upper(b), c = NULL WHERE d IS NOT NULL AND b > 'e'"#,
+            r#"-> 350,400,52713,32326.5,2851,4383,'1:93'abcdefgh0.5'dd',97:292'ghij6'97.0'dd',98:42'defghij149.049,194:292'GHIJ6'NULL97,195:75'fghij0'195.0'dd',291:274'cdefghij291.0'dd',292:33'bcdefghi146.0146,388:283'efghij12194.0194','31652205.0',NULL,'4319608.0efcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebc','1805409150.0',299"#,
+        ),
+        (
+            r#"INSERT INTO t(id, a, b, c) SELECT i, a, b, c FROM s WHERE true ON CONFLICT(id) DO UPDATE SET id = id + 1000"#,
+            r#"-> 350,1300,52713,36605.0,2851,4383,'1:93'abcdefgh0.5'dd',97:292'ghij6'97.0'dd',195:75'fghij0'195.0'dd',291:274'cdefghij291.0'dd',388:283'efghij12194.0194,1068:152'ghij8'17.034,1164:101'abcdefgh82.082,1262:143'efghij1'131.0131','31652205.0',NULL,'4319608.0efcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebc','1805409150.0',299"#,
+        ),
+        (
+            r#"INSERT INTO t(id, a, b, c) SELECT i, a, b, c FROM s WHERE true ON CONFLICT(id) DO UPDATE SET a = 1, a = 2"#,
+            r#"-> 350,400,30713,36605.0,2851,4383,'1:93'abcdefgh0.5'dd',97:292'ghij6'97.0'dd',98:2'defghij149.049,194:2'ghij6'97.097,195:75'fghij0'195.0'dd',291:274'cdefghij291.0'dd',292:2'bcdefghi146.0146,388:283'efghij12194.0194','18230148.0',NULL,'4319608.0efcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebc','1805409150.0',299"#,
+        ),
+        (
+            r#"INSERT INTO t(id, a, b, c) SELECT i, a, b, c FROM s WHERE true ON CONFLICT(id) DO UPDATE SET a = nosuch"#,
+            r#"error: no such column: nosuch -> 200,400,30190,17269.0,1628,4083,'98:42'defghij149.049,194:292'ghij6'97.097,292:33'bcdefghi146.0146,388:283'efghij12194.0194','18029880.0',NULL,'4319608.0efcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebc','1805409150.0',300"#,
+        ),
+        (
+            r#"INSERT INTO t(id, a, b, c) SELECT i, a, b, c FROM s WHERE true ON CONFLICT(id) DO UPDATE SET a = b, c = b"#,
+            r#"-> 350,400,30413.0,26788.5,2851,4383,'1:93'abcdefgh0.5'dd',97:292'ghij6'97.0'dd',98:'defghij10''defghij1'defghij10'49,194:'ghij6''ghij6''ghij6'97,195:75'fghij0'195.0'dd',291:274'cdefghij291.0'dd',292:'bcdefghij3''bcdefghi'bcdefghij3'146,388:283'efghij12194.0194','33230148.0',NULL,'4319608.0efcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebc','1805409150.0',299"#,
+        ),
+        (
+            r#"INSERT INTO t(id, a, b, c) SELECT i, a, b, c FROM s WHERE true ORDER BY i DESC ON CONFLICT(id) DO UPDATE SET a = a + excluded.a"#,
+            r#"-> 350,400,75340,36605.0,2851,4383,'1:93'abcdefgh0.5'dd',97:292'ghij6'97.0'dd',98:126'defghij149.049,194:575'ghij6'97.097,195:75'fghij0'195.0'dd',291:274'cdefghij291.0'dd',292:99'bcdefghi146.0146,388:283'efghij12194.0194','32674976.0',NULL,'4319608.0efcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebc','1805409150.0',1"#,
+        ),
+        (
+            r#"INSERT INTO t(id, a, b) SELECT i * 40, a, printf('%1200d', i) FROM s WHERE i < 40 ON CONFLICT(id) DO UPDATE SET b = excluded.b"#,
+            r#"-> 229,1560,34405,17269.0,48345,4141,'98:42'defghij149.049,194:292'ghij6'97.097,292:33'bcdefghi146.0146,388:283'efghij12194.0194,680:76'        NULL'dd'','20634065.0',NULL,'4319608.0efcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebc','1805409150.0',1560"#,
+        ),
+        (
+            r#"INSERT INTO t(id, a, b) SELECT i * 9, a, nullif(b, 'j12') FROM s WHERE true ON CONFLICT(id) DO UPDATE SET a = excluded.a"#,
+            r#"-> 478,2700,72172,17269.0,3895,4639,'98:42'defghij149.049,194:292'ghij6'97.097,292:33'bcdefghi146.0146,388:283'efghij12194.0194,486:206'abcdefghNULL'dd',873:292'ghij6'NULL'dd',1359:197'ghij8'NULL'dd',1746:283'efghij12NULL'dd',2232:188'efghij1'NULL'dd',2619:274'cdefghijNULL'dd'','43071421.0',NULL,'4319608.0efcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebc','1805409150.0',2700"#,
+        ),
+        (
+            r#"INSERT INTO t AS o(id, a, b) SELECT i * 9, a, b FROM s WHERE i > 20 ON CONFLICT(id) DO UPDATE SET a = o.a - excluded.a, b = excluded.b"#,
+            r#"-> 468,2700,68541,17269.0,3770,4619,'98:42'defghij149.049,194:292'ghij6'97.097,292:33'bcdefghi146.0146,388:283'efghij12194.0194,486:206'abcdefghNULL'dd',873:292'ghij6'NULL'dd',1359:197'ghij8'NULL'dd',1746:283'efghij12NULL'dd',2232:188'efghij1'NULL'dd',2619:274'cdefghijNULL'dd'','41468384.0',NULL,'4319608.0efcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebc','1805409150.0',2700"#,
+        ),
+        (
+            r#"INSERT INTO t(id, a, b) SELECT i % 100, a, b FROM s WHERE true ON CONFLICT(id) DO UPDATE SET a = a + 1"#,
+            r#"-> 251,400,38362,17269.0,2047,4185,'0:272'abcdefghNULL'dd',1:95'abcdefghNULL'dd',97:294'ghij6'NULL'dd',98:45'defghij149.049,194:292'ghij6'97.097,292:33'bcdefghi146.0146,388:283'efghij12194.0194','22737979.0',NULL,'4319608.0efcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebc','1805409150.0',0"#,
+        ),
+        (
+            r#"INSERT INTO t(id, a, b) SELECT id + 1, a, b FROM t WHERE true ON CONFLICT(id) DO UPDATE SET a = a + 1"#,
+            r#"-> 400,401,60380,17269.0,3256,4483,'97:250'cdefghijNULL'dd',98:42'defghij149.049,194:292'ghij6'97.097,195:292'ghij6'NULL'dd',291:241'abcdefghNULL'dd',292:33'bcdefghi146.0146,388:283'efghij12194.0194,389:283'efghij12NULL'dd'','36059760.0',NULL,'4319608.0efcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebc','1805409150.0',401"#,
+        ),
+        (
+            r#"INSERT INTO t(id, a, b) VALUES(1, 1, 'a'), (2, 2, 'b'), (3, 3, 'c'), (400, 4, 'd'), (401, 5, 'e') ON CONFLICT(id) DO UPDATE SET b = excluded.b || id"#,
+            r#"-> 203,401,30199,17269.0,1616,4089,'1:1'a'NULL'dd',98:42'defghij149.049,194:292'ghij6'97.097,292:33'bcdefghi146.0146,388:283'efghij12194.0194','18029880.0',NULL,'4319608.0efcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebc','1805409150.0',401"#,
+        ),
+        (
+            r#"INSERT INTO t(id, a, b) VALUES(1, 1, 'a'), (2, 2, 'b'), (2, 3, 'c'), (3, 4, 'd'), (4, 5, 'e') ON CONFLICT(id) DO UPDATE SET b = b || excluded.b"#,
+            r#"-> 202,400,30195,17269.0,1633,4087,'1:1'a'NULL'dd',98:42'defghij149.049,194:292'ghij6'97.097,292:33'bcdefghi146.0146,388:283'efghij12194.0194','18029880.0',NULL,'4319608.0efcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebc','1805409150.0',3"#,
+        ),
+        (
+            r#"INSERT OR IGNORE INTO t(id, a, b) SELECT i, a, b FROM s WHERE true ON CONFLICT(id) DO UPDATE SET b = NULL"#,
+            r#"error: NOT NULL constraint failed: t.b -> 200,400,30190,17269.0,1628,4083,'98:42'defghij149.049,194:292'ghij6'97.097,292:33'bcdefghi146.0146,388:283'efghij12194.0194','18029880.0',NULL,'4319608.0efcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebc','1805409150.0',1"#,
+        ),
+        (
+            r#"INSERT INTO t(id, a, b) SELECT i, a, b FROM s WHERE true ON CONFLICT(a) DO NOTHING"#,
+            r#"error: ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint -> 200,400,30190,17269.0,1628,4083,'98:42'defghij149.049,194:292'ghij6'97.097,292:33'bcdefghi146.0146,388:283'efghij12194.0194','18029880.0',NULL,'4319608.0efcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebc','1805409150.0',300"#,
+        ),
+        (
+            r#"INSERT INTO t(id, a, b) SELECT i, a, b FROM s WHERE true ON CONFLICT(id) DO UPDATE SET a = (SELECT count(*) FROM t)"#,
+            r#"-> 350,400,60563,17269.0,2851,4383,'1:93'abcdefghNULL'dd',97:292'ghij6'NULL'dd',98:201'defghij149.049,194:201'ghij6'97.097,195:75'fghij0'NULL'dd',291:274'cdefghijNULL'dd',292:201'bcdefghi146.0146,388:283'efghij12194.0194','33260298.0',NULL,'4319608.0efcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebc','1805409150.0',299"#,
+        ),
+        (
+            r#"INSERT INTO t(id, a, b) SELECT i, a, b FROM s WHERE true ON CONFLICT(id) DO UPDATE SET (b, d) = (SELECT max(v), excluded.a FROM u)"#,
+            r#"-> 350,400,52713,17269.0,2231,1744,'1:93'abcdefghNULL'dd',97:292'ghij6'NULL'dd',98:42'hij9'49.084,194:292'hij9'97.0283,195:75'fghij0'NULL'dd',291:274'cdefghijNULL'dd',292:33'hij9'146.066,388:283'efghij12194.0194','31652205.0',NULL,'4319608.0efcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebc','1805409150.0',299"#,
+        ),
+        (
+            r#"INSERT INTO u SELECT i, a, b FROM s WHERE true ON CONFLICT(k) DO UPDATE SET n = n + excluded.n, v = excluded.v"#,
+            r#"-> 200,400,30190,17269.0,1628,4083,'98:42'defghij149.049,194:292'ghij6'97.097,292:33'bcdefghi146.0146,388:283'efghij12194.0194','18029880.0',NULL,'72950988.0abhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebc','1805409150.0',299"#,
+        ),
+        (
+            r#"INSERT INTO u SELECT i, a, b FROM s WHERE true ON CONFLICT(k) DO UPDATE SET n = excluded.v WHERE excluded.k > 100"#,
+            r#"error: cannot store TEXT value in INT column u.n -> 200,400,30190,17269.0,1628,4083,'98:42'defghij149.049,194:292'ghij6'97.097,292:33'bcdefghi146.0146,388:283'efghij12194.0194','18029880.0',NULL,'4319608.0efcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebc','1805409150.0',101"#,
+        ),
+        (
+            r#"INSERT INTO q SELECT i, a FROM s WHERE true ON CONFLICT(k) DO UPDATE SET n = n + excluded.n"#,
+            r#"-> 200,400,30190,17269.0,1628,4083,'98:42'defghij149.049,194:292'ghij6'97.097,292:33'bcdefghi146.0146,388:283'efghij12194.0194','18029880.0',NULL,'4319608.0efcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebc','30012209643.0',299"#,
+        ),
+        (
+            r#"INSERT INTO q SELECT i, a FROM s WHERE true ON CONFLICT(k) DO UPDATE SET n = nullif(excluded.n, 77)"#,
+            r#"error: NOT NULL constraint failed: q.n -> 200,400,30190,17269.0,1628,4083,'98:42'defghij149.049,194:292'ghij6'97.097,292:33'bcdefghi146.0146,388:283'efghij12194.0194','18029880.0',NULL,'4319608.0efcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebcabghefcdabhifgdebc','1805409150.0',139"#,
+        ),
+    ];
+    check(
+        &setup,
+        &cases,
+        Some(
+            r#"SELECT count(*), max(id), sum(a), sum(c), sum(length(b)), sum(length(d)), group_concat(CASE WHEN id % 97 < 2 THEN id || ':' || quote(a) || substr(quote(b), 1, 9) || quote(c) || substr(quote(d), 1, 9) END), (SELECT count(*) || total(a) FROM t INDEXED BY t_a WHERE a > 30), (SELECT count(*) || group_concat(id) FROM (SELECT id FROM t INDEXED BY t_bc WHERE b = 'IJ1' COLLATE NOCASE ORDER BY c LIMIT 9)), (SELECT count(*) || total(n * k) || group_concat(substr(v, 1, 2), '') FROM (SELECT * FROM u WHERE k % 7 = 1)), (SELECT count(*) || total(n * k) FROM q), last_insert_rowid() FROM t"#,
+        ),
+    );
+}
+
+/// Triggers that set several columns at once are still valid after the names in them have changed.
+#[test]
+fn triggers_with_row_values_can_be_renamed() {
+    let setup = [
+        r#"CREATE TABLE t(id INTEGER PRIMARY KEY, b, d)"#,
+        r#"CREATE TABLE u(x)"#,
+        r#"INSERT INTO t VALUES(1, 2, 3)"#,
+        r#"CREATE TRIGGER g AFTER INSERT ON u BEGIN UPDATE t SET (b, d) = (new.x, 7) WHERE id = 1; END"#,
+        r#"CREATE TRIGGER h AFTER INSERT ON u BEGIN INSERT INTO t VALUES(1, 2, 3) ON CONFLICT(id) DO UPDATE SET (b, d) = (b + 1, excluded.d + d); END"#,
+    ];
+    let cases = [
+        (
+            r#"ALTER TABLE t RENAME COLUMN d TO e"#,
+            r#"-> 'CREATE TABLE t(id INTEGER PRIMARY KEY, b, e); CREATE TABLE u(x); CREATE TRIGGER g AFTER INSERT ON u BEGIN UPDATE t SET (b, e) = (new.x, 7) WHERE id = 1; END; CREATE TRIGGER h AFTER INSERT ON u BEGIN INSERT INTO t VALUES(1, 2, 3) ON CONFLICT(id) DO UPDATE SET (b, e) = (b + 1, excluded.e + e); END',2"#,
+        ),
+        (
+            r#"ALTER TABLE u RENAME TO w"#,
+            r#"-> 'CREATE TABLE t(id INTEGER PRIMARY KEY, b, d); CREATE TABLE "w"(x); CREATE TRIGGER g AFTER INSERT ON "w" BEGIN UPDATE t SET (b, d) = (new.x, 7) WHERE id = 1; END; CREATE TRIGGER h AFTER INSERT ON "w" BEGIN INSERT INTO t VALUES(1, 2, 3) ON CONFLICT(id) DO UPDATE SET (b, d) = (b + 1, excluded.d + d); END',2"#,
+        ),
+        (
+            r#"ALTER TABLE u RENAME COLUMN x TO y"#,
+            r#"-> 'CREATE TABLE t(id INTEGER PRIMARY KEY, b, d); CREATE TABLE u(y); CREATE TRIGGER g AFTER INSERT ON u BEGIN UPDATE t SET (b, d) = (new.y, 7) WHERE id = 1; END; CREATE TRIGGER h AFTER INSERT ON u BEGIN INSERT INTO t VALUES(1, 2, 3) ON CONFLICT(id) DO UPDATE SET (b, d) = (b + 1, excluded.d + d); END',2"#,
+        ),
+        (
+            r#"INSERT INTO u VALUES(5)"#,
+            r#"-> 'CREATE TABLE t(id INTEGER PRIMARY KEY, b, d); CREATE TABLE u(x); CREATE TRIGGER g AFTER INSERT ON u BEGIN UPDATE t SET (b, d) = (new.x, 7) WHERE id = 1; END; CREATE TRIGGER h AFTER INSERT ON u BEGIN INSERT INTO t VALUES(1, 2, 3) ON CONFLICT(id) DO UPDATE SET (b, d) = (b + 1, excluded.d + d); END',5"#,
+        ),
+    ];
+    check(
+        &setup,
+        &cases,
+        Some(r#"SELECT (SELECT group_concat(sql, '; ') FROM sqlite_schema), b FROM t"#),
+    );
 }

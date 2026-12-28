@@ -30,22 +30,24 @@ impl std::fmt::Debug for RowUpdate<'_, '_> {
 }
 
 impl<'ast, 'env> RowUpdate<'ast, 'env> {
-    /// `columns` are those of the rows. Nothing may have a subquery.
+    /// `row` has the columns of the rows, like those the rest is called with. Nothing may have a
+    /// subquery.
     pub fn new(
         condition: Option<&'ast Expr>,
         values: &[&'ast Expr],
-        columns: &[ScopeColumn],
+        row: &EvalScope<'_>,
         env: &EvalEnv<'env>,
     ) -> SqlResult<Self> {
-        let scope = [EvalScope::simple(columns, &[])];
+        let scope = std::slice::from_ref(row);
+        let (columns, hidden) = (row.columns, row.hidden_unqualified.unwrap_or(&[]));
         let condition = match condition {
             None => Condition::None,
-            Some(e) => match CompiledRowPred::try_compile(e, columns, &[], &[], env)? {
+            Some(e) => match CompiledRowPred::try_compile(e, columns, hidden, &[], env)? {
                 Some(compiled) => Condition::Compiled(compiled),
-                None => Condition::Expr(RowExpr::new(e, &scope, env)),
+                None => Condition::Expr(RowExpr::new(e, scope, env)),
             },
         };
-        let values = values.iter().map(|e| RowExpr::new(e, &scope, env));
+        let values = values.iter().map(|e| RowExpr::new(e, scope, env));
         Ok(Self {
             condition,
             values: values.collect(),

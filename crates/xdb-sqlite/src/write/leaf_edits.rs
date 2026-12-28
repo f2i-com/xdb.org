@@ -12,8 +12,10 @@ use crate::write::btree::{
     cells_fit, inspect_table_leaf_cell, pack_btree_page, table_split_leaf,
     try_replace_table_leaf_cell_in_place, BtreePath,
 };
+use crate::write::leaf_space::{defragment, free_bytes, gap_holds, place_cells};
 use crate::write::pager::WritePager;
 use crate::write::record::{int_serial_type, put_varint, varint_size};
+use crate::write::table_batch::append_record;
 
 /// Up to this many cells of another size than before are replaced one by one. For more, the page
 /// is written anew.
@@ -128,9 +130,31 @@ impl<'p> TableLeaf<'p> {
         }))
     }
 
+    /// [`Self::seek`] for a cell that is probably close to `from`.
+    #[inline]
+    pub fn seek_near(&self, rowid: i64, from: usize) -> SqliteResult<usize> {
+        let (mut low, mut step) = (from, 1);
+        while low < self.cells {
+            let probe = (low + step - 1).min(self.cells - 1);
+            if self.rowid(probe)? >= rowid {
+                if probe == low {
+                    return Ok(low);
+                }
+                return self.seek_until(rowid, low, probe);
+            }
+            low = probe + 1;
+            step *= 2;
+        }
+        Ok(self.cells)
+    }
+
     /// The first cell from `from` on whose rowid is not less than `rowid`.
     pub fn seek(&self, rowid: i64, from: usize) -> SqliteResult<usize> {
-        let (mut low, mut high) = (from, self.cells);
+        self.seek_until(rowid, from, self.cells)
+    }
+
+    /// The first cell in a range whose rowid is not less than `rowid`, or its end.
+    fn seek_until(&self, rowid: i64, mut low: usize, mut high: usize) -> SqliteResult<usize> {
         while low < high {
             let mid = low + (high - low) / 2;
             if self.rowid(mid)? < rowid {
@@ -276,7 +300,18 @@ pub(crate) struct LeafEdits {
     patches: Vec<Patch>,
     /// Cells of another size than before, in order, and where they are in `bytes`.
     cells: Vec<(usize, usize, usize)>,
+    /// Cells for new rows in order.
+    added: Vec<Added>,
     bytes: Vec<u8>,
+}
+
+struct Added {
+    rowid: i64,
+    /// The cell it goes before.
+    slot: usize,
+    /// Where it is in the bytes.
+    start: usize,
+    end: usize,
 }
 
 impl LeafEdits {
@@ -304,6 +339,47 @@ impl LeafEdits {
         self.patches.truncate(patches);
         self.bytes.truncate(bytes);
         self.resize(pager, row, fields, changes, values)
+    }
+
+    /// Add a row in front of the one of `slot`, and after those that were added there. `false`,
+    /// with nothing done, if it does not fit on a page.
+    #[inline]
+    pub fn add<'v>(
+        &mut self,
+        pager: &WritePager,
+        slot: usize,
+        rowid: i64,
+        values: impl Iterator<Item = &'v SqlValue> + Clone,
+    ) -> bool {
+        let start = self.bytes.len();
+        self.bytes.push(0);
+        put_varint(rowid as u64, &mut self.bytes);
+        let record = self.bytes.len();
+        append_record(&mut self.bytes, values, pager.schema_format());
+        let size = self.bytes.len() - record;
+        if size > pager.payload_limits().max_leaf as usize {
+            self.bytes.truncate(start);
+            return false;
+        }
+        if size < 0x80 {
+            self.bytes[start] = size as u8;
+        } else {
+            let mut varint = Vec::with_capacity(9);
+            put_varint(size as u64, &mut varint);
+            self.bytes.splice(start..=start, varint);
+        }
+        self.added.push(Added {
+            rowid,
+            slot,
+            start,
+            end: self.bytes.len(),
+        });
+        true
+    }
+
+    /// The bytes of the new cells.
+    pub fn size(&self) -> usize {
+        self.bytes.len()
     }
 
     /// `false` if the value has another size than the one before.
@@ -430,12 +506,37 @@ impl LeafEdits {
                 }
             }
         }
-        if !self.cells.is_empty() && !self.replace_singly(pager, leaf)? {
+        let done = match (self.cells.is_empty(), self.added.is_empty()) {
+            (_, true) => self.replace_singly(pager, leaf)?,
+            (true, false) => self.place_added(pager, leaf)?,
+            (false, false) => false,
+        };
+        if !done {
             self.rewrite(pager, root, leaf, path)?;
         }
         self.cells.clear();
+        self.added.clear();
         self.bytes.clear();
         Ok(())
+    }
+
+    /// `false`, with nothing done, if there is no room for the new cells.
+    fn place_added(&self, pager: &mut WritePager, leaf: u32) -> SqliteResult<bool> {
+        let (usable, limits) = (pager.usable_size(), pager.payload_limits());
+        let needed = self.added.iter().map(|a| (a.end - a.start).max(4) + 2);
+        let needed: usize = needed.sum();
+        let page = pager.read_page(leaf)?;
+        if free_bytes(page, leaf, usable as usize).is_none_or(|free| free < needed) {
+            return Ok(false);
+        }
+        let page = pager.write_page_mut(leaf)?;
+        if !gap_holds(page, leaf, needed) {
+            defragment(page, leaf, usable, limits)?;
+        }
+        let slots: Vec<u16> = self.added.iter().map(|a| a.slot as u16).collect();
+        let cells = self.added.iter().map(|a| &self.bytes[a.start..a.end]);
+        place_cells(page, leaf, &slots, cells);
+        Ok(true)
     }
 
     /// `false` if some cells have not been replaced.
@@ -467,8 +568,19 @@ impl LeafEdits {
         let page = pager.shared_page(leaf)?;
         let old = TableLeaf::new(pager, &page, leaf)?;
         let mut changed = self.cells.iter().peekable();
-        let mut cells: Vec<&[u8]> = Vec::with_capacity(old.cells);
-        for cell in 0..old.cells {
+        let mut added = self.added.iter().peekable();
+        let count = old.cells + self.added.len();
+        let mut cells: Vec<&[u8]> = Vec::with_capacity(count);
+        let mut rowids = Vec::with_capacity(count);
+        for cell in 0..=old.cells {
+            while let Some(new) = added.next_if(|a| a.slot == cell) {
+                cells.push(&self.bytes[new.start..new.end]);
+                rowids.push(new.rowid);
+            }
+            if cell == old.cells {
+                break;
+            }
+            rowids.push(old.rowid(cell)?);
             cells.push(match changed.next_if(|(changed, ..)| *changed == cell) {
                 Some(&(_, start, end)) => &self.bytes[start..end],
                 None => {
@@ -480,9 +592,7 @@ impl LeafEdits {
         if cells_fit(leaf, true, usable as usize, &cells) {
             return pack_btree_page(pager, leaf, BtreePageType::TableLeaf, 0, &cells);
         }
-        let rowids: SqliteResult<Vec<i64>> = (0..old.cells).map(|cell| old.rowid(cell)).collect();
-        let cells: Vec<Vec<u8>> = cells.iter().map(|cell| cell.to_vec()).collect();
-        table_split_leaf(pager, root, leaf, path, &rowids?, &cells, true)?;
+        table_split_leaf(pager, root, leaf, path, &rowids, &cells, true)?;
         Ok(())
     }
 }

@@ -2063,13 +2063,13 @@ fn pack_single_table_leaf_cell(
     Ok(())
 }
 
-pub(super) fn table_split_leaf(
+pub(super) fn table_split_leaf<C: AsRef<[u8]>>(
     pager: &mut WritePager,
     root_pgno: u32,
     leaf_pgno: u32,
     path: &[(u32, usize)],
     rowids: &[i64],
-    raw_cells: &[Vec<u8>],
+    raw_cells: &[C],
     replaced: bool,
 ) -> SqliteResult<bool> {
     let usable = pager.usable_size();
@@ -2080,7 +2080,7 @@ pub(super) fn table_split_leaf(
         if !path.is_empty() || leaf_pgno != 1 || !cells_fit(2, true, usable as usize, raw_cells) {
             return Err(SqliteError::corrupt(format!(
                 "single table leaf cell ({} bytes) cannot fit on usable size {usable}",
-                raw_cells[0].len()
+                raw_cells[0].as_ref().len()
             )));
         }
         let child_pg = pager.allocate_page()?;
@@ -6368,12 +6368,12 @@ fn index_insert_raw_at_edge_with_prefix(
 ///
 /// Prefers the most balanced 2-way split when one exists; falls back to greedy multi-way packing
 /// (e.g. 3 chunks for `[250B, 490B, 250B]` on a 512-byte page where no 2-way split fits).
-fn partition_table_leaf_cells(
-    cells: &[Vec<u8>],
+fn partition_table_leaf_cells<C: AsRef<[u8]>>(
+    cells: &[C],
     usable_size: usize,
 ) -> SqliteResult<Vec<(usize, usize)>> {
     let cap = usable_size.saturating_sub(8);
-    let sizes: Vec<usize> = cells.iter().map(|c| cell_storage_len(c) + 2).collect();
+    let sizes: Vec<usize> = cells.iter().map(|c| cell_storage_len(c.as_ref()) + 2).collect();
     if let Some(&biggest) = sizes.iter().max() {
         if biggest > cap {
             return Err(SqliteError::corrupt(format!(
