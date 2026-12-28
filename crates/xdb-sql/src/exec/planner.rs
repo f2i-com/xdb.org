@@ -320,7 +320,7 @@ impl SeekTarget<'_> {
         &self,
         terms: &'t [Term<'q>],
     ) -> Option<(&IndexMeta, Vec<(&'t SeekVal<'q>, Affinity)>)> {
-        let mut best: Option<((bool, usize, bool), &IndexMeta, Vec<_>)> = None;
+        let mut best: Option<((bool, usize, u8), &IndexMeta, Vec<_>)> = None;
         for idx in self.indexes() {
             let mut prefix = Vec::new();
             for (kpos, key_col) in idx.key_columns.iter().enumerate() {
@@ -343,7 +343,11 @@ impl SeekTarget<'_> {
             let rank = (
                 unique_hit,
                 prefix.len(),
-                self.bounds_key(idx, prefix.len(), terms),
+                if self.bounds_key(idx, prefix.len(), terms) {
+                    2
+                } else {
+                    u8::from(self.bounds_rowid(idx, prefix.len(), terms))
+                },
             );
             if best.as_ref().is_none_or(|(r, _, _)| rank > *r) {
                 best = Some((rank, idx, prefix));
@@ -383,6 +387,29 @@ impl SeekTarget<'_> {
         })
     }
 
+    /// Does the rowid come right after the first `kpos` columns of the index, with more than one
+    /// row to choose from?
+    fn is_rowid_next(&self, idx: &IndexMeta, kpos: usize) -> bool {
+        self.tmeta.has_rowid && !idx.unique && kpos == idx.key_columns.len()
+    }
+
+    /// The same as [`Self::bounds_key`] for the rowid after the last key column.
+    fn bounds_rowid(&self, idx: &IndexMeta, kpos: usize, terms: &[Term<'_>]) -> bool {
+        let is_bound = |t: &Term<'_>| matches!(t.kind, TermKind::Range(..)) && self.is_rowid(t.col);
+        self.is_rowid_next(idx, kpos) && terms.iter().any(is_bound)
+    }
+
+    /// The bounds on the rowid.
+    fn bounds_of_rowid(&self, terms: &[Term<'_>]) -> Vec<(BinaryOp, Expr, Affinity)> {
+        let bound = |t: &Term<'_>| match &t.kind {
+            TermKind::Range(op, v) if self.is_rowid(t.col) => {
+                Some((*op, v.expr.clone(), Affinity::Integer))
+            }
+            _ => None,
+        };
+        terms.iter().filter_map(bound).collect()
+    }
+
     /// The terms [`Self::key_range`] is made from.
     fn bounds_of_key(
         &self,
@@ -390,6 +417,9 @@ impl SeekTarget<'_> {
         kpos: usize,
         terms: &[Term<'_>],
     ) -> Vec<(BinaryOp, Expr, Affinity)> {
+        if self.is_rowid_next(idx, kpos) {
+            return self.bounds_of_rowid(terms);
+        }
         let Some(&Some(cid)) = idx.key_columns.get(kpos) else {
             return Vec::new();
         };
@@ -402,7 +432,7 @@ impl SeekTarget<'_> {
         terms.iter().filter_map(bound).collect()
     }
 
-    /// Bounds on key column `kpos` of an index, if there are any.
+    /// Bounds on key column `kpos` of an index, or on the rowid after the last one, if there are any.
     fn key_range(
         &self,
         idx: &IndexMeta,
@@ -410,6 +440,9 @@ impl SeekTarget<'_> {
         terms: &[Term<'_>],
         env: &EvalEnv<'_>,
     ) -> Option<(Bound, Bound)> {
+        if self.is_rowid_next(idx, kpos) {
+            return self.rowid_range(terms);
+        }
         let cid = (*idx.key_columns.get(kpos)?)?;
         let coll = env.lookup_collation(&idx.key_collations[kpos]).ok()?;
         let mut low = Bound::Unbounded;
@@ -431,7 +464,7 @@ impl SeekTarget<'_> {
         found.then_some((low, high))
     }
 
-    fn rowid_range_hint(&self, terms: &[Term<'_>]) -> Option<TableScanHint> {
+    fn rowid_range(&self, terms: &[Term<'_>]) -> Option<(Bound, Bound)> {
         let mut low = Bound::Unbounded;
         let mut high = Bound::Unbounded;
         let mut found = false;
@@ -445,7 +478,12 @@ impl SeekTarget<'_> {
                 narrow_bounds(&mut low, &mut high, *op, cv, None);
             }
         }
-        found.then_some(TableScanHint::RowidRange { low, high })
+        found.then_some((low, high))
+    }
+
+    fn rowid_range_hint(&self, terms: &[Term<'_>]) -> Option<TableScanHint> {
+        let (low, high) = self.rowid_range(terms)?;
+        Some(TableScanHint::RowidRange { low, high })
     }
 
     /// Range over the leading key of an index, preferring one bounded on both sides.
@@ -631,6 +669,7 @@ impl QueryExec<'_> {
                 (TermKind::Range(_, v), Some(&Some(cid))) => {
                     t.col == SeekCol::Column(cid) && target.index_accepts(idx, n, cid, v).is_some()
                 }
+                (TermKind::Range(..), None) => target.is_rowid_next(idx, n) && target.is_rowid(t.col),
                 _ => false,
             };
             if !terms.iter().all(in_range) {
@@ -718,16 +757,10 @@ impl QueryExec<'_> {
                     return None;
                 }
                 if let Some(hint) = target.rowid_range_hint(&terms) {
-                    let bound = |t: &Term<'_>| match &t.kind {
-                        TermKind::Range(op, v) if target.is_rowid(t.col) => {
-                            Some((*op, v.expr.clone(), Affinity::Integer))
-                        }
-                        _ => None,
-                    };
                     return Some(FixedSeek {
                         hint,
                         keys: Vec::new(),
-                        bounds: terms.iter().filter_map(bound).collect(),
+                        bounds: target.bounds_of_rowid(&terms),
                         collation: None,
                     });
                 }

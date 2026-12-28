@@ -275,9 +275,11 @@ impl SqliteSqlCatalog<'_> {
         let info = index.info();
         let n = prefix.len();
         let has_range = !matches!(hint, TableScanHint::IndexEq { .. });
+        // The rowid comes after the last key column.
+        let after_key = usize::from(has_range && n > 0);
         if info.without_rowid_primary_key
             || info.partial
-            || n + usize::from(has_range) > info.key_count
+            || n + usize::from(has_range) > info.key_count + after_key
         {
             return Ok(None);
         }
@@ -290,7 +292,7 @@ impl SqliteSqlCatalog<'_> {
             Bound::Unbounded if has_range => &above_null,
             low => low,
         };
-        let desc = has_range && info.columns[n].desc;
+        let desc = has_range && n < info.key_count && info.columns[n].desc;
         let (first, last) = if desc { (high, low) } else { (low, high) };
         let mut start = prefix.to_vec();
         if let Bound::Included(v) | Bound::Excluded(v) = first {
@@ -351,16 +353,23 @@ impl SqliteSqlCatalog<'_> {
         let Ok(index) = self.db.index(index_name) else {
             return Ok(false);
         };
-        let Some(next) = index.info().columns.get(values.len()) else {
-            return Ok(false);
-        };
-        let Ok(column) = usize::try_from(next.cid) else {
-            return Ok(false);
-        };
-        let order = RowOrder {
-            column: Some(column),
-            collation: &next.collation,
-            desc: next.desc,
+        let info = index.info();
+        let order = match info.columns[..info.key_count].get(values.len()) {
+            Some(next) => {
+                let Ok(column) = usize::try_from(next.cid) else {
+                    return Ok(false);
+                };
+                RowOrder {
+                    column: Some(column),
+                    collation: &next.collation,
+                    desc: next.desc,
+                }
+            }
+            None => RowOrder {
+                column: None,
+                collation: "BINARY",
+                desc: false,
+            },
         };
         self.walk_in_order(reader, hint, &order, 0, stored_cids, meter, on_row)
     }

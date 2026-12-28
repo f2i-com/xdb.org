@@ -612,7 +612,10 @@ impl QueryExec<'_> {
 fn in_rowid_order(tmeta: &TableMeta, seek: &FixedSeek) -> bool {
     match &seek.hint {
         TableScanHint::RowidRange { .. } => true,
-        TableScanHint::IndexEq { index_name, values } => tmeta
+        TableScanHint::IndexEq { index_name, values }
+        | TableScanHint::IndexEqRange {
+            index_name, values, ..
+        } => tmeta
             .indexes
             .iter()
             .any(|i| i.name == *index_name && i.key_columns.len() == values.len()),

@@ -108,8 +108,8 @@ pub enum TableScanHint {
         low: Bound,
         high: Bound,
     },
-    /// Equality with the leading key values of an index and a range of the key column after them.
-    /// Like [`Self::IndexRange`], it never includes `NULL`.
+    /// Equality with the leading key values of an index and a range of the key column after them,
+    /// or of the rowid if that was the last one. Like [`Self::IndexRange`], it never includes `NULL`.
     IndexEqRange {
         index_name: String,
         values: Vec<SqlValue>,

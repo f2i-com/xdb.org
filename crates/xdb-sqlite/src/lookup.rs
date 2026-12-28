@@ -79,7 +79,13 @@ impl IndexLookup {
         let info = index.info();
         let n = values.len();
         let used = n + usize::from(range.is_some());
-        if info.without_rowid_primary_key || info.partial || used == 0 || used > info.key_count {
+        // The rowid comes after the last key column.
+        let after_key = usize::from(range.is_some() && n > 0);
+        if info.without_rowid_primary_key
+            || info.partial
+            || used == 0
+            || used > info.key_count + after_key
+        {
             return Ok(None);
         }
         let backward = match order {
@@ -93,7 +99,7 @@ impl IndexLookup {
             return Ok(None);
         };
         let entries = index.cursor().map_err(map_sqlite_err)?;
-        if entries.width() <= used {
+        if entries.width() <= info.key_count {
             return Ok(None);
         }
         let rows = IndexedRows::new(reader, info, cids)?;
@@ -105,7 +111,7 @@ impl IndexLookup {
         let same = (0..cids.len())
             .map(|i| rows.place(i).is_some_and(|p| p < n && binary(p)))
             .collect();
-        let descending = info.columns.get(n).is_some_and(|c| c.desc);
+        let descending = n < info.key_count && info.columns[n].desc;
         let Ok(from) = SearchKey::new(key_info, &[], 1) else {
             return Ok(None);
         };

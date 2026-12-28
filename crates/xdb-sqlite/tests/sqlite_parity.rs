@@ -4614,6 +4614,229 @@ fn correlated_joins_match_sqlite() {
     check(&setup, &cases, None);
 }
 
+/// A range of the rowid narrows an index lookup further, as each entry ends with the rowid.
+#[test]
+fn rowid_ranges_after_index_keys_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE m(id INTEGER PRIMARY KEY, room INT, who TEXT COLLATE NOCASE, n INT)"#,
+        r#"CREATE INDEX m_room ON m(room)"#,
+        r#"CREATE INDEX m_who ON m(who DESC, room)"#,
+        r#"CREATE UNIQUE INDEX m_n ON m(n)"#,
+        r#"CREATE TABLE h(a TEXT, b INT)"#,
+        r#"CREATE INDEX h_a ON h(a)"#,
+        r#"INSERT INTO m WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 60) SELECT i, i % 3, substr('aAbB', i % 4 + 1, 1), i * 2 FROM c"#,
+        r#"INSERT INTO m VALUES (-5, 1, 'a', NULL), (9223372036854775807, 1, 'a', NULL), (-9223372036854775808, 1, 'A', NULL)"#,
+        r#"INSERT INTO h SELECT CASE WHEN id % 4 THEN 'x' ELSE 'y' END, n FROM m WHERE id BETWEEN 1 AND 40"#,
+        r#"CREATE TABLE r(room INT, seen)"#,
+        r#"INSERT INTO r VALUES (1, 50), (2, 40.5), (0, '55'), (1, NULL), (2, 'zz'), (NULL, 3), (1, 9223372036854775807)"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT id, n FROM m WHERE room = 1 AND id > 50 ORDER BY id"#,
+            r#"52,104; 55,110; 58,116; 9223372036854775807,NULL"#,
+        ),
+        (
+            r#"SELECT count(*) FROM m WHERE room = 1 AND id > 50"#,
+            r#"4"#,
+        ),
+        (
+            r#"SELECT id, n FROM m WHERE room = 1 AND id >= 49 AND id < 55 ORDER BY id"#,
+            r#"49,98; 52,104"#,
+        ),
+        (
+            r#"SELECT count(*) FROM m WHERE room = 1 AND id >= 49 AND id < 55"#,
+            r#"2"#,
+        ),
+        (
+            r#"SELECT id, n FROM m WHERE room = 1 AND id > 48.5 ORDER BY id"#,
+            r#"49,98; 52,104; 55,110; 58,116; 9223372036854775807,NULL"#,
+        ),
+        (
+            r#"SELECT count(*) FROM m WHERE room = 1 AND id > 48.5"#,
+            r#"5"#,
+        ),
+        (
+            r#"SELECT id, n FROM m WHERE room = 1 AND id < 7 ORDER BY id"#,
+            r#"-9223372036854775808,NULL; -5,NULL; 1,2; 4,8"#,
+        ),
+        (
+            r#"SELECT count(*) FROM m WHERE room = 1 AND id < 7"#,
+            r#"4"#,
+        ),
+        (
+            r#"SELECT id, n FROM m WHERE room = 1 AND id > '52' ORDER BY id"#,
+            r#"55,110; 58,116; 9223372036854775807,NULL"#,
+        ),
+        (
+            r#"SELECT count(*) FROM m WHERE room = 1 AND id > '52'"#,
+            r#"3"#,
+        ),
+        (
+            r#"SELECT id, n FROM m WHERE room = 1 AND id > 'zz' ORDER BY id"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT count(*) FROM m WHERE room = 1 AND id > 'zz'"#,
+            r#"0"#,
+        ),
+        (
+            r#"SELECT id, n FROM m WHERE room = 1 AND id < 'zz' AND id > 56 ORDER BY id"#,
+            r#"58,116; 9223372036854775807,NULL"#,
+        ),
+        (
+            r#"SELECT count(*) FROM m WHERE room = 1 AND id < 'zz' AND id > 56"#,
+            r#"2"#,
+        ),
+        (
+            r#"SELECT id, n FROM m WHERE room = 1 AND id > NULL ORDER BY id"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT count(*) FROM m WHERE room = 1 AND id > NULL"#,
+            r#"0"#,
+        ),
+        (
+            r#"SELECT id, n FROM m WHERE room = 1 AND id BETWEEN 10 AND 20 ORDER BY id"#,
+            r#"10,20; 13,26; 16,32; 19,38"#,
+        ),
+        (
+            r#"SELECT count(*) FROM m WHERE room = 1 AND id BETWEEN 10 AND 20"#,
+            r#"4"#,
+        ),
+        (
+            r#"SELECT id, n FROM m WHERE room = 1 AND 10 >= id ORDER BY id"#,
+            r#"-9223372036854775808,NULL; -5,NULL; 1,2; 4,8; 7,14; 10,20"#,
+        ),
+        (
+            r#"SELECT count(*) FROM m WHERE room = 1 AND 10 >= id"#,
+            r#"6"#,
+        ),
+        (
+            r#"SELECT id, n FROM m WHERE room = 1 AND id > 9223372036854775806 ORDER BY id"#,
+            r#"9223372036854775807,NULL"#,
+        ),
+        (
+            r#"SELECT count(*) FROM m WHERE room = 1 AND id > 9223372036854775806"#,
+            r#"1"#,
+        ),
+        (
+            r#"SELECT id, n FROM m WHERE room = 1 AND id >= -9223372036854775808 AND id < 0 ORDER BY id"#,
+            r#"-9223372036854775808,NULL; -5,NULL"#,
+        ),
+        (
+            r#"SELECT count(*) FROM m WHERE room = 1 AND id >= -9223372036854775808 AND id < 0"#,
+            r#"2"#,
+        ),
+        (
+            r#"SELECT id, n FROM m WHERE room = 1 AND id > 1e30 ORDER BY id"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT count(*) FROM m WHERE room = 1 AND id > 1e30"#,
+            r#"0"#,
+        ),
+        (
+            r#"SELECT id, n FROM m WHERE room = 1 AND id < -1e30 ORDER BY id"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT count(*) FROM m WHERE room = 1 AND id < -1e30"#,
+            r#"0"#,
+        ),
+        (
+            r#"SELECT id, n FROM m WHERE room = 1 AND id > 20 AND id < 10 ORDER BY id"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT count(*) FROM m WHERE room = 1 AND id > 20 AND id < 10"#,
+            r#"0"#,
+        ),
+        (
+            r#"SELECT id, n FROM m WHERE room = 1 AND id > 30 AND n < 80 ORDER BY id"#,
+            r#"31,62; 34,68; 37,74"#,
+        ),
+        (
+            r#"SELECT count(*) FROM m WHERE room = 1 AND id > 30 AND n < 80"#,
+            r#"3"#,
+        ),
+        (
+            r#"SELECT id FROM m WHERE room = 1 AND id < 40 ORDER BY id DESC LIMIT 4"#,
+            r#"37; 34; 31; 28"#,
+        ),
+        (
+            r#"SELECT id FROM m WHERE room = 1 AND id < 40 ORDER BY id DESC LIMIT 4 OFFSET 3"#,
+            r#"28; 25; 22; 19"#,
+        ),
+        (
+            r#"SELECT id FROM m WHERE who = 'A' AND room = 1 AND rowid > 20 ORDER BY id"#,
+            r#"25; 28; 37; 40; 49; 52; 9223372036854775807"#,
+        ),
+        (
+            r#"SELECT id FROM m WHERE who = 'A' AND id > 40 ORDER BY id"#,
+            r#"41; 44; 45; 48; 49; 52; 53; 56; 57; 60; 9223372036854775807"#,
+        ),
+        (r#"SELECT id FROM m WHERE n = 40 AND id > 20"#, r#""#),
+        (r#"SELECT id FROM m WHERE n = 40 AND id >= 20"#, r#"20"#),
+        (
+            r#"SELECT max(id), min(id) FROM m WHERE room = 2 AND id < 33"#,
+            r#"32,2"#,
+        ),
+        (
+            r#"SELECT rowid, b FROM h WHERE a = 'y' AND rowid > 20 ORDER BY rowid"#,
+            r#"24,48; 28,56; 32,64; 36,72; 40,80"#,
+        ),
+        (
+            r#"SELECT rowid FROM h WHERE a = 'y' AND oid <= 12 ORDER BY _rowid_ DESC"#,
+            r#"12; 8; 4"#,
+        ),
+        (
+            r#"SELECT count(*) FROM h WHERE a = 'x' AND rowid > 37"#,
+            r#"2"#,
+        ),
+        (
+            r#"SELECT r.rowid, (SELECT count(*) FROM m WHERE m.room = r.room AND m.id > r.seen) FROM r ORDER BY 1"#,
+            r#"1,4; 2,7; 3,2; 4,0; 5,0; 6,0; 7,0"#,
+        ),
+        (
+            r#"SELECT r.rowid, (SELECT id FROM m WHERE m.room = r.room AND m.id < r.seen ORDER BY id DESC LIMIT 1) FROM r ORDER BY 1"#,
+            r#"1,49; 2,38; 3,54; 4,NULL; 5,59; 6,NULL; 7,58"#,
+        ),
+        (
+            r#"SELECT r.rowid, (SELECT max(id) FROM m WHERE m.room = r.room AND m.id < r.seen) FROM r ORDER BY 1"#,
+            r#"1,49; 2,38; 3,54; 4,NULL; 5,59; 6,NULL; 7,58"#,
+        ),
+        (
+            r#"SELECT r.rowid FROM r WHERE EXISTS (SELECT 1 FROM m WHERE m.room = r.room AND m.id > r.seen) ORDER BY 1"#,
+            r#"1; 2; 3"#,
+        ),
+        (
+            r#"SELECT r.rowid, m.id FROM r JOIN m ON m.room = r.room AND m.id > r.seen ORDER BY 1, 2"#,
+            r#"1,52; 1,55; 1,58; 1,9223372036854775807; 2,41; 2,44; 2,47; 2,50; 2,53; 2,56; 2,59; 3,57; 3,60"#,
+        ),
+        (
+            r#"SELECT r.rowid, m.id FROM r LEFT JOIN m ON m.room = r.room AND m.id > r.seen ORDER BY 1, 2"#,
+            r#"1,52; 1,55; 1,58; 1,9223372036854775807; 2,41; 2,44; 2,47; 2,50; 2,53; 2,56; 2,59; 3,57; 3,60; 4,NULL; 5,NULL; 6,NULL; 7,NULL"#,
+        ),
+        (
+            r#"SELECT id FROM m WHERE (room = 1 AND id > 55) OR (room = 2 AND id < 6 AND id > 0) ORDER BY id"#,
+            r#"2; 5; 58; 9223372036854775807"#,
+        ),
+        (
+            r#"DELETE FROM m WHERE room = 1 AND id > 50 AND id < 100"#,
+            r#""#,
+        ),
+        (
+            r#"UPDATE m SET n = n + 1000 WHERE room = 2 AND id <= 8"#,
+            r#""#,
+        ),
+        (
+            r#"SELECT id, n FROM m WHERE id > 45 OR n > 900 ORDER BY id"#,
+            r#"46,92; 47,94; 48,96; 49,98; 50,100; 51,102; 52,104; 53,106; 54,108; 55,110; 56,112; 57,114; 58,116; 59,118; 60,120; 9223372036854775807,NULL"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
 /// Steps charged by `sql` on a database of 2,000 users and 6,000 posts.
 fn steps_for(sql: &str) -> u64 {
     let meter = Arc::new(BudgetMeter::new(ResourceLimits::default()));
@@ -5147,5 +5370,38 @@ fn joins_look_up_rows_by_their_keys() {
         assert_eq!(rows[0][0].as_i64(), Some(expected), "{sql}");
         let steps = meter.usage().steps - before;
         assert!(steps < limit, "{steps} steps for {sql}");
+    }
+}
+
+/// `room = ? AND id > ?` reads the new rows of the room, not all of them.
+#[test]
+fn rowid_ranges_narrow_index_lookups() {
+    let meter = Arc::new(BudgetMeter::new(ResourceLimits::default()));
+    let mut conn = SqliteConnection::open_in_memory(ConnectionOptions {
+        meter: Some(meter.clone()),
+        ..ConnectionOptions::default()
+    })
+    .unwrap();
+    for sql in [
+        "CREATE TABLE m(id INTEGER PRIMARY KEY, room INT, body TEXT)",
+        "CREATE INDEX m_room ON m(room)",
+        "CREATE TABLE r(id INTEGER PRIMARY KEY, seen INT)",
+        "INSERT INTO m WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 6000) \
+         SELECT i, i % 2, 'text' FROM n",
+        "INSERT INTO r VALUES (0, 5990), (1, 5980)",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    for (sql, expected) in [
+        ("SELECT count(*) FROM m WHERE room = 1 AND id > 5980", 10),
+        ("SELECT count(body) FROM m WHERE room = 1 AND id > 5980", 10),
+        ("SELECT sum(id > 0) FROM (SELECT id FROM m WHERE room = 1 AND id < 3000 ORDER BY id DESC LIMIT 7)", 7),
+        ("SELECT sum((SELECT count(*) FROM m WHERE m.room = r.id AND m.id > r.seen)) FROM r", 15),
+    ] {
+        let before = meter.usage().steps;
+        let rows = conn.execute(sql).unwrap().rows;
+        assert_eq!(rows[0][0].as_i64(), Some(expected), "{sql}");
+        let steps = meter.usage().steps - before;
+        assert!(steps < 600, "{steps} steps for {sql}");
     }
 }
