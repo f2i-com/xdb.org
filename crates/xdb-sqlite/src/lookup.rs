@@ -471,6 +471,7 @@ impl PreparedLookup for RowidLookup {
                 &self.cids,
                 Some(low),
                 Some(high),
+                &[],
                 meter,
                 map_sqlite_err,
                 SqlError::ResourceLimit,

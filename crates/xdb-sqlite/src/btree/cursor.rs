@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use xdb_core::Meter;
+use xdb_core::{Meter, TextEncoding};
 
 use super::pager::Pager;
 use super::record_view::RecordView;
@@ -51,6 +51,8 @@ struct CursorCore {
     /// The [`Pager::version`] that `pages` and `record` are from.
     version: u32,
     pages: Vec<Arc<BtreePage>>,
+    /// The interior page below the root where the cursor was last. The next entry is often there.
+    inner: Option<Arc<BtreePage>>,
     idx: [usize; BTREE_MAX_DEPTH],
     valid: bool,
     cell: CellInfo,
@@ -77,6 +79,7 @@ impl CursorCore {
             root_page,
             is_table,
             pages: Vec::with_capacity(BTREE_MAX_DEPTH),
+            inner: None,
             idx: [0; BTREE_MAX_DEPTH],
             valid: false,
             cell: CellInfo::default(),
@@ -198,12 +201,26 @@ impl CursorCore {
         self.moved();
         self.moves = 0;
         self.dir = 0;
-        self.pages.clear();
         let version = self.pager.version();
         if self.version != version {
             self.version = version;
             self.record = None;
+            self.inner = None;
+            self.pages.clear();
         }
+        let below = self.pages.get(1).filter(|page| !page.is_leaf);
+        if let Some(page) = below.filter(|_| self.pages[0].n_cell > 0) {
+            if self.inner.as_ref().is_none_or(|inner| inner.pgno != page.pgno) {
+                self.inner = Some(page.clone());
+            }
+            self.pages.truncate(1);
+            // It costs what it would cost in the cache of the pager.
+            self.charge_steps(1)?;
+            self.idx[0] = 0;
+            self.valid = true;
+            return Ok(true);
+        }
+        self.pages.clear();
         if self.root_page == 1 && self.pager.page_count() == 0 {
             self.valid = false;
             return Ok(false);
@@ -262,6 +279,15 @@ impl CursorCore {
                 "b-tree {}: a walk entered more pages than the database holds (cycle or shared subtree)",
                 self.root_page
             )));
+        }
+        if self.pages.len() == 1 {
+            if let Some(inner) = self.inner.take_if(|inner| inner.pgno == pgno) {
+                self.charge_steps(1)?;
+                self.moved();
+                self.pages.push(inner);
+                self.idx[1] = 0;
+                return Ok(());
+            }
         }
         let child = self.pager.get_btree_page(pgno, "b-tree child")?;
         if child.n_cell < 1 || child.is_table != self.is_table {
@@ -501,6 +527,10 @@ impl TableCursor {
         Ok(Self {
             core: CursorCore::new(pager, root_page, true)?,
         })
+    }
+
+    pub(crate) fn text_encoding(&self) -> TextEncoding {
+        self.core.pager.db().text_encoding
     }
 
     #[inline]

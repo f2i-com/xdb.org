@@ -350,6 +350,40 @@ impl BtreePage {
     /// Rowid of cell `i` of a table page (`sqlite3BtreeTableMoveto:5922`).
     #[inline]
     pub fn rowid_at(&self, i: usize) -> SqliteResult<i64> {
+        self.short_rowid_at(i).map_or_else(|| self.any_rowid_at(i), Ok)
+    }
+
+    /// [`Self::rowid_at`] for rowids of up to four bytes well inside the page.
+    #[inline]
+    fn short_rowid_at(&self, i: usize) -> Option<i64> {
+        let page: &[u8] = &self.data[..self.usable_size];
+        let cell = self.cell_offset(i);
+        let mut b: &[u8; 7] = page.get(cell..)?.first_chunk()?;
+        if self.is_leaf {
+            // The size of the payload is passed over.
+            let size = match b {
+                [0..0x80, ..] => 1,
+                [_, 0..0x80, ..] => 2,
+                [_, _, 0..0x80, ..] => 3,
+                _ => return None,
+            };
+            b = page.get(cell + size..)?.first_chunk()?;
+        } else {
+            b = page.get(cell + 4..)?.first_chunk()?;
+        }
+        let bits = |b: u8| i64::from(b & 0x7f);
+        match *b {
+            [x @ 0..0x80, ..] => Some(i64::from(x)),
+            [x, y @ 0..0x80, ..] => Some(bits(x) << 7 | i64::from(y)),
+            [x, y, z @ 0..0x80, ..] => Some(bits(x) << 14 | bits(y) << 7 | i64::from(z)),
+            [x, y, z, w @ 0..0x80, ..] => {
+                Some(bits(x) << 21 | bits(y) << 14 | bits(z) << 7 | i64::from(w))
+            }
+            _ => None,
+        }
+    }
+
+    fn any_rowid_at(&self, i: usize) -> SqliteResult<i64> {
         let data = &self.data;
         let end = self.usable_size;
         let mut p = if self.is_leaf {
@@ -382,14 +416,18 @@ impl BtreePage {
         Ok(val)
     }
 
-    /// Binary search for `rowid` among the cells of a table page, which has at least one.
-    /// Adds the number of cells looked at to `looks`.
+    /// Search for `rowid` among the cells of a table page, which has at least one. Adds the number
+    /// of cells that a binary search looks at to `looks`.
     pub(crate) fn search_rowid(&self, rowid: i64, looks: &mut u64) -> SqliteResult<RowidPlace> {
+        let (not_before, is_there) = self.first_not_before(rowid)?;
         let (mut from, mut to) = (0usize, self.n_cell);
         loop {
             let cell = (from + to - 1) / 2;
             *looks += 1;
-            let order = self.rowid_at(cell)?.cmp(&rowid);
+            let order = match cell.cmp(&not_before) {
+                Ordering::Equal if !is_there => Ordering::Greater,
+                order => order,
+            };
             match order {
                 Ordering::Less => from = cell + 1,
                 Ordering::Equal => from = cell,
@@ -399,10 +437,44 @@ impl BtreePage {
                 return Ok(RowidPlace {
                     cell,
                     order,
-                    not_before: from,
+                    not_before,
                 });
             }
         }
+    }
+
+    /// The first cell whose rowid is not less than `rowid`, and whether it is the same.
+    fn first_not_before(&self, rowid: i64) -> SqliteResult<(usize, bool)> {
+        let last = self.n_cell - 1;
+        let (mut low, mut high) = (self.rowid_at(0)?, self.rowid_at(last)?);
+        if rowid <= low {
+            return Ok((0, rowid == low));
+        }
+        if rowid >= high {
+            return Ok((last + usize::from(rowid > high), rowid == high));
+        }
+        // Cell `before` has the rowid `low` and `after` has `high`.
+        let (mut before, mut after) = (0, last);
+        // Rowids are mostly spaced evenly, so that a few guesses get there.
+        let mut guesses = 4;
+        while after - before > 1 {
+            let cell = if guesses > 0 {
+                guesses -= 1;
+                let part = rowid.wrapping_sub(low) as u64 as f64;
+                let all = high.wrapping_sub(low) as u64 as f64;
+                let guess = before + (part / all * (after - before) as f64) as usize;
+                guess.clamp(before + 1, after - 1)
+            } else {
+                (before + after) / 2
+            };
+            let found = self.rowid_at(cell)?;
+            match found.cmp(&rowid) {
+                Ordering::Less => (before, low) = (cell, found),
+                Ordering::Equal => return Ok((cell, true)),
+                Ordering::Greater => (after, high) = (cell, found),
+            }
+        }
+        Ok((after, false))
     }
 
     #[cold]

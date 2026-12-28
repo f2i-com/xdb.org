@@ -8,9 +8,9 @@ use std::rc::Rc;
 use xdb_core::value::{
     apply_affinity, apply_comparison_affinity, compare_op, comparison_affinity,
     comparison_collation_name, in_affinity, integer_literal_value, mem_compare,
-    real_literal_value, Collation, CompareOp, OperandCollation,
+    real_literal_value, BuiltinCollation, Collation, CompareOp, OperandCollation,
 };
-use xdb_core::{Affinity, SqlValue};
+use xdb_core::{Affinity, SqlValue, TextEncoding};
 use xdb_parser::{
     expr_children, BinaryOp, ColumnRef, Expr, LikeOperator, NumberLiteral, SelectStmt, UnaryOp,
 };
@@ -20,6 +20,7 @@ use super::{
     InLookupIndex, RowExpr, ScopeColumn, SortedInLookup,
 };
 use crate::catalog::QueryOptions;
+use crate::column_tests::{ColumnCheck, ColumnTest};
 use crate::errors::{SqlError, SqlResult};
 use crate::functions::{
     LikePattern, GLOB_INFO, LIKE_CASE_SENSITIVE_INFO, LIKE_INFO,
@@ -128,6 +129,19 @@ struct ColComparison<'env> {
 }
 
 impl ColComparison<'_> {
+    /// Is UTF-8 text compared byte by byte?
+    fn is_binary(&self) -> bool {
+        self.coll.is_none_or(|collation| {
+            matches!(
+                collation,
+                Collation::Builtin {
+                    kind: BuiltinCollation::Binary,
+                    encoding: TextEncoding::Utf8,
+                }
+            )
+        })
+    }
+
     /// Convert a constant as far as that does not depend on the other operand.
     fn prepare(&self, constant: SqlValue) -> SqlValue {
         apply_comparison_affinity(SqlValue::Null, constant, Some(self.aff)).1
@@ -484,6 +498,17 @@ impl<'ast, 'env> CompiledRowPred<'ast, 'env> {
         self.0.eval_row(values, outer, env)
     }
 
+    /// The part of the condition that comes first and that storage can check, for a table with
+    /// `width` columns.
+    pub(crate) fn column_tests(&self, width: usize) -> Vec<ColumnTest> {
+        let parts = match &self.0 {
+            CompiledRowPredKind::And(parts) => parts.as_slice(),
+            whole => std::slice::from_ref(whole),
+        };
+        let tests = parts.iter().map_while(CompiledRowPredKind::column_test);
+        tests.take_while(|test| test.column < width).collect()
+    }
+
     /// Compiling did not check all names in the condition; the caller has to.
     #[inline]
     pub(crate) fn needs_validation(&self) -> bool {
@@ -595,6 +620,38 @@ impl<'ast, 'env> CompiledRowPredKind<'ast, 'env> {
             },
             K::ColInSelect { .. } => return None,
         })
+    }
+
+    /// This condition as one that storage can check, for one step like [`Self::eval_row`].
+    fn column_test(&self) -> Option<ColumnTest> {
+        let is_null_safe = |op: CompareOp| matches!(op, CompareOp::Is | CompareOp::IsNot);
+        let (column, check) = match self {
+            Self::ColCmpInt {
+                col, aff, op, rhs, ..
+            } if *aff != Affinity::Text && !is_null_safe(*op) => {
+                (*col, ColumnCheck::Integer(*op, *rhs))
+            }
+            Self::ColBetweenInt {
+                col,
+                aff,
+                not: false,
+                low,
+                high,
+                ..
+            } if *aff != Affinity::Text => (*col, ColumnCheck::Between(*low, *high)),
+            Self::ColCmp {
+                by,
+                op,
+                rhs: SqlValue::Text(rhs),
+                ..
+            } if by.aff < Affinity::Numeric && !is_null_safe(*op) && by.is_binary() => {
+                (by.col, ColumnCheck::Text(*op, rhs.to_vec()))
+            }
+            Self::ColIsNull { col, not: false } => (*col, ColumnCheck::Null),
+            Self::ColIsNull { col, not: true } => (*col, ColumnCheck::NotNull),
+            _ => return None,
+        };
+        Some(ColumnTest { column, check })
     }
 
     #[inline]

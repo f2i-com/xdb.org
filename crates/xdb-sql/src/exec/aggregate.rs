@@ -494,10 +494,13 @@ impl QueryExec<'_> {
     ) -> SqlResult<()> {
         let ft = source.ft;
         let hint = self.hint_for(core, source, outer_scopes, env);
-        self.catalog.visit_table(
+        let width = source.tmeta.columns.len();
+        let tests = compiled.as_ref().map(|pred| pred.column_tests(width));
+        self.catalog.visit_table_where(
             ft.schema.as_ref().map(|n| n.name.as_str()),
             &ft.name.name,
             &hint,
+            &tests.unwrap_or_default(),
             source.needed.as_deref(),
             self.options.meter.as_deref(),
             &mut *self.accept_where(core, source, &mut compiled, outer_scopes, env, visit),

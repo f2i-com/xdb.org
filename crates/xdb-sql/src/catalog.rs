@@ -8,6 +8,7 @@ use xdb_core::value::CollationRegistry;
 use xdb_core::{Affinity, Meter, SqlValue};
 use xdb_parser::Dialect;
 
+use crate::column_tests::ColumnTest;
 use crate::errors::{SqlError, SqlResult};
 use crate::functions::{current_julian_ms, FunctionLimits, FunctionRegistry, TableValuedResult};
 
@@ -268,6 +269,22 @@ pub trait SqlCatalog {
             }
         }
         Ok(())
+    }
+
+    /// Like [`Self::visit_table`], but rows that fail one of `tests` may be left out. That costs a
+    /// step for the row and one for each test up to the one that fails.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn visit_table_where(
+        &self,
+        schema: Option<&str>,
+        name: &str,
+        hint: &TableScanHint,
+        _tests: &[ColumnTest],
+        needed_columns: Option<&[usize]>,
+        meter: Option<&dyn Meter>,
+        visit: &mut dyn FnMut(Option<i64>, &[SqlValue]) -> SqlResult<bool>,
+    ) -> SqlResult<()> {
+        self.visit_table(schema, name, hint, needed_columns, meter, visit)
     }
 
     /// Get ready for many lookups that differ only in the values of `hint`. `None` if there is

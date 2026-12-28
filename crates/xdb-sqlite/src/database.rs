@@ -13,6 +13,7 @@ use std::sync::Arc;
 use xdb_core::value::collation::CollationRegistry;
 use xdb_core::value::apply_affinity;
 use xdb_core::{Affinity, Meter, SqlValue, TextEncoding, Vfs};
+use xdb_sql::column_tests::{ColumnCheck, ColumnTest};
 
 use crate::access::{key_info_for_index, KeyInfo};
 use crate::btree::{
@@ -800,6 +801,15 @@ enum RowCursorInner {
     WithoutRowid(Box<IndexCursor>),
 }
 
+/// A [`ColumnTest`] on a field of the records of a table.
+struct FieldTest<'t> {
+    /// `None` for the rowid.
+    field: Option<usize>,
+    check: &'t ColumnCheck,
+    /// Is text in the database UTF-8?
+    is_utf8: bool,
+}
+
 /// Forward cursor over a table's logical rows.
 #[derive(Debug)]
 pub struct RowCursor {
@@ -1097,6 +1107,18 @@ impl RowCursor {
             }
             return Some(0);
         }
+        let fields = Self::find_fields(plan, slots, payload)?;
+        Some(Self::decode_fields(plan, slots, fields, rid, payload, enc, buf, cids))
+    }
+
+    /// Where the fields of a record are, up to the last one that `plan` needs, and how many there
+    /// are of these. `None` if the record has to be read through a [`RecordView`].
+    #[inline(always)]
+    fn find_fields(
+        plan: &ScanPlan,
+        slots: &mut [(u32, u32, u32); 32],
+        payload: &[u8],
+    ) -> Option<usize> {
         let max_f = plan.max_field;
         if max_f >= MAX_FAST_FIELDS || payload.is_empty() || payload.len() > u32::MAX as usize {
             return None;
@@ -1136,6 +1158,59 @@ impl RowCursor {
         if hpos == hdr_len && boff != payload.len() {
             return None;
         }
+        Some(col)
+    }
+
+    /// Which of `tests` is the first one that a record surely fails, given the first `fields`
+    /// fields in `slots`?
+    #[inline(always)]
+    fn failed_test(
+        tests: &[FieldTest<'_>],
+        slots: &[(u32, u32, u32); 32],
+        fields: usize,
+        rid: i64,
+        payload: &[u8],
+    ) -> Option<usize> {
+        for (i, test) in tests.iter().enumerate() {
+            let passes = match test.field {
+                None => test.check.integer(rid),
+                Some(field) if field < fields => {
+                    let (st, start, end) = slots[field & 31];
+                    let start = start as usize;
+                    match st {
+                        0 => Some(test.check.null()),
+                        1..=6 | 8 | 9 => decode_int_serial_inline(payload, st, start)
+                            .and_then(|value| test.check.integer(value)),
+                        13.. if st % 2 == 1 && test.is_utf8 => {
+                            test.check.text(&payload[start..end as usize])
+                        }
+                        _ => None,
+                    }
+                }
+                Some(_) => None,
+            };
+            match passes {
+                Some(true) => {}
+                Some(false) => return Some(i),
+                None => return None,
+            }
+        }
+        None
+    }
+
+    /// Put the values of the fields in `slots` into `buf`, and those that come from elsewhere.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn decode_fields(
+        plan: &ScanPlan,
+        slots: &[(u32, u32, u32); 32],
+        col: usize,
+        rid: i64,
+        payload: &[u8],
+        enc: TextEncoding,
+        buf: &mut [SqlValue],
+        cids: &[usize],
+    ) -> u64 {
         let mut steps = 0;
         for (j, &cid) in cids.iter().enumerate() {
             if plan.src[j] == ValueSrc::Rowid {
@@ -1163,7 +1238,28 @@ impl RowCursor {
                 }
             }
         }
-        Some(steps)
+        steps
+    }
+
+    /// `tests` for the fields of the records; none if there are other columns.
+    fn field_tests<'t>(&self, tests: &'t [ColumnTest], cids: &[usize]) -> Vec<FieldTest<'t>> {
+        let RowCursorInner::Rowid(tc) = &self.cur else {
+            return Vec::new();
+        };
+        if !self.plan.any_field {
+            return Vec::new();
+        }
+        let is_utf8 = tc.text_encoding() == TextEncoding::Utf8;
+        let field_test = |test: &'t ColumnTest| {
+            let at = cids.iter().position(|&cid| cid == test.column)?;
+            let field = (self.plan.src[at] != ValueSrc::Rowid).then_some(self.plan.field[at]);
+            Some(FieldTest {
+                field,
+                check: &test.check,
+                is_utf8,
+            })
+        };
+        tests.iter().map_while(field_test).collect()
     }
 
     /// Decode projected values into an existing `buf` slice at positions `cids` AND return
@@ -1294,6 +1390,7 @@ impl RowCursor {
         cids: &[usize],
         lo: Option<i64>,
         hi: Option<i64>,
+        tests: &[ColumnTest],
         meter: Option<&dyn Meter>,
         map_err: fn(SqliteError) -> E,
         map_limit: fn(xdb_core::ResourceLimitError) -> E,
@@ -1308,6 +1405,9 @@ impl RowCursor {
             return Ok(());
         }
 
+        let tests = self.field_tests(tests, cids);
+        // The steps for the values of a row that has all of them.
+        let steps_for_values = self.plan.src.iter().filter(|src| **src != ValueSrc::Rowid).count();
         if let RowCursorInner::Rowid(ref mut tc) = self.cur {
             let mut batch_ready = tc.current_leaf_batch();
             // `row` steps are for the query's meter and `storage` steps for that of the pages,
@@ -1347,6 +1447,8 @@ impl RowCursor {
                         ))));
                     }
                     let max_leaf = limits.max_leaf;
+                    // The steps for rows that were left out.
+                    let (mut out_rows, mut out_storage) = (0u64, 0u64);
                     for ci in start_ci..n_cell {
                         // The step from the row before; the cursor charges the one to a new page.
                         let moved = u64::from(ci > start_ci);
@@ -1406,7 +1508,7 @@ impl RowCursor {
                         }
                         if let Some(h) = hi {
                             if rid > h {
-                                return charge(1, moved);
+                                return charge(out_rows + 1, out_storage + moved);
                             }
                         }
                         if cids.is_empty() {
@@ -1416,7 +1518,9 @@ impl RowCursor {
                             }
                             continue;
                         }
-                        let inline_decoded = if psize_u32 <= max_leaf {
+                        let inline_decoded = if psize_u32 > max_leaf {
+                            None
+                        } else if tests.is_empty() {
                             Self::decode_local_payload_into_sparse(
                                 &self.plan,
                                 &mut self.fast_slots,
@@ -1427,9 +1531,31 @@ impl RowCursor {
                                 cids,
                             )
                         } else {
-                            None
+                            let (plan, slots) = (&self.plan, &mut self.fast_slots);
+                            let payload = &data[local_start..cell_end];
+                            match Self::find_fields(plan, slots, payload) {
+                                Some(fields) => {
+                                    if fields > plan.max_field {
+                                        let failed =
+                                            Self::failed_test(&tests, slots, fields, rid, payload);
+                                        if let Some(i) = failed {
+                                            out_rows += 3 + i as u64;
+                                            out_storage += moved + steps_for_values as u64;
+                                            continue;
+                                        }
+                                    }
+                                    Some(Self::decode_fields(
+                                        plan, slots, fields, rid, payload, enc, buf, cids,
+                                    ))
+                                }
+                                None => None,
+                            }
                         };
-                        charge(1, moved + inline_decoded.unwrap_or(0))?;
+                        charge(
+                            out_rows + 1,
+                            out_storage + moved + inline_decoded.unwrap_or(0),
+                        )?;
+                        (out_rows, out_storage) = (0, 0);
                         let mut emitted_rid = Some(rid);
                         if inline_decoded.is_none() {
                             tc.set_leaf_cell_index(ci);
@@ -1446,6 +1572,9 @@ impl RowCursor {
                         }
                     }
                     drop(page);
+                    if out_rows > 0 {
+                        charge(out_rows, out_storage)?;
+                    }
                     if !tc.advance_to_next_leaf().map_err(map_err)? {
                         self.valid = false;
                         return Ok(());

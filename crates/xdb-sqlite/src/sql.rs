@@ -22,6 +22,7 @@ use xdb_core::value::{
 };
 use xdb_core::{Affinity, Meter, SqlValue};
 use xdb_parser::{expr_children, Expr, IndexOrigin, SelectStmt};
+use xdb_sql::column_tests::ColumnTest;
 use xdb_sql::{
     eval_generated_expr, execute_query, execute_select_stmt, Bound, ColumnMeta, IndexMeta,
     IndexedValue, PreparedLookup, QueryOptions, QueryParams, QueryResult, RowOrder, ScannedRow, ScopeColumn,
@@ -266,6 +267,7 @@ impl<'a> SqliteSqlCatalog<'a> {
         &self,
         reader: &TableReader,
         hint: &TableScanHint,
+        tests: &[ColumnTest],
         needed_columns: Option<&[usize]>,
         meter: Option<&dyn Meter>,
         visit: &mut dyn FnMut(Option<i64>, &[SqlValue]) -> SqlResult<bool>,
@@ -292,6 +294,7 @@ impl<'a> SqliteSqlCatalog<'a> {
                     &stored_cids,
                     None,
                     None,
+                    tests,
                     meter,
                     map_sqlite_err,
                     SqlError::ResourceLimit,
@@ -321,6 +324,7 @@ impl<'a> SqliteSqlCatalog<'a> {
                     &stored_cids,
                     (lo != i64::MIN).then_some(lo),
                     (hi != i64::MAX).then_some(hi),
+                    tests,
                     meter,
                     map_sqlite_err,
                     SqlError::ResourceLimit,
@@ -551,6 +555,7 @@ impl<'a> SqliteSqlCatalog<'a> {
             cids,
             low,
             high,
+            &[],
             meter,
             map_sqlite_err,
             SqlError::ResourceLimit,
@@ -2564,6 +2569,19 @@ impl SqlCatalog for SqliteSqlCatalog<'_> {
         meter: Option<&dyn Meter>,
         visit: &mut dyn FnMut(Option<i64>, &[SqlValue]) -> SqlResult<bool>,
     ) -> SqlResult<()> {
+        self.visit_table_where(schema, name, hint, &[], needed_columns, meter, visit)
+    }
+
+    fn visit_table_where(
+        &self,
+        schema: Option<&str>,
+        name: &str,
+        hint: &TableScanHint,
+        tests: &[ColumnTest],
+        needed_columns: Option<&[usize]>,
+        meter: Option<&dyn Meter>,
+        visit: &mut dyn FnMut(Option<i64>, &[SqlValue]) -> SqlResult<bool>,
+    ) -> SqlResult<()> {
         if !Self::check_schema(schema) {
             return Err(SqlError::runtime(format!(
                 "no such table: {}.{name}",
@@ -2571,7 +2589,7 @@ impl SqlCatalog for SqliteSqlCatalog<'_> {
             )));
         }
         let reader = self.db.table(name).map_err(map_sqlite_err)?;
-        self.visit_with_virtuals(&reader, hint, needed_columns, meter, visit)
+        self.visit_with_virtuals(&reader, hint, tests, needed_columns, meter, visit)
     }
 
     fn prepare_lookup(

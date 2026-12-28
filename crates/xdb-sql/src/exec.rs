@@ -1928,10 +1928,12 @@ impl<'a> QueryExec<'a> {
         };
         let mut count = counted.map_or(0, |n| i64::try_from(n).unwrap_or(i64::MAX));
         if counted.is_none() {
-            self.catalog.visit_table(
+            let tests = pred.column_tests(tmeta.columns.len());
+            self.catalog.visit_table_where(
                 schema,
                 &ft.name.name,
                 &hint,
+                &tests,
                 needed_indices.as_deref(),
                 meter,
                 &mut |_rid, vals| {
@@ -2095,10 +2097,12 @@ impl<'a> QueryExec<'a> {
         let hint = if cap == 0 { TableScanHint::Empty } else { hint };
         let mut before_offset = offset;
 
-        self.catalog.visit_table(
+        let tests = pred.as_ref().map(|pred| pred.column_tests(tmeta.columns.len()));
+        self.catalog.visit_table_where(
             schema,
             &ft.name.name,
             &hint,
+            &tests.unwrap_or_default(),
             needed_indices.as_deref(),
             self.options.meter.as_deref(),
             &mut |_rid, vals| {
@@ -3561,6 +3565,7 @@ impl<'a> QueryExec<'a> {
             && instead_of.is_none();
         let before_offset = std::cell::Cell::new(if untested { 0 } else { offset });
 
+        let tests = compiled.as_ref().map(|pred| pred.column_tests(tmeta.columns.len()));
         let mut with_rowid: Vec<SqlValue> = Vec::new();
         // The row as a row of `rel`, if `WHERE` accepts it.
         let mut accept = |rowid: Option<i64>, vals: &[SqlValue]| -> SqlResult<Option<Vec<SqlValue>>> {
@@ -3635,10 +3640,11 @@ impl<'a> QueryExec<'a> {
             before_offset.set(offset);
             left_out = offset;
             let cap = row_cap.unwrap_or(usize::MAX) - offset;
-            self.catalog.visit_table(
+            self.catalog.visit_table_where(
                 schema,
                 name,
                 &hint,
+                &tests.unwrap_or_default(),
                 needed.as_deref(),
                 meter,
                 &mut |rowid, vals| {

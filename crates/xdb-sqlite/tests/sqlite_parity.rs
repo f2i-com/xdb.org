@@ -12762,3 +12762,139 @@ fn aggregates_in_subqueries_belong_to_the_query_of_their_columns() {
     ];
     check(&setup, &cases, None);
 }
+
+/// Rows that fail a simple condition are left out before their values are read.
+#[test]
+fn simple_conditions_on_any_values_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b TEXT, c REAL, d)"#,
+        r#"INSERT INTO t VALUES(1, 5, 'x', 2.0, 'five'), (2, 'five', '10', 2.5, 5), (3, NULL, 'é', NULL, x'35'), (4, 5.5, NULL, -3, 5.0), (5, 70000, 'X', 1e300, NULL), (6, -5000000000, 'xy', 0, -1), (7, 9007199254740993, '', 7, 'x'), (8, 0, 9, 'word', 9)"#,
+        r#"ALTER TABLE t ADD COLUMN e INT DEFAULT 4"#,
+        r#"ALTER TABLE t ADD COLUMN f TEXT"#,
+        r#"INSERT INTO t VALUES(9, 1, 'x', 1, 1, 6, 'f')"#,
+    ];
+    let cases = [
+        (r#"SELECT id FROM t WHERE a = 5"#, r#"1"#),
+        (r#"SELECT id FROM t WHERE a <> 5"#, r#"2; 4; 5; 6; 7; 8; 9"#),
+        (r#"SELECT id FROM t WHERE a < 5"#, r#"6; 8; 9"#),
+        (r#"SELECT id FROM t WHERE a >= 5"#, r#"1; 2; 4; 5; 7"#),
+        (r#"SELECT id FROM t WHERE a = 9007199254740993"#, r#"7"#),
+        (
+            r#"SELECT id FROM t WHERE a > -5000000001 AND a < 70001"#,
+            r#"1; 4; 5; 6; 8; 9"#,
+        ),
+        (
+            r#"SELECT id FROM t WHERE a BETWEEN 0 AND 70000"#,
+            r#"1; 4; 5; 8; 9"#,
+        ),
+        (
+            r#"SELECT id FROM t WHERE a NOT BETWEEN 0 AND 70000"#,
+            r#"2; 6; 7"#,
+        ),
+        (r#"SELECT id FROM t WHERE a = '5'"#, r#"1"#),
+        (r#"SELECT id FROM t WHERE a IS NULL"#, r#"3"#),
+        (
+            r#"SELECT id FROM t WHERE a IS NOT NULL"#,
+            r#"1; 2; 4; 5; 6; 7; 8; 9"#,
+        ),
+        (r#"SELECT id FROM t WHERE a IS 5"#, r#"1"#),
+        (
+            r#"SELECT id FROM t WHERE a IS NOT 5"#,
+            r#"2; 3; 4; 5; 6; 7; 8; 9"#,
+        ),
+        (r#"SELECT id FROM t WHERE b = 'x'"#, r#"1; 9"#),
+        (r#"SELECT id FROM t WHERE b > 'x'"#, r#"3; 6"#),
+        (
+            r#"SELECT id FROM t WHERE b <= 'x' AND b <> ''"#,
+            r#"1; 2; 5; 8; 9"#,
+        ),
+        (r#"SELECT id FROM t WHERE b = 10"#, r#"2"#),
+        (
+            r#"SELECT id FROM t WHERE b = 'X' COLLATE NOCASE"#,
+            r#"1; 5; 9"#,
+        ),
+        (
+            r#"SELECT id FROM t WHERE b < x'00'"#,
+            r#"1; 2; 3; 5; 6; 7; 8; 9"#,
+        ),
+        (
+            r#"SELECT id FROM t WHERE b IS NOT NULL AND b >= 'y'"#,
+            r#"3"#,
+        ),
+        (r#"SELECT id FROM t WHERE c = 2"#, r#"1"#),
+        (r#"SELECT id FROM t WHERE c > 2"#, r#"2; 5; 7; 8"#),
+        (r#"SELECT id FROM t WHERE c < 0 AND c > -4"#, r#"4"#),
+        (
+            r#"SELECT id FROM t WHERE c BETWEEN 1 AND 7"#,
+            r#"1; 2; 7; 9"#,
+        ),
+        (r#"SELECT id FROM t WHERE c = 'word'"#, r#"8"#),
+        (r#"SELECT id FROM t WHERE d = 5"#, r#"2; 4"#),
+        (r#"SELECT id FROM t WHERE d = '5'"#, r#""#),
+        (r#"SELECT id FROM t WHERE d = 'x'"#, r#"7"#),
+        (r#"SELECT id FROM t WHERE d > 5"#, r#"1; 3; 7; 8"#),
+        (r#"SELECT id FROM t WHERE d IS NULL"#, r#"5"#),
+        (
+            r#"SELECT id FROM t WHERE e = 4"#,
+            r#"1; 2; 3; 4; 5; 6; 7; 8"#,
+        ),
+        (r#"SELECT id FROM t WHERE e > 4"#, r#"9"#),
+        (
+            r#"SELECT id FROM t WHERE e IS NOT NULL"#,
+            r#"1; 2; 3; 4; 5; 6; 7; 8; 9"#,
+        ),
+        (
+            r#"SELECT id FROM t WHERE f IS NULL"#,
+            r#"1; 2; 3; 4; 5; 6; 7; 8"#,
+        ),
+        (r#"SELECT id FROM t WHERE f = 'f'"#, r#"9"#),
+        (
+            r#"SELECT id FROM t WHERE id > 3 AND a > 0"#,
+            r#"4; 5; 7; 9"#,
+        ),
+        (r#"SELECT id FROM t WHERE id = 5 OR a = 5"#, r#"1; 5"#),
+        (
+            r#"SELECT id FROM t WHERE id BETWEEN 2 AND 6 AND d IS NOT NULL"#,
+            r#"2; 3; 4; 6"#,
+        ),
+        (
+            r#"SELECT id FROM t WHERE a > 0 AND id < 8 AND b = 'x'"#,
+            r#"1"#,
+        ),
+        (
+            r#"SELECT id FROM t WHERE id <> 4 AND length(b) = 1 AND a = 5"#,
+            r#"1"#,
+        ),
+        (r#"SELECT count(*), sum(e) FROM t WHERE a = 5"#, r#"1,4"#),
+        (r#"SELECT count(*), sum(e) FROM t WHERE a <> 5"#, r#"7,30"#),
+        (r#"SELECT count(*), sum(e) FROM t WHERE a < 5"#, r#"3,14"#),
+        (r#"SELECT count(*), sum(e) FROM t WHERE a >= 5"#, r#"5,20"#),
+        (
+            r#"SELECT count(*), sum(e) FROM t WHERE a = 9007199254740993"#,
+            r#"1,4"#,
+        ),
+        (
+            r#"SELECT count(*), sum(e) FROM t WHERE a > -5000000001 AND a < 70001"#,
+            r#"6,26"#,
+        ),
+        (
+            r#"SELECT count(*), sum(e) FROM t WHERE a BETWEEN 0 AND 70000"#,
+            r#"5,22"#,
+        ),
+        (
+            r#"SELECT count(*), sum(e) FROM t WHERE a NOT BETWEEN 0 AND 70000"#,
+            r#"3,12"#,
+        ),
+        (r#"SELECT count(*), sum(e) FROM t WHERE a = '5'"#, r#"1,4"#),
+        (
+            r#"SELECT count(*), sum(e) FROM t WHERE a IS NULL"#,
+            r#"1,4"#,
+        ),
+        (
+            r#"SELECT count(*), sum(e) FROM t WHERE a IS NOT NULL"#,
+            r#"8,34"#,
+        ),
+        (r#"SELECT count(*), sum(e) FROM t WHERE a IS 5"#, r#"1,4"#),
+    ];
+    check(&setup, &cases, None);
+}
