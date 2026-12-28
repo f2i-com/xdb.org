@@ -7,6 +7,7 @@ mod effects;
 pub(crate) mod fast_scans;
 pub(crate) mod fk;
 mod keyed_rows;
+mod leaf_edits;
 mod leaf_space;
 mod messages;
 mod nesting;

@@ -471,7 +471,7 @@ pub fn encode_borrowed_record_utf8_into(
 }
 
 #[inline]
-fn int_serial_type(i: i64) -> (u64, usize) {
+pub(crate) fn int_serial_type(i: i64) -> (u64, usize) {
     if (-128..=127).contains(&i) {
         (1, 1)
     } else if (-32768..=32767).contains(&i) {

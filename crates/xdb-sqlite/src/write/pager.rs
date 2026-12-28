@@ -914,6 +914,13 @@ impl WritePager {
             .ok_or_else(|| SqliteError::corrupt(format!("missing page {pgno}")))
     }
 
+    /// The page as it is now, to be read while pages are written.
+    pub(crate) fn shared_page(&self, pgno: u32) -> SqliteResult<Arc<[u8]>> {
+        self.read_page(pgno)?;
+        let page = self.pages.get(pgno).map(Arc::clone);
+        page.ok_or_else(|| SqliteError::corrupt(format!("missing page {pgno}")))
+    }
+
     /// Obtain mutable access to page `pgno`, recording undo & dirty state automatically.
     /// Mutates strictly in place with zero 4 KiB memcpy whenever uniquely owned.
     #[inline]

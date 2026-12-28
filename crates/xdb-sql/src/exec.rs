@@ -54,12 +54,14 @@ mod probe;
 mod pushdown;
 mod sorting;
 mod table_functions;
+mod updates;
 
 use aggregate::{group_key_items, Having};
 use cte::CteMap;
 use distinct::RowDedup;
 use joins::JoinedRows;
 pub use names::{expr_that_names, unique_column_names};
+pub use updates::{columns_named, RowUpdate};
 use names::{naming_core, Found, Naming, Sources};
 use planner::expr_is_seek_const;
 use sorting::{FromNames, OrderTermPlan};

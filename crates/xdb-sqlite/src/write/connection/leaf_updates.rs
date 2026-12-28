@@ -1,0 +1,577 @@
+//! `UPDATE` of many rows of a table, one leaf page after the other.
+//!
+//! This is for statements that change columns where the rows are: no rowid, no key that has to be
+//! unique, and nothing that triggers or foreign keys look at. Only the columns that a statement
+//! needs are decoded, and the others are left as they are stored.
+
+use xdb_sql::column_tests::ColumnTest;
+use xdb_sql::{columns_named, RowUpdate, SqlCatalog, TableScanHint};
+
+use super::*;
+use crate::database::{decode_field, passes};
+use crate::ordered_scan::rowid_span;
+use crate::schema::ColumnInfo;
+use crate::write::btree::table_descend;
+use crate::write::leaf_edits::{last_rowid_for, Fields, LeafEdits, StoredRow, TableLeaf};
+
+/// The rows to look at, in ascending order.
+enum Rows {
+    /// All those with a rowid from the first to the second.
+    Between(i64, i64),
+    These(Vec<i64>),
+}
+
+/// A column with its field in the stored rows. The rowid has none.
+struct Needed<'t> {
+    cid: usize,
+    stored: Option<(usize, &'t ColumnInfo)>,
+}
+
+/// A condition on a stored field, or on the rowid.
+struct StoredTest {
+    field: Option<usize>,
+    test: ColumnTest,
+}
+
+/// What became of a row.
+enum Outcome {
+    Unchanged,
+    Changed,
+    /// It has to be read and written as a whole.
+    Whole,
+}
+
+struct LeafUpdate<'a, 'env> {
+    dml: &'a DmlTableState,
+    qopts: &'a QueryOptions,
+    env: &'a EvalEnv<'env>,
+    names: Arc<[ScopeColumn]>,
+    compiled: RowUpdate<'a, 'env>,
+    tests: Vec<StoredTest>,
+    for_condition: Vec<Needed<'a>>,
+    for_values: Vec<Needed<'a>>,
+    /// The columns that are set, in the order of the statement.
+    assigned: Vec<usize>,
+    /// Their fields, in ascending order, and where they are in `assigned`.
+    changes: Vec<(usize, usize)>,
+    /// The indexes with one of these columns.
+    indexes: Vec<usize>,
+    /// The columns of a row, followed by the names of its rowid.
+    row: Vec<SqlValue>,
+    values: Vec<SqlValue>,
+    fields: Fields,
+    edits: LeafEdits,
+    /// Steps to charge.
+    steps: u64,
+}
+
+impl SqliteConnection {
+    /// Run `stmt` page by page and return the number of rows it changed. `None`, with nothing
+    /// done, if it is not a statement for this.
+    #[inline(never)]
+    pub(super) fn update_leaves(
+        &mut self,
+        stmt: &UpdateStmt,
+        dml: &DmlTableState,
+        alias: &str,
+        params: &QueryParams,
+        qopts: &QueryOptions,
+    ) -> SqliteResult<Option<i64>> {
+        let Some(assigned) = self.columns_to_update(stmt, dml)? else {
+            return Ok(None);
+        };
+        let table = &*dml.table;
+        let mut indexes = Vec::new();
+        for (number, index) in table.indexes.iter().enumerate() {
+            if index.partial || index_needs_expr_scope(index) {
+                return Ok(None);
+            }
+            let key = &index.columns[..index.key_count];
+            if key.iter().any(|c| assigned.contains(&(c.cid as usize))) {
+                if index.unique {
+                    return Ok(None);
+                }
+                indexes.push(number);
+            }
+        }
+        let mut exprs: Vec<&Expr> = Vec::with_capacity(assigned.len());
+        for set in &stmt.set {
+            match &set.expr {
+                Expr::Vector { items, .. } if set.columns.len() > 1 => exprs.extend(items),
+                expr => exprs.push(expr),
+            }
+        }
+        if exprs.len() != assigned.len() {
+            return Ok(None);
+        }
+
+        let names = dml.names(alias);
+        let env = EvalEnv::new(qopts, params, &NoSubqueries);
+        let condition = stmt.where_clause.as_ref();
+        let compiled = RowUpdate::new(condition, &exprs, &names, &env)?;
+        if compiled.needs_validation() {
+            self.check_names(table, alias, &stmt.set, condition, None, qopts)?;
+        }
+        let rows = self.rows_to_update(dml, alias, condition, &env)?;
+        let mut update = LeafUpdate::new(dml, qopts, &env, names, compiled, assigned, indexes);
+        update.choose_columns(condition, &exprs);
+        let changed = update.run(self, rows)?;
+        self.clear_append_leaf_for(table.root_page);
+        if changed == 0 {
+            self.check_names(table, alias, &stmt.set, condition, None, qopts)?;
+        }
+        Ok(Some(changed))
+    }
+
+    /// The columns that `stmt` sets if it does nothing but change them where they are.
+    fn columns_to_update(
+        &self,
+        stmt: &UpdateStmt,
+        dml: &DmlTableState,
+    ) -> SqliteResult<Option<Vec<usize>>> {
+        let table = &*dml.table;
+        let conflict = self.active_conflict_override.or(stmt.or_conflict);
+        if table.without_rowid
+            || table.system
+            || !dml.gen_order.is_empty()
+            || !table.definition.checks.is_empty()
+            || dml.has_update_triggers
+            || self.trigger_ctx.is_some()
+            || !self.active_triggers.is_empty()
+            || self.pager.encoding() != TextEncoding::Utf8
+            || stmt.from.is_some()
+            || stmt.with.is_some()
+            || stmt.returning.is_some()
+            || !matches!(conflict, None | Some(ConflictAction::Abort))
+            || (stmt.where_clause.as_ref()).is_some_and(expr_has_subquery_or_intable)
+            || stmt
+                .set
+                .iter()
+                .any(|set| expr_has_subquery_or_intable(&set.expr))
+        {
+            return Ok(None);
+        }
+        let mut assigned = Vec::new();
+        for name in stmt.set.iter().flat_map(|set| &set.columns) {
+            let Some(cid) = table.column_named(&name.name) else {
+                return Ok(None);
+            };
+            let on_null = table.definition.columns[cid].not_null_on_error;
+            let aborts = matches!(
+                resolve_conflict(conflict, on_null),
+                ConflictAction::Abort | ConflictAction::Rollback
+            );
+            if Some(cid) == table.ipk_column
+                || table.columns[cid].storage_index.is_none()
+                || (table.columns[cid].not_null && !aborts)
+                || assigned.contains(&cid)
+            {
+                return Ok(None);
+            }
+            assigned.push(cid);
+        }
+        if self.foreign_keys && (dml.has_outgoing_fks || dml.has_incoming_fks) {
+            let mut changed = vec![false; table.columns.len()];
+            assigned.iter().for_each(|&cid| changed[cid] = true);
+            let schema = self.schema_arc()?;
+            let mut keys = table.definition.foreign_keys.iter();
+            if keys.any(|fk| effects::touches_child_key(table, fk, &changed))
+                || effects::touches_parent_key(&schema, table, &changed)
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some(assigned))
+    }
+
+    /// The rows that can satisfy `condition`.
+    fn rows_to_update(
+        &self,
+        dml: &DmlTableState,
+        alias: &str,
+        condition: Option<&Expr>,
+        env: &EvalEnv<'_>,
+    ) -> SqliteResult<Rows> {
+        let Some(condition) = condition else {
+            return Ok(Rows::Between(i64::MIN, i64::MAX));
+        };
+        if let Some(rowids) = self.rowids_by_index(dml, alias, condition, env.params)? {
+            return Ok(Rows::These(rowids));
+        }
+        let table = &dml.table.name;
+        let view = self.live_view()?;
+        let catalog = crate::sql::live_catalog_for(&view, env.options);
+        let runner = CatalogSubqueryRunner::with_ctes(&catalog, env.options, env.params, None)?;
+        Ok(match runner.scan_hint(table, alias, condition, &[], env)? {
+            TableScanHint::FullScan => Rows::Between(i64::MIN, i64::MAX),
+            TableScanHint::Empty => Rows::These(Vec::new()),
+            TableScanHint::RowidRange { low, high } => {
+                let (low, high) = rowid_span(&low, &high);
+                Rows::Between(low, high)
+            }
+            hint => {
+                let mut mem = ConnMemGuard::new(&self.pager);
+                let mut rowids = Vec::new();
+                let meter = env.options.meter.as_deref();
+                catalog.visit_table(None, table, &hint, Some(&[]), meter, &mut |rowid, _| {
+                    if rowids.len() % 1024 == 0 {
+                        mem.reserve(8 * 1024).map_err(resource_error)?;
+                    }
+                    rowids.extend(rowid);
+                    Ok(true)
+                })?;
+                Rows::These(rowids)
+            }
+        })
+    }
+}
+
+/// Leave out those of the ascending `rowids` that are less than `rowid`.
+#[inline]
+fn skip_below(rowids: &mut &[i64], rowid: i64) {
+    while let [first, rest @ ..] = *rowids {
+        if *first >= rowid {
+            break;
+        }
+        *rowids = rest;
+    }
+}
+
+fn resource_error(e: SqliteError) -> SqlError {
+    match e {
+        SqliteError::ResourceLimit(limit) => SqlError::ResourceLimit(limit),
+        other => SqlError::runtime(other.to_string()),
+    }
+}
+
+impl<'a, 'env> LeafUpdate<'a, 'env> {
+    fn new(
+        dml: &'a DmlTableState,
+        qopts: &'a QueryOptions,
+        env: &'a EvalEnv<'env>,
+        names: Arc<[ScopeColumn]>,
+        compiled: RowUpdate<'a, 'env>,
+        assigned: Vec<usize>,
+        indexes: Vec<usize>,
+    ) -> Self {
+        let field = |cid: usize| dml.table.columns[cid].storage_index;
+        let numbered = assigned.iter().enumerate();
+        let mut changes: Vec<(usize, usize)> = numbered
+            .filter_map(|(i, &cid)| Some((field(cid)?, i)))
+            .collect();
+        changes.sort_unstable();
+        Self {
+            dml,
+            qopts,
+            env,
+            row: vec![SqlValue::Null; names.len()],
+            names,
+            compiled,
+            tests: Vec::new(),
+            for_condition: Vec::new(),
+            for_values: Vec::new(),
+            assigned,
+            changes,
+            indexes,
+            values: Vec::new(),
+            fields: Fields::new(0),
+            edits: LeafEdits::default(),
+            steps: 0,
+        }
+    }
+
+    /// Find out which columns have to be decoded, and when.
+    fn choose_columns(&mut self, condition: Option<&Expr>, exprs: &[&Expr]) {
+        let table = &*self.dml.table;
+        let width = table.columns.len();
+        let first = condition.map(|e| columns_named(e, &self.names));
+        let first = first.unwrap_or_else(|| vec![false; self.names.len()]);
+        let mut then = vec![false; self.names.len()];
+        for expr in exprs {
+            for (needed, named) in then.iter_mut().zip(columns_named(expr, &self.names)) {
+                *needed |= named;
+            }
+        }
+        // The entries of an index are made of the old and the new values of its columns.
+        for &index in &self.indexes {
+            let index = &table.indexes[index];
+            for column in &index.columns[..index.key_count] {
+                if let Ok(cid) = usize::try_from(column.cid) {
+                    then[cid] = true;
+                }
+            }
+        }
+        let column = |cid: usize| {
+            let column = table
+                .columns
+                .get(cid)
+                .filter(|_| Some(cid) != table.ipk_column);
+            Needed {
+                cid,
+                stored: column.and_then(|c| Some((c.storage_index?, c))),
+            }
+        };
+        self.for_condition = (0..first.len()).filter(|&c| first[c]).map(column).collect();
+        self.for_values = (0..then.len())
+            .filter(|&c| then[c] && !first[c])
+            .map(column)
+            .collect();
+        for test in self.compiled.column_tests(width) {
+            let field = column(test.column).stored.map(|(field, _)| field);
+            self.tests.push(StoredTest { field, test });
+        }
+        let needed = self.for_condition.iter().chain(&self.for_values);
+        let fields = needed.filter_map(|n| Some(n.stored?.0));
+        let last = fields
+            .chain(self.changes.iter().map(|change| change.0))
+            .max();
+        self.fields = Fields::new(last.map_or(0, |field| field + 1));
+    }
+
+    fn run(&mut self, conn: &mut SqliteConnection, rows: Rows) -> SqliteResult<i64> {
+        let root = self.dml.table.root_page;
+        let mut changed = 0;
+        let (mut next, last, rowids) = match rows {
+            Rows::Between(first, last) => (first, last, None),
+            Rows::These(rowids) => {
+                let Some((&first, &last)) = rowids.first().zip(rowids.last()) else {
+                    return Ok(0);
+                };
+                (first, last, Some(rowids))
+            }
+        };
+        let mut wanted = rowids.as_deref();
+        while next <= last {
+            let (leaf, path) = table_descend(&conn.pager, root, next)?;
+            let last_here = last_rowid_for(&conn.pager, &path)?
+                .unwrap_or(i64::MAX)
+                .min(last);
+            let page = conn.pager.shared_page(leaf)?;
+            let cells = TableLeaf::new(&conn.pager, &page, leaf)?;
+            let mut cell = cells.seek(next, 0)?;
+            let mut whole = None;
+            while let Some(row) = cells.row(cell)? {
+                if row.rowid > last_here {
+                    break;
+                }
+                if let Some(rowids) = &mut wanted {
+                    // Go on to the next one of these that is there.
+                    skip_below(rowids, row.rowid);
+                    match rowids.first() {
+                        None => break,
+                        Some(&r) if r > row.rowid => {
+                            if r > last_here {
+                                break;
+                            }
+                            cell = cells.seek(r, cell + 1)?;
+                            continue;
+                        }
+                        Some(_) => {}
+                    }
+                }
+                cell += 1;
+                match self.change(conn, &row)? {
+                    Outcome::Unchanged => {}
+                    Outcome::Changed => changed += 1,
+                    Outcome::Whole => {
+                        whole = Some(row.rowid);
+                        break;
+                    }
+                }
+            }
+            self.edits.apply(&mut conn.pager, root, leaf, &path)?;
+            if !conn.pager.is_noop_meter() {
+                conn.pager
+                    .meter()
+                    .charge_steps(std::mem::take(&mut self.steps))?;
+            }
+            // Pages may have been split, so that the next one has to be looked up.
+            let done = match whole {
+                Some(rowid) => {
+                    changed += i64::from(self.change_whole(conn, rowid)?);
+                    rowid
+                }
+                None => last_here,
+            };
+            let Some(after) = done.checked_add(1) else {
+                break;
+            };
+            next = after;
+            if let Some(rowids) = &mut wanted {
+                skip_below(rowids, next);
+                match rowids.first() {
+                    Some(&rowid) => next = rowid,
+                    None => break,
+                }
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Change a row if the condition holds for it.
+    #[inline]
+    fn change(
+        &mut self,
+        conn: &mut SqliteConnection,
+        row: &StoredRow<'_>,
+    ) -> SqliteResult<Outcome> {
+        self.steps += 1;
+        if !self.fields.find(row) {
+            return Ok(Outcome::Whole);
+        }
+        for StoredTest { field, test } in &self.tests {
+            let passes = match *field {
+                None => test.check.integer(row.rowid),
+                Some(field) => (self.fields.get(field))
+                    .and_then(|f| passes(&test.check, row.payload, f.serial, f.start, f.end, true)),
+            };
+            match passes {
+                Some(true) => {}
+                Some(false) => return Ok(Outcome::Unchanged),
+                None => break,
+            }
+        }
+        Self::decode(&self.for_condition, &self.fields, row, &mut self.row);
+        self.steps += self.for_condition.len() as u64;
+        let scope = EvalScope::simple(&self.names, &self.row);
+        if !self.compiled.accepts(&scope, self.env)? {
+            return Ok(Outcome::Unchanged);
+        }
+        Self::decode(&self.for_values, &self.fields, row, &mut self.row);
+        self.steps += self.for_values.len() as u64;
+        self.compute(conn)?;
+        let (changes, values) = (&self.changes, &self.values);
+        if !(self.edits).set(&conn.pager, row, &self.fields, changes, values) {
+            return Ok(Outcome::Whole);
+        }
+        if !self.indexes.is_empty() {
+            self.change_entries(conn, row.rowid)?;
+        }
+        Ok(Outcome::Changed)
+    }
+
+    #[inline(always)]
+    fn decode(needed: &[Needed<'_>], fields: &Fields, row: &StoredRow<'_>, out: &mut [SqlValue]) {
+        for Needed { cid, stored } in needed {
+            let &Some((field, column)) = stored else {
+                out[*cid] = SqlValue::Int(row.rowid);
+                continue;
+            };
+            match fields.get(field) {
+                Some(f) => {
+                    let is_real = column.affinity == Affinity::Real;
+                    let (payload, utf8) = (row.payload, TextEncoding::Utf8);
+                    decode_field(
+                        &mut out[*cid],
+                        payload,
+                        f.serial,
+                        f.start,
+                        f.end,
+                        utf8,
+                        is_real,
+                    );
+                }
+                None => out[*cid] = column.default_value.clone(),
+            }
+        }
+    }
+
+    /// The new values for `self.row`.
+    #[inline]
+    fn compute(&mut self, conn: &mut SqliteConnection) -> SqliteResult<()> {
+        let table = &*self.dml.table;
+        let scope = EvalScope::simple(&self.names, &self.row);
+        self.compiled.values(&scope, self.env, &mut self.values)?;
+        // In the order of the columns, which decides about the error if there are several.
+        for &(_, i) in &self.changes {
+            let column = &table.columns[self.assigned[i]];
+            if column.not_null && self.values[i].is_null() {
+                let on_null = table.definition.columns[column.cid].not_null_on_error;
+                let message = format!("NOT NULL constraint failed: {}.{}", table.name, column.name);
+                return Err(conn.constraint_err(resolve_conflict(None, on_null), message));
+            }
+        }
+        for &(_, i) in &self.changes {
+            let column = &table.columns[self.assigned[i]];
+            let value = &mut self.values[i];
+            if table.strict {
+                let given = std::mem::replace(value, SqlValue::Null);
+                *value =
+                    validate_strict_value(given, &column.decl_type, &table.name, &column.name)?;
+            } else {
+                let fits = matches!(
+                    (&*value, column.affinity),
+                    (SqlValue::Null | SqlValue::Blob(_), _)
+                        | (_, Affinity::Blob | Affinity::None)
+                        | (SqlValue::Int(_), Affinity::Integer | Affinity::Numeric)
+                        | (SqlValue::Text(_), Affinity::Text)
+                );
+                if !fits {
+                    let given = std::mem::replace(value, SqlValue::Null);
+                    *value = apply_affinity(given, column.affinity);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Replace the entries of `self.row` in the indexes where it gets others.
+    fn change_entries(&mut self, conn: &mut SqliteConnection, rowid: i64) -> SqliteResult<()> {
+        let table = &*self.dml.table;
+        let is_new = |i: usize| !sql_value_exact_eq(&self.row[self.assigned[i]], &self.values[i]);
+        let is_new: Vec<bool> = (0..self.assigned.len()).map(is_new).collect();
+        let changes = |index: usize| {
+            let index = &table.indexes[index];
+            let mut assigned = self.assigned.iter().zip(&is_new);
+            assigned.any(|(&cid, &is_new)| {
+                is_new
+                    && index.columns[..index.key_count]
+                        .iter()
+                        .any(|c| c.cid == cid as i32)
+            })
+        };
+        let indexes: Vec<usize> = self
+            .indexes
+            .iter()
+            .copied()
+            .filter(|&i| changes(i))
+            .collect();
+        for &index in &indexes {
+            conn.delete_index_entry(table, self.dml, index, Some(rowid), &self.row, self.qopts)?;
+        }
+        for (value, &cid) in self.values.iter_mut().zip(&self.assigned) {
+            std::mem::swap(&mut self.row[cid], value);
+        }
+        for &index in &indexes {
+            conn.insert_index_entry(table, self.dml, index, Some(rowid), &self.row, self.qopts)?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::change`] for a row that is not all on its page, or no longer fits there.
+    #[cold]
+    fn change_whole(&mut self, conn: &mut SqliteConnection, rowid: i64) -> SqliteResult<bool> {
+        let table = &*self.dml.table;
+        let Some(old) = conn.fetch_rowid_row_direct(table, rowid, self.qopts)? else {
+            return Err(SqliteError::corrupt(format!("missing rowid {rowid}")));
+        };
+        self.row.clone_from(&old);
+        self.row.resize(self.names.len(), SqlValue::Int(rowid));
+        let scope = EvalScope::simple(&self.names, &self.row);
+        if !self.compiled.accepts(&scope, self.env)? {
+            return Ok(false);
+        }
+        self.compute(conn)?;
+        let mut new = old.clone();
+        for (value, &cid) in self.values.iter().zip(&self.assigned) {
+            new[cid] = value.clone();
+        }
+        let mut updated = vec![false; table.columns.len()];
+        self.assigned.iter().for_each(|&cid| updated[cid] = true);
+        let (old, new) = ((Some(rowid), &old[..]), (Some(rowid), &new[..]));
+        if !conn.update_in_place(table, self.dml, old, new, &updated, self.qopts)? {
+            return Err(SqliteError::corrupt(format!("cannot update rowid {rowid}")));
+        }
+        Ok(true)
+    }
+}

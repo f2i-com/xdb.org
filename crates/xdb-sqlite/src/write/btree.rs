@@ -258,7 +258,7 @@ fn cell_storage_len(cell_bytes: &[u8]) -> usize {
     cell_bytes.len().max(4)
 }
 
-fn cells_fit<C: AsRef<[u8]>>(
+pub(super) fn cells_fit<C: AsRef<[u8]>>(
     pgno: u32,
     is_leaf: bool,
     usable_size: usize,
@@ -272,7 +272,7 @@ fn cells_fit<C: AsRef<[u8]>>(
 }
 
 /// Write a cleanly defragmented B-tree page with `cells` in exact order.
-fn pack_btree_page<C: AsRef<[u8]>>(
+pub(super) fn pack_btree_page<C: AsRef<[u8]>>(
     pager: &mut WritePager,
     pgno: u32,
     kind: BtreePageType,
@@ -520,7 +520,7 @@ fn try_delete_leaf_cell_in_place(
 
 /// Overwrite `TableLeaf` cell `hit_idx` with `new_raw`, moving it within the page if its size
 /// changes. `Ok(false)` means that the page has no room for it.
-fn try_replace_table_leaf_cell_in_place(
+pub(super) fn try_replace_table_leaf_cell_in_place(
     pager: &mut WritePager,
     pgno: u32,
     hit_idx: usize,
@@ -926,7 +926,7 @@ pub fn table_max_rowid(pager: &WritePager, root_pgno: u32) -> SqliteResult<Optio
 /// Stack-allocated B-tree descent path `(parent_pgno, child_slot)` — zero heap allocation!
 #[derive(Clone, Copy)]
 #[derive(Debug)]
-struct BtreePath {
+pub(crate) struct BtreePath {
     items: [(u32, usize); BTREE_MAX_DEPTH],
     len: usize,
 }
@@ -963,7 +963,7 @@ impl std::ops::Deref for BtreePath {
 
 /// Descend a table B-tree from `root_pgno` to the leaf responsible for `rowid` (zero-copy).
 /// Returns `(leaf_pgno, path_of_(parent_pgno, child_slot))` where `child_slot == n_cell` means `right_child`.
-fn table_descend(
+pub(super) fn table_descend(
     pager: &WritePager,
     root_pgno: u32,
     rowid: i64,
@@ -2063,7 +2063,7 @@ fn pack_single_table_leaf_cell(
     Ok(())
 }
 
-fn table_split_leaf(
+pub(super) fn table_split_leaf(
     pager: &mut WritePager,
     root_pgno: u32,
     leaf_pgno: u32,

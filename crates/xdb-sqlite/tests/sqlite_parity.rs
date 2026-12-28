@@ -13130,3 +13130,103 @@ fn top_rows_with_ties_by_rowid_match_sqlite() {
     ];
     check(&setup, &cases, None);
 }
+
+/// Updates of many rows, page by page: with other sizes than before, rows on overflow pages, rows
+/// without the column that was added, indexes and errors.
+#[test]
+fn updates_of_many_rows_match_sqlite() {
+    let setup = [
+        r#"PRAGMA page_size = 512"#,
+        r#"CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b TEXT, c REAL NOT NULL, d)"#,
+        r#"CREATE INDEX t_a ON t(a)"#,
+        r#"CREATE INDEX t_bd ON t(b, d DESC)"#,
+        r#"INSERT INTO t WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400) SELECT i * 3, CASE WHEN i % 10 THEN i % 130 - 3 END, CASE i % 40 WHEN 0 THEN printf('%900d', i) WHEN 1 THEN NULL ELSE substr('abcdefghij', i % 9) END, i % 4 * 0.5, CASE i % 5 WHEN 0 THEN x'6162' WHEN 1 THEN 126 + i % 3 ELSE 'd' || i END FROM n"#,
+        r#"ALTER TABLE t ADD COLUMN e INT DEFAULT 5"#,
+        r#"INSERT INTO t VALUES(2, 1, 'two', 2, 2, 2), (2000, NULL, '', -1, NULL, NULL)"#,
+    ];
+    let cases = [
+        (
+            r#"UPDATE t SET a = a + 1"#,
+            r#"-> 402,22142,2002,301.0,11624,1295,401,'63'bcdefghi0.5X'6162'5,95'ghij'0.5'd97'5,30'abcdefgh1.0'd162'5,62'efghij'1.0'd194'5,127'ghij'1.5'd259'5,29'cdefghij1.51265,94'efghij'0.01285,126'abcdefgh0.0'd388'5','34022120.0','223defghij'"#,
+        ),
+        (
+            r#"UPDATE t SET a = a + 1 WHERE a IS NOT NULL"#,
+            r#"-> 402,22142,2002,301.0,11624,1295,401,'63'bcdefghi0.5X'6162'5,95'ghij'0.5'd97'5,30'abcdefgh1.0'd162'5,62'efghij'1.0'd194'5,127'ghij'1.5'd259'5,29'cdefghij1.51265,94'efghij'0.01285,126'abcdefgh0.0'd388'5','34022120.0','223defghij'"#,
+        ),
+        (
+            r#"UPDATE t SET e = e + 1"#,
+            r#"-> 402,21781,2403,301.0,11624,1295,401,'62'bcdefghi0.5X'6162'6,94'ghij'0.5'd97'6,29'abcdefgh1.0'd162'6,61'efghij'1.0'd194'6,126'ghij'1.5'd259'6,28'cdefghij1.51266,93'efghij'0.01286,125'abcdefgh0.0'd388'6','33621768.0','223defghij'"#,
+        ),
+        (
+            r#"UPDATE t SET e = 250 WHERE id BETWEEN 500 AND 700"#,
+            r#"-> 402,21781,18417,301.0,11624,1295,401,'62'bcdefghi0.5X'6162'5,94'ghij'0.5'd97'5,29'abcdefgh1.0'd162'5,61'efghij'1.0'd194'250,126'ghij'1.5'd259'5,28'cdefghij1.51265,93'efghij'0.01285,125'abcdefgh0.0'd388'5','33621768.0','223defghij'"#,
+        ),
+        (
+            r#"UPDATE t SET e = id, a = 0 WHERE id > 1100"#,
+            r#"-> 402,19342,42949,301.0,11624,1295,401,'62'bcdefghi0.5X'6162'5,94'ghij'0.5'd97'5,29'abcdefgh1.0'd162'5,61'efghij'1.0'd194'5,126'ghij'1.5'd259'5,28'cdefghij1.51265,93'efghij'0.01285,0'abcdefgh0.0'd388'1164','31219332.0','223defghij'"#,
+        ),
+        (
+            r#"UPDATE t SET c = c * 2 WHERE id < 300 AND b > 'c'"#,
+            r#"-> 402,21781,2002,351.0,11624,1295,401,'62'bcdefghi0.5X'6162'5,94'ghij'1.0'd97'5,29'abcdefgh1.0'd162'5,61'efghij'1.0'd194'5,126'ghij'1.5'd259'5,28'cdefghij1.51265,93'efghij'0.01285,125'abcdefgh0.0'd388'5','33621768.0','223defghij'"#,
+        ),
+        (
+            r#"UPDATE t SET c = 3 WHERE rowid IN (3, 9, 10, 1200, 2000)"#,
+            r#"-> 402,21781,2002,312.0,11624,1295,401,'62'bcdefghi0.5X'6162'5,94'ghij'0.5'd97'5,29'abcdefgh1.0'd162'5,61'efghij'1.0'd194'5,126'ghij'1.5'd259'5,28'cdefghij1.51265,93'efghij'0.01285,125'abcdefgh0.0'd388'5','33621768.0','223defghij'"#,
+        ),
+        (
+            r#"UPDATE t SET b = b || b || b WHERE length(b) < 100"#,
+            r#"-> 402,21781,2002,301.0,16872,1295,401,'62'bcdefghi0.5X'6162'5,94'ghijghij0.5'd97'5,29'abcdefgh1.0'd162'5,61'efghijef1.0'd194'5,126'ghijghij1.5'd259'5,28'cdefghij1.51265,93'efghijef0.01285,125'abcdefgh0.0'd388'5','33621768.0','223defghijdefghijdefghij'"#,
+        ),
+        (
+            r#"UPDATE t SET b = upper(b), d = b WHERE a BETWEEN 5 AND 60"#,
+            r#"-> 402,21781,2002,301.0,11624,1798,397,'62'bcdefghi0.5X'6162'5,94'ghij'0.5'd97'5,29'ABCDEFGH1.0'abcdefgh5,61'efghij'1.0'd194'5,126'ghij'1.5'd259'5,28'CDEFGHIJ1.5'cdefghij5,93'efghij'0.01285,125'abcdefgh0.0'd388'5','33621768.0','288defghij'"#,
+        ),
+        (
+            r#"UPDATE t SET (d, a) = (a, length(d))"#,
+            r#"-> 402,1295,2002,301.0,11624,762,361,'2'bcdefghi0.5625,3'ghij'0.5945,4'abcdefgh1.0295,4'efghij'1.0615,4'ghij'1.51265,3'cdefghij1.5285,3'efghij'0.0935,4'abcdefgh0.01255','180720.0','223defghij'"#,
+        ),
+        (
+            r#"UPDATE t SET d = printf('%700d', id) WHERE id % 7 = 0"#,
+            r#"-> 402,21781,2002,301.0,11624,41010,401,'62'bcdefghi0.5X'6162'5,94'ghij'0.5'd97'5,29'abcdefgh1.0'd162'5,61'efghij'1.0'd194'5,126'ghij'1.5'        5,28'cdefghij1.51265,93'efghij'0.01285,125'abcdefgh0.0'd388'5','33621768.0','223defghij'"#,
+        ),
+        (
+            r#"UPDATE t SET b = NULL, d = NULL, a = NULL, e = NULL"#,
+            r#"-> 402,NULL,NULL,301.0,NULL,NULL,0,'NULLNULL0.5NULLNULL,NULLNULL0.5NULLNULL,NULLNULL1.0NULLNULL,NULLNULL1.0NULLNULL,NULLNULL1.5NULLNULL,NULLNULL1.5NULLNULL,NULLNULL0.0NULLNULL,NULLNULL0.0NULLNULL','00.0',NULL"#,
+        ),
+        (
+            r#"UPDATE t SET c = NULL WHERE id = 600 OR id = 603"#,
+            r#"error: NOT NULL constraint failed: t.c -> 402,21781,2002,301.0,11624,1295,401,'62'bcdefghi0.5X'6162'5,94'ghij'0.5'd97'5,29'abcdefgh1.0'd162'5,61'efghij'1.0'd194'5,126'ghij'1.5'd259'5,28'cdefghij1.51265,93'efghij'0.01285,125'abcdefgh0.0'd388'5','33621768.0','223defghij'"#,
+        ),
+        (
+            r#"UPDATE t SET c = nullif(c, 1.5) WHERE id > 100"#,
+            r#"error: NOT NULL constraint failed: t.c -> 402,21781,2002,301.0,11624,1295,401,'62'bcdefghi0.5X'6162'5,94'ghij'0.5'd97'5,29'abcdefgh1.0'd162'5,61'efghij'1.0'd194'5,126'ghij'1.5'd259'5,28'cdefghij1.51265,93'efghij'0.01285,125'abcdefgh0.0'd388'5','33621768.0','223defghij'"#,
+        ),
+        (
+            r#"UPDATE t SET a = a * 1000000000000 WHERE a > 90"#,
+            r#"-> 402,10755000000011026,2002,301.0,11624,1295,401,'62'bcdefghi0.5X'6162'5,94000000000000'ghij'0.5'd97'5,29'abcdefgh1.0'd162'5,61'efghij'1.0'd194'5,126000000000000'ghij'1.5'd259'5,28'cdefghij1.51265,93000000000000'efghij'0.01285,125000000000000'abcdefgh0.0'd388'5','33610755000000011012.0','223defghij'"#,
+        ),
+        (
+            r#"UPDATE t SET a = a WHERE nosuch = 1"#,
+            r#"error: no such column: nosuch -> 402,21781,2002,301.0,11624,1295,401,'62'bcdefghi0.5X'6162'5,94'ghij'0.5'd97'5,29'abcdefgh1.0'd162'5,61'efghij'1.0'd194'5,126'ghij'1.5'd259'5,28'cdefghij1.51265,93'efghij'0.01285,125'abcdefgh0.0'd388'5','33621768.0','223defghij'"#,
+        ),
+        (
+            r#"UPDATE t SET a = nosuch WHERE id < 0"#,
+            r#"error: no such column: nosuch -> 402,21781,2002,301.0,11624,1295,401,'62'bcdefghi0.5X'6162'5,94'ghij'0.5'd97'5,29'abcdefgh1.0'd162'5,61'efghij'1.0'd194'5,126'ghij'1.5'd259'5,28'cdefghij1.51265,93'efghij'0.01285,125'abcdefgh0.0'd388'5','33621768.0','223defghij'"#,
+        ),
+        (
+            r#"UPDATE t SET a = 7 WHERE a = 7 OR b = 'fghij'"#,
+            r#"-> 402,19715,2002,301.0,11624,1295,401,'62'bcdefghi0.5X'6162'5,94'ghij'0.5'd97'5,29'abcdefgh1.0'd162'5,61'efghij'1.0'd194'5,126'ghij'1.5'd259'5,28'cdefghij1.51265,93'efghij'0.01285,125'abcdefgh0.0'd388'5','34219704.0','223defghij'"#,
+        ),
+        (
+            r#"UPDATE t SET a = '12', c = '1.50', d = '12', e = 'x' WHERE id < 60"#,
+            r#"-> 402,21894,1905.0,314.0,11624,1286,401,'62'bcdefghi0.5X'6162'5,94'ghij'0.5'd97'5,29'abcdefgh1.0'd162'5,61'efghij'1.0'd194'5,126'ghij'1.5'd259'5,28'cdefghij1.51265,93'efghij'0.01285,125'abcdefgh0.0'd388'5','34421885.0','223defghij'"#,
+        ),
+    ];
+    check(
+        &setup,
+        &cases,
+        Some(
+            r#"SELECT count(*), sum(a), sum(e), sum(c), sum(length(b)), sum(length(d)), count(d), group_concat(CASE WHEN id % 97 < 2 THEN quote(a) || substr(quote(b), 1, 9) || c || substr(quote(d), 1, 9) || quote(e) END), (SELECT count(*) || total(a) FROM t INDEXED BY t_a WHERE a > 3), (SELECT count(*) || max(b) FROM t INDEXED BY t_bd WHERE b < 'e') FROM t"#,
+        ),
+    );
+}

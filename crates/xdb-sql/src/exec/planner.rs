@@ -718,23 +718,10 @@ impl CatalogSubqueryRunner<'_> {
         env: &EvalEnv<'_>,
     ) -> SqlResult<Option<Vec<ScannedRow>>> {
         let exec = &self.exec;
-        let Some(tmeta) = exec.catalog.get_table_arc(None, table)? else {
-            return Ok(None);
-        };
-        let hint = exec.extract_scan_hint(
-            None,
-            &tmeta,
-            alias,
-            where_expr,
-            true,
-            outer_scopes,
-            env,
-        );
-        let hint = match hint {
+        let hint = match self.scan_hint(table, alias, where_expr, outer_scopes, env)? {
             TableScanHint::FullScan => return Ok(None),
             TableScanHint::Empty => return Ok(Some(Vec::new())),
-            h @ (TableScanHint::RowidRange { .. } | TableScanHint::Union { .. }) => h,
-            h => TableScanHint::Union { hints: vec![h] },
+            hint => hint,
         };
         exec.catalog
             .scan_table(None, table, &hint, None, exec.options.meter.as_deref())

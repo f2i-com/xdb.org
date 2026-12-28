@@ -750,6 +750,53 @@ pub(crate) enum FastPeekVal {
 /// columns it passes.
 const MAX_FAST_FIELDS: usize = 31;
 
+/// Put the value of the field from `start` to `end` in `payload`, which has the serial type `st`,
+/// into `out`. `is_real` is for columns that have integers read as real numbers.
+#[inline(always)]
+pub(crate) fn decode_field(
+    out: &mut SqlValue,
+    payload: &[u8],
+    st: u32,
+    start: u32,
+    end: u32,
+    enc: TextEncoding,
+    is_real: bool,
+) {
+    let stored = &payload[start as usize..end as usize];
+    if st >= 13 && st % 2 == 1 && enc == TextEncoding::Utf8 {
+        // The text of the row before can make room for one of the same length.
+        match out {
+            SqlValue::Text(old) if old.len() == stored.len() => old.copy_from_slice(stored),
+            other => *other = SqlValue::Text(stored.into()),
+        }
+        return;
+    }
+    let value = match decode_int_serial_inline(payload, st, start as usize) {
+        Some(integer) => SqlValue::Int(integer),
+        None => decode_serial_value(stored, st, enc),
+    };
+    *out = if is_real { real_read_back(value) } else { value };
+}
+
+/// Does a field, given as for [`decode_field`], pass `check`? `None` if only its value can tell.
+#[inline(always)]
+pub(crate) fn passes(
+    check: &ColumnCheck,
+    payload: &[u8],
+    st: u32,
+    start: u32,
+    end: u32,
+    is_utf8: bool,
+) -> Option<bool> {
+    match st {
+        0 => Some(check.null()),
+        1..=6 | 8 | 9 => decode_int_serial_inline(payload, st, start as usize)
+            .and_then(|value| check.integer(value)),
+        13.. if st % 2 == 1 && is_utf8 => check.text(&payload[start as usize..end as usize]),
+        _ => None,
+    }
+}
+
 #[inline]
 fn decode_int_serial_inline(payload: &[u8], st: u32, off: usize) -> Option<i64> {
     match st {
@@ -1200,16 +1247,7 @@ impl RowCursor {
                 None => test.check.integer(rid),
                 Some(field) if field < fields => {
                     let (st, start, end) = slots[field & 31];
-                    let start = start as usize;
-                    match st {
-                        0 => Some(test.check.null()),
-                        1..=6 | 8 | 9 => decode_int_serial_inline(payload, st, start)
-                            .and_then(|value| test.check.integer(value)),
-                        13.. if st % 2 == 1 && test.is_utf8 => {
-                            test.check.text(&payload[start..end as usize])
-                        }
-                        _ => None,
-                    }
+                    passes(test.check, payload, st, start, end, test.is_utf8)
                 }
                 Some(_) => None,
             };
@@ -1244,29 +1282,7 @@ impl RowCursor {
                 if f < col {
                     steps += 1;
                     let (st, s_off, e_off) = slots[f];
-                    let s_off = s_off as usize;
-                    let e_off = e_off as usize;
-                    if st >= 13 && st % 2 == 1 && enc == TextEncoding::Utf8 {
-                        // The text of the row before can make room for one of the same length.
-                        let text = &payload[s_off..e_off];
-                        match &mut buf[cid] {
-                            SqlValue::Text(old) if old.len() == text.len() => {
-                                old.copy_from_slice(text);
-                            }
-                            other => *other = SqlValue::Text(text.into()),
-                        }
-                        continue;
-                    }
-                    let v = if let Some(iv) = decode_int_serial_inline(payload, st, s_off) {
-                        SqlValue::Int(iv)
-                    } else {
-                        decode_serial_value(&payload[s_off..e_off], st, enc)
-                    };
-                    buf[cid] = if plan.real_back[j] {
-                        real_read_back(v)
-                    } else {
-                        v
-                    };
+                    decode_field(&mut buf[cid], payload, st, s_off, e_off, enc, plan.real_back[j]);
                 } else {
                     steps += u64::from(plan.dflt[j].is_null());
                     buf[cid] = plan.dflt[j].clone();

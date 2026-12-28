@@ -87,6 +87,8 @@ use crate::write::trigger::{
     CompiledTrigger, TriggerNames, TriggerOutcome, TriggerRowCtx,
 };
 
+mod leaf_updates;
+
 type LazyBox<'c, T> = &'c OnceCell<Box<T>>;
 /// See [`SqliteConnection::env_now`]. Each borrows from those before it.
 type LiveCells<'v, 'c, 'r, 'e> = (
@@ -10800,6 +10802,19 @@ impl SqliteConnection {
             _ => None,
         };
 
+        if from_trigger.is_none() && direct_rid.is_none() {
+            if let Some(changes) = self.update_leaves(stmt, &dml, target_alias, params, &qopts)? {
+                self.changes = changes;
+                self.total_changes += changes;
+                return Ok(ExecResult {
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                    changes,
+                    last_insert_rowid: self.last_insert_rowid,
+                });
+            }
+        }
+
         if let Some((rowid, old_row)) = from_trigger {
             let row_ctx = self.trigger_ctx.clone();
             let cols = dml.names(target_alias);
@@ -14583,6 +14598,42 @@ impl SqliteConnection {
         Ok(out)
     }
 
+    /// The value of an expression that is a constant or a column of the trigger's row.
+    fn known_value(&self, e: &Expr, alias: &str, params: &QueryParams) -> Option<KnownValue> {
+        match e {
+            // The table's own name hides the row of the trigger.
+            Expr::Column(_) if alias.eq_ignore_ascii_case("old") => None,
+            Expr::Column(_) if alias.eq_ignore_ascii_case("new") => None,
+            Expr::Column(_) => {
+                let (column, value) = self.trigger_ctx.as_ref()?.column_of(e)?;
+                Some(KnownValue {
+                    value: value.clone(),
+                    column: Some((column.affinity, column.collation.clone())),
+                })
+            }
+            _ => {
+                let value = try_eval_simple_const_expr(e, params).ok()??;
+                Some(KnownValue {
+                    value,
+                    column: None,
+                })
+            }
+        }
+    }
+
+    /// The rowids of a few rows that an index finds by values known here, in ascending order.
+    fn rowids_by_index(
+        &self,
+        dml: &DmlTableState,
+        alias: &str,
+        where_expr: &Expr,
+        params: &QueryParams,
+    ) -> SqliteResult<Option<Vec<i64>>> {
+        let known = |e: &Expr| self.known_value(e, alias, params);
+        let (table, key_infos) = (&dml.table, &dml.index_key_infos);
+        keyed_rows::rowids_by_index(&self.pager, table, key_infos, alias, where_expr, &known)
+    }
+
     /// [`Self::read_candidate_table_rows`] for a few rows that an index finds by values known here.
     fn rows_by_index(
         &self,
@@ -14596,26 +14647,8 @@ impl SqliteConnection {
         if table.has_virtual_columns {
             return Ok(None);
         }
-        let known = |e: &Expr| match e {
-            // The table's own name hides the row of the trigger.
-            Expr::Column(_) if alias.eq_ignore_ascii_case("old") => None,
-            Expr::Column(_) if alias.eq_ignore_ascii_case("new") => None,
-            Expr::Column(_) => {
-                let (column, value) = self.trigger_ctx.as_ref()?.column_of(e)?;
-                Some(KnownValue {
-                    value: value.clone(),
-                    column: Some((column.affinity, column.collation.clone())),
-                })
-            }
-            _ => {
-                let value = try_eval_simple_const_expr(e, env.params).ok()??;
-                Some(KnownValue {
-                    value,
-                    column: None,
-                })
-            }
-        };
         if let Some(key_info) = &dml.wr_pk_ki {
+            let known = |e: &Expr| self.known_value(e, alias, env.params);
             let found =
                 keyed_rows::record_by_key(&self.pager, table, key_info, alias, where_expr, &known)?;
             let Some(record) = found else {
@@ -14634,10 +14667,7 @@ impl SqliteConnection {
             }
             return Ok(Some(rows));
         }
-        let key_infos = &dml.index_key_infos;
-        let Some(rowids) =
-            keyed_rows::rowids_by_index(&self.pager, table, key_infos, alias, where_expr, &known)?
-        else {
+        let Some(rowids) = self.rowids_by_index(dml, alias, where_expr, env.params)? else {
             return Ok(None);
         };
         let mut rows = Vec::with_capacity(rowids.len());
