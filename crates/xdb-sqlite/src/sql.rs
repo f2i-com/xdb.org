@@ -389,11 +389,9 @@ impl<'a> SqliteSqlCatalog<'a> {
                     return Ok(());
                 }
             }
-            TableScanHint::IndexEq { index_name, values } if has_rowid => {
-                if let Some(mut lookup) =
-                    IndexLookup::new(self, reader, index_name, values.len(), &stored_cids)?
-                {
-                    return lookup.visit(values, meter, visit);
+            TableScanHint::IndexEq { .. } if has_rowid => {
+                if let Some(mut lookup) = IndexLookup::new(self, reader, hint, None, &stored_cids)? {
+                    return lookup.visit(hint, meter, visit);
                 }
             }
             _ => {}
@@ -2566,6 +2564,7 @@ impl SqlCatalog for SqliteSqlCatalog<'_> {
         schema: Option<&str>,
         name: &str,
         hint: &TableScanHint,
+        order: Option<&RowOrder<'_>>,
         needed_columns: &[usize],
     ) -> Option<Box<dyn PreparedLookup + '_>> {
         if !Self::check_schema(schema) {
@@ -2573,7 +2572,7 @@ impl SqlCatalog for SqliteSqlCatalog<'_> {
         }
         let reader = self.db.table(name).ok()?;
         let cids = stored_columns(reader.info(), Some(needed_columns))?;
-        self.lookup_for(&reader, hint, &cids).ok()?
+        self.lookup_for(&reader, hint, order, &cids).ok()?
     }
 
     #[allow(clippy::type_complexity)]

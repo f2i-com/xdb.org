@@ -154,13 +154,14 @@ pub enum TableScanHint {
 /// Called with the rowid and the values of each row; `false` ends the scan.
 pub type VisitRow<'v> = dyn FnMut(Option<i64>, &[SqlValue]) -> SqlResult<bool> + 'v;
 
-/// Lookups in one table by equality with the same columns every time.
+/// Lookups in one table with the same columns every time.
 pub trait PreparedLookup {
-    /// Visit the rows [`SqlCatalog::visit_table`] would for these index key values (none of them
-    /// NULL) or this rowid.
+    /// Visit the rows [`SqlCatalog::visit_table`] would for `hint`, which is the one the lookup was
+    /// prepared with except for the values in it. None of them is NULL. Rows just outside of a
+    /// range may be visited too.
     fn visit(
         &mut self,
-        key: &[SqlValue],
+        hint: &TableScanHint,
         meter: Option<&dyn Meter>,
         visit: &mut VisitRow<'_>,
     ) -> SqlResult<()>;
@@ -244,13 +245,14 @@ pub trait SqlCatalog {
         Ok(())
     }
 
-    /// Get ready for many lookups that differ only in their values. `hint` is one of them: an
-    /// `IndexEq`, or a `RowidRange` of one rowid. `None` if there is nothing to gain.
+    /// Get ready for many lookups that differ only in the values of `hint`. `None` if there is
+    /// nothing to gain, or if the rows would not come in `order`.
     fn prepare_lookup(
         &self,
         _schema: Option<&str>,
         _name: &str,
         _hint: &TableScanHint,
+        _order: Option<&RowOrder<'_>>,
         _needed_columns: &[usize],
     ) -> Option<Box<dyn PreparedLookup + '_>> {
         None

@@ -70,12 +70,16 @@ struct Term<'q> {
     kind: TermKind<'q>,
 }
 
-/// Lookup by equality that is the same for every run of a correlated subquery but for the values.
+/// A lookup that is the same for every run of a correlated subquery but for the values.
 pub(super) struct FixedSeek {
     pub hint: TableScanHint,
-    /// Key values that are columns of an enclosing query: place in the key, the column, and the
-    /// affinity to compare with. The key is a rowid if the hint is a `RowidRange`.
-    pub outer_keys: Vec<(usize, ColumnRef, Affinity)>,
+    /// Values of the key that are not constant: place in the key, expression without columns of the
+    /// table, and the affinity to compare with. The key is a rowid if the hint is a `RowidRange`.
+    pub keys: Vec<(usize, Expr, Affinity)>,
+    /// What the bounds of the range are made from, if it has one.
+    pub bounds: Vec<(BinaryOp, Expr, Affinity)>,
+    /// Collation of the column with the range.
+    pub collation: Option<String>,
 }
 
 /// Selectivity class of a hint: `0` point lookups, `1` ranges, `2` everything else.
@@ -379,6 +383,25 @@ impl SeekTarget<'_> {
         })
     }
 
+    /// The terms [`Self::key_range`] is made from.
+    fn bounds_of_key(
+        &self,
+        idx: &IndexMeta,
+        kpos: usize,
+        terms: &[Term<'_>],
+    ) -> Vec<(BinaryOp, Expr, Affinity)> {
+        let Some(&Some(cid)) = idx.key_columns.get(kpos) else {
+            return Vec::new();
+        };
+        let bound = |t: &Term<'_>| match &t.kind {
+            TermKind::Range(op, v) if t.col == SeekCol::Column(cid) => {
+                Some((*op, v.expr.clone(), self.index_accepts(idx, kpos, cid, v)?))
+            }
+            _ => None,
+        };
+        terms.iter().filter_map(bound).collect()
+    }
+
     /// Bounds on key column `kpos` of an index, if there are any.
     fn key_range(
         &self,
@@ -490,7 +513,7 @@ impl SeekTarget<'_> {
     }
 }
 
-fn narrow_bounds(
+pub(super) fn narrow_bounds(
     low: &mut Bound,
     high: &mut Bound,
     op: BinaryOp,
@@ -626,7 +649,7 @@ impl QueryExec<'_> {
     }
 
     /// The hint [`Self::extract_scan_hint`] would give for every run of a correlated subquery, if
-    /// it is a lookup by equality with columns of the enclosing queries and constants.
+    /// it is a lookup in the table or in one index.
     pub(super) fn fixed_seek(
         &self,
         schema: Option<&str>,
@@ -644,50 +667,81 @@ impl QueryExec<'_> {
             true,
             outer_scopes,
             |target, conjs| {
-                let terms = self.collect_seek_terms(target, conjs, outer_scopes, env)?;
+                let terms = self.seek_terms(target, conjs, outer_scopes, env, true)?;
                 let on_rowid = terms.iter().find_map(|t| match &t.kind {
                     TermKind::Eq(v) if target.is_rowid(t.col) => Some(v),
                     _ => None,
                 });
-                let (index, keys) = if let Some(v) = on_rowid {
-                    (None, vec![(v, Affinity::Integer)])
-                } else if terms
+                if let Some(v) = on_rowid {
+                    let rowid = Bound::Included(SqlValue::Null);
+                    return (!v.null_too).then(|| FixedSeek {
+                        hint: TableScanHint::RowidRange {
+                            low: rowid.clone(),
+                            high: rowid,
+                        },
+                        keys: vec![(0, v.expr.clone(), Affinity::Integer)],
+                        bounds: Vec::new(),
+                        collation: None,
+                    });
+                }
+                if terms
                     .iter()
                     .any(|t| matches!(t.kind, TermKind::In(_)) && target.is_rowid(t.col))
                 {
                     return None;
-                } else {
-                    let (idx, keys) = target.index_eq_choice(&terms)?;
-                    (Some(idx), keys)
-                };
-                let mut outer_keys = Vec::new();
-                for (i, (v, aff)) in keys.iter().enumerate() {
-                    if v.null_too {
-                        return None;
-                    }
-                    match v.expr {
-                        Expr::Column(c) => outer_keys.push((i, c.clone(), *aff)),
-                        e if expr_is_seek_const(e, self.options, &|_| false) => {}
-                        _ => return None,
-                    }
                 }
-                let hint = match index {
-                    Some(idx) => TableScanHint::IndexEq {
-                        index_name: idx.name.clone(),
-                        values: keys
-                            .iter()
-                            .map(|(v, aff)| coerce_seek_value(v.value.clone(), *aff))
-                            .collect(),
-                    },
-                    None => {
-                        let rowid = SqlValue::Int(rowid_equal_to(&keys[0].0.value)?);
-                        TableScanHint::RowidRange {
-                            low: Bound::Included(rowid.clone()),
-                            high: Bound::Included(rowid),
+                if let Some((idx, prefix)) = target.index_eq_choice(&terms) {
+                    let mut keys = Vec::new();
+                    for (i, (v, aff)) in prefix.iter().enumerate() {
+                        let constant = expr_is_seek_const(v.expr, self.options, &|_| false);
+                        if v.null_too || (constant && v.value.is_null()) {
+                            return None;
+                        }
+                        if !constant {
+                            keys.push((i, v.expr.clone(), *aff));
                         }
                     }
+                    return Some(FixedSeek {
+                        hint: target.index_eq_hint(&terms, env)?,
+                        keys,
+                        bounds: target.bounds_of_key(idx, prefix.len(), &terms),
+                        collation: idx.key_collations.get(prefix.len()).cloned(),
+                    });
+                }
+                // Other conditions may have a better use.
+                let simple = |(e, _): &TaggedConj<'_>| match e {
+                    Expr::Binary { op, .. } => *op != BinaryOp::Or,
+                    Expr::Between { .. } => true,
+                    _ => false,
                 };
-                Some(FixedSeek { hint, outer_keys })
+                if !conjs.iter().all(simple) {
+                    return None;
+                }
+                if let Some(hint) = target.rowid_range_hint(&terms) {
+                    let bound = |t: &Term<'_>| match &t.kind {
+                        TermKind::Range(op, v) if target.is_rowid(t.col) => {
+                            Some((*op, v.expr.clone(), Affinity::Integer))
+                        }
+                        _ => None,
+                    };
+                    return Some(FixedSeek {
+                        hint,
+                        keys: Vec::new(),
+                        bounds: terms.iter().filter_map(bound).collect(),
+                        collation: None,
+                    });
+                }
+                let hint = target.index_range_hint(&terms, env)?;
+                let TableScanHint::IndexRange { index_name, .. } = &hint else {
+                    return None;
+                };
+                let idx = target.indexes().find(|idx| idx.name == *index_name)?;
+                Some(FixedSeek {
+                    keys: Vec::new(),
+                    bounds: target.bounds_of_key(idx, 0, &terms),
+                    collation: idx.key_collations.first().cloned(),
+                    hint,
+                })
             },
         )
     }
@@ -822,6 +876,18 @@ impl QueryExec<'_> {
         outer_scopes: &[EvalScope<'_>],
         env: &EvalEnv<'_>,
     ) -> Option<Vec<Term<'q>>> {
+        self.seek_terms(target, conjs, outer_scopes, env, false)
+    }
+
+    /// With `any_value` the values do not matter: those that are NULL now may be others later.
+    fn seek_terms<'q>(
+        &self,
+        target: &SeekTarget<'_>,
+        conjs: &[TaggedConj<'q>],
+        outer_scopes: &[EvalScope<'_>],
+        env: &EvalEnv<'_>,
+        any_value: bool,
+    ) -> Option<Vec<Term<'q>>> {
         let column = |e: &Expr, tag: usize| match e {
             Expr::Column(c) => (target.col)(c, tag),
             _ => None,
@@ -868,7 +934,7 @@ impl QueryExec<'_> {
                     else {
                         continue;
                     };
-                    if val.value.is_null() {
+                    if val.value.is_null() && !any_value {
                         if op == BinaryOp::Is {
                             continue;
                         }
@@ -894,7 +960,7 @@ impl QueryExec<'_> {
                     };
                     for (bound, op) in [(low, BinaryOp::Ge), (high, BinaryOp::Le)] {
                         if let Some(val) = seek_val(bound, tag, true) {
-                            if val.value.is_null() {
+                            if val.value.is_null() && !any_value {
                                 return None;
                             }
                             terms.push(Term {

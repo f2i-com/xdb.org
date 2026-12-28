@@ -11,13 +11,14 @@ use crate::btree::{SeekOp, SeekResult};
 use crate::database::{IndexEntryCursor, TableReader};
 use crate::errors::SqliteError;
 use crate::index_rows::{IndexedRows, StoredRow};
+use crate::schema::{IndexInfo, TableInfo};
 use crate::sql::{bound_to_int, map_sqlite_err, SqliteSqlCatalog};
 
 /// Called with each row and its rowid; `false` ends the scan.
 type OnRow<'a> = dyn FnMut(i64, &mut dyn StoredRow) -> SqlResult<bool> + 'a;
 
 /// Inclusive integer range equivalent to the bounds, or `None` if one is not an integer.
-fn rowid_span(low: &Bound, high: &Bound) -> Option<(i64, i64)> {
+pub(crate) fn rowid_span(low: &Bound, high: &Bound) -> Option<(i64, i64)> {
     const EMPTY: (i64, i64) = (1, 0);
     let lo = match low {
         Bound::Unbounded => i64::MIN,
@@ -36,6 +37,26 @@ fn rowid_span(low: &Bound, high: &Bound) -> Option<(i64, i64)> {
         },
     };
     Some((lo, hi))
+}
+
+/// Whether the entries of `index` that agree on its first `n` columns are in descending order, if
+/// they are sorted by the column of `order`.
+pub(crate) fn sorted_descending(
+    table: &TableInfo,
+    index: &IndexInfo,
+    n: usize,
+    order: &RowOrder<'_>,
+) -> Option<bool> {
+    // After the last key column comes the rowid, always ascending.
+    let Some(col) = index.columns[..index.key_count].get(n) else {
+        let by_rowid = order.column.is_none() || order.column == table.ipk_column;
+        return (by_rowid && n > 0).then_some(false);
+    };
+    let sorted_by = usize::try_from(col.cid).ok();
+    (sorted_by.is_some()
+        && sorted_by == order.column
+        && col.collation.eq_ignore_ascii_case(order.collation))
+    .then_some(col.desc)
 }
 
 impl SqliteSqlCatalog<'_> {
@@ -128,21 +149,7 @@ impl SqliteSqlCatalog<'_> {
         if idx.without_rowid_primary_key || idx.partial || n > idx.key_count {
             return Ok(false);
         }
-        // Column `n` of the index has to be the one to sort by. After the last key column comes
-        // the rowid, always ascending.
-        let index_desc = if n < idx.key_count {
-            let col = &idx.columns[n];
-            let sorted_by = usize::try_from(col.cid).ok();
-            if sorted_by.is_none()
-                || sorted_by != order.column
-                || !col.collation.eq_ignore_ascii_case(order.collation)
-            {
-                return Ok(false);
-            }
-            col.desc
-        } else if by_rowid && n > 0 {
-            false
-        } else {
+        let Some(index_desc) = sorted_descending(info, idx, n, order) else {
             return Ok(false);
         };
         let Ok(key_info) = idx_reader.key_info(Some(&self.options.collations)) else {

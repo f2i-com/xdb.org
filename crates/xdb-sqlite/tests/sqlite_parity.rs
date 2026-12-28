@@ -3972,6 +3972,182 @@ fn distinct_rows_match_sqlite() {
     check(&setup, &cases, None);
 }
 
+/// Correlated subqueries that look up a range, or the first row by an order.
+#[test]
+fn correlated_lookups_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE t(id INTEGER PRIMARY KEY, k INT, at, n TEXT COLLATE NOCASE)"#,
+        r#"CREATE INDEX t_at ON t(k, at DESC)"#,
+        r#"CREATE INDEX t_n ON t(n, at)"#,
+        r#"CREATE TABLE o(id INTEGER PRIMARY KEY, k, at, n)"#,
+        r#"INSERT INTO t VALUES (1, 1, 10, 'a'), (2, 1, 20, 'B'), (3, 2, 5, 'b'), (4, 1, NULL, 'c'), (5, 2, 'x', NULL), (6, 1, 30, 'A'), (7, 2, 7.5, 'd'), (8, NULL, 3, 'a'), (9, 3, NULL, 'e'), (12, 1, 20.5, 'C')"#,
+        r#"INSERT INTO o VALUES (1, NULL, NULL, NULL), (2, 1, 20, 'a'), (3, '1', 20.0, 'B'), (4, 2, '6', 'b'), (5, 2.0, 6, 'D'), (6, 3, 1, 'e'), (7, 1, -5, 'zz'), (8, 1, x'00', 'c'), (9, 2.5, 1, 'a')"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT id, (SELECT id FROM t WHERE t.k = o.k ORDER BY at DESC LIMIT 1) FROM o ORDER BY id"#,
+            r#"1,NULL; 2,6; 3,6; 4,5; 5,5; 6,9; 7,6; 8,6; 9,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT id FROM t WHERE t.k = o.k ORDER BY at LIMIT 1) FROM o ORDER BY id"#,
+            r#"1,NULL; 2,4; 3,4; 4,3; 5,3; 6,9; 7,4; 8,4; 9,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT id FROM t WHERE t.k = o.k ORDER BY at) FROM o ORDER BY id"#,
+            r#"1,NULL; 2,4; 3,4; 4,3; 5,3; 6,9; 7,4; 8,4; 9,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT n FROM t WHERE t.k = o.k ORDER BY t.id DESC LIMIT 1) FROM o ORDER BY id"#,
+            r#"1,NULL; 2,'C'; 3,'C'; 4,'d'; 5,'d'; 6,'e'; 7,'C'; 8,'C'; 9,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT id FROM t WHERE t.k = o.k ORDER BY at DESC NULLS FIRST LIMIT 1) FROM o ORDER BY id"#,
+            r#"1,NULL; 2,4; 3,4; 4,5; 5,5; 6,9; 7,4; 8,4; 9,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT id FROM t WHERE t.k = o.k ORDER BY at NULLS LAST LIMIT 1) FROM o ORDER BY id"#,
+            r#"1,NULL; 2,1; 3,1; 4,3; 5,3; 6,9; 7,1; 8,1; 9,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT id FROM t WHERE t.k = o.k ORDER BY n DESC, t.id LIMIT 1) FROM o ORDER BY id"#,
+            r#"1,NULL; 2,4; 3,4; 4,7; 5,7; 6,9; 7,4; 8,4; 9,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT id FROM t WHERE t.k = o.k ORDER BY n COLLATE BINARY, t.id LIMIT 1) FROM o ORDER BY id"#,
+            r#"1,NULL; 2,6; 3,6; 4,5; 5,5; 6,9; 7,6; 8,6; 9,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT n AS at FROM t WHERE t.k = o.k ORDER BY at DESC, t.id LIMIT 1) FROM o ORDER BY id"#,
+            r#"1,NULL; 2,'c'; 3,'c'; 4,'d'; 5,'d'; 6,'e'; 7,'c'; 8,'c'; 9,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT id FROM t WHERE t.k = o.k ORDER BY 1 DESC LIMIT 1) FROM o ORDER BY id"#,
+            r#"1,NULL; 2,12; 3,12; 4,7; 5,7; 6,9; 7,12; 8,12; 9,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT id FROM t WHERE t.k = o.k ORDER BY at DESC LIMIT 1 OFFSET 1) FROM o ORDER BY id"#,
+            r#"1,NULL; 2,12; 3,12; 4,7; 5,7; 6,NULL; 7,12; 8,12; 9,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT id FROM t WHERE t.k = o.k ORDER BY at DESC LIMIT 0) FROM o ORDER BY id"#,
+            r#"1,NULL; 2,NULL; 3,NULL; 4,NULL; 5,NULL; 6,NULL; 7,NULL; 8,NULL; 9,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT id FROM t WHERE t.k = o.k AND t.at < o.at ORDER BY t.at DESC LIMIT 1) FROM o ORDER BY id"#,
+            r#"1,NULL; 2,1; 3,1; 4,7; 5,3; 6,NULL; 7,NULL; 8,6; 9,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT id FROM t WHERE t.k = o.k AND t.at > o.at ORDER BY t.at LIMIT 1) FROM o ORDER BY id"#,
+            r#"1,NULL; 2,12; 3,12; 4,5; 5,7; 6,NULL; 7,1; 8,NULL; 9,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT id FROM t WHERE t.k = o.k AND t.at >= o.at AND t.at <= o.at + 10 ORDER BY t.at DESC, t.id) FROM o ORDER BY id"#,
+            r#"1,NULL; 2,6; 3,6; 4,NULL; 5,7; 6,NULL; 7,NULL; 8,NULL; 9,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(*) FROM t WHERE t.k = o.k AND t.at > o.at) FROM o ORDER BY id"#,
+            r#"1,0; 2,2; 3,2; 4,1; 5,2; 6,0; 7,4; 8,0; 9,0"#,
+        ),
+        (
+            r#"SELECT id, (SELECT max(at) FROM t WHERE t.k = o.k AND t.at < o.at) FROM o ORDER BY id"#,
+            r#"1,NULL; 2,10; 3,10; 4,7.5; 5,5; 6,NULL; 7,NULL; 8,30; 9,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT min(at) FROM t WHERE t.k = o.k) FROM o ORDER BY id"#,
+            r#"1,NULL; 2,10; 3,10; 4,5; 5,5; 6,NULL; 7,10; 8,10; 9,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT max(at) FROM t WHERE t.k = o.k) FROM o ORDER BY id"#,
+            r#"1,NULL; 2,30; 3,30; 4,'x'; 5,'x'; 6,NULL; 7,30; 8,30; 9,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT sum(id) FROM t WHERE t.k = o.k AND at BETWEEN o.at - 15 AND o.at) FROM o ORDER BY id"#,
+            r#"1,NULL; 2,3; 3,3; 4,10; 5,3; 6,NULL; 7,NULL; 8,21; 9,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT max(t.id) FROM t WHERE t.id < o.id) FROM o ORDER BY id"#,
+            r#"1,NULL; 2,1; 3,2; 4,3; 5,4; 6,5; 7,6; 8,7; 9,8"#,
+        ),
+        (
+            r#"SELECT id, (SELECT n FROM t WHERE t.id < o.id ORDER BY t.id DESC LIMIT 1) FROM o ORDER BY id"#,
+            r#"1,NULL; 2,'a'; 3,'B'; 4,'b'; 5,'c'; 6,NULL; 7,'A'; 8,'d'; 9,'a'"#,
+        ),
+        (
+            r#"SELECT id, (SELECT n FROM t WHERE t.id > o.id ORDER BY t.id LIMIT 1) FROM o ORDER BY id"#,
+            r#"1,'B'; 2,'b'; 3,'c'; 4,NULL; 5,'A'; 6,'d'; 7,'a'; 8,'e'; 9,'C'"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(*) FROM t WHERE t.id > o.at) FROM o ORDER BY id"#,
+            r#"1,0; 2,0; 3,0; 4,4; 5,4; 6,9; 7,10; 8,0; 9,9"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(*) FROM t WHERE t.id BETWEEN o.id - 1.5 AND o.id + 1) FROM o ORDER BY id"#,
+            r#"1,2; 2,3; 3,3; 4,3; 5,3; 6,3; 7,3; 8,3; 9,2"#,
+        ),
+        (
+            r#"SELECT id, (SELECT group_concat(id) FROM t WHERE t.id = o.id + 1) FROM o ORDER BY id"#,
+            r#"1,'2'; 2,'3'; 3,'4'; 4,'5'; 5,'6'; 6,'7'; 7,'8'; 8,'9'; 9,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT n FROM t WHERE t.id = o.id * 2 - 1) FROM o ORDER BY id"#,
+            r#"1,'a'; 2,'b'; 3,NULL; 4,'d'; 5,'e'; 6,NULL; 7,NULL; 8,NULL; 9,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(*) FROM t WHERE t.n = lower(o.n)) FROM o ORDER BY id"#,
+            r#"1,0; 2,3; 3,2; 4,2; 5,1; 6,1; 7,0; 8,2; 9,3"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(*) FROM t WHERE t.n > o.n) FROM o ORDER BY id"#,
+            r#"1,0; 2,6; 3,4; 4,4; 5,1; 6,0; 7,0; 8,2; 9,6"#,
+        ),
+        (
+            r#"SELECT id, (SELECT max(at) FROM t WHERE t.n = o.n COLLATE BINARY) FROM o ORDER BY id"#,
+            r#"1,NULL; 2,10; 3,20; 4,5; 5,NULL; 6,NULL; 7,NULL; 8,NULL; 9,10"#,
+        ),
+        (
+            r#"SELECT id, (SELECT max(n) FROM t WHERE t.k = o.k) FROM o ORDER BY id"#,
+            r#"1,NULL; 2,'C'; 3,'C'; 4,'d'; 5,'d'; 6,'e'; 7,'C'; 8,'C'; 9,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT min(n) FROM t WHERE t.n > o.n) FROM o ORDER BY id"#,
+            r#"1,NULL; 2,'b'; 3,'c'; 4,'c'; 5,'e'; 6,NULL; 7,NULL; 8,'d'; 9,'b'"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(*) FROM t WHERE t.k = o.k AND t.at > NULL) FROM o ORDER BY id"#,
+            r#"1,0; 2,0; 3,0; 4,0; 5,0; 6,0; 7,0; 8,0; 9,0"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(*) FROM t WHERE t.k = o.k AND t.at > 6) FROM o ORDER BY id"#,
+            r#"1,0; 2,4; 3,4; 4,2; 5,2; 6,0; 7,4; 8,4; 9,0"#,
+        ),
+        (
+            r#"SELECT id, (SELECT id FROM t WHERE t.k = o.k AND (t.at > o.at OR t.at IS NULL) ORDER BY t.at LIMIT 1) FROM o ORDER BY id"#,
+            r#"1,NULL; 2,4; 3,4; 4,5; 5,7; 6,9; 7,4; 8,4; 9,NULL"#,
+        ),
+        (
+            r#"SELECT id FROM o WHERE EXISTS (SELECT 1 FROM t WHERE t.k = o.k AND t.at > o.at) ORDER BY id"#,
+            r#"2; 3; 4; 5; 7"#,
+        ),
+        (
+            r#"SELECT id FROM o WHERE NOT EXISTS (SELECT 1 FROM t WHERE t.at < o.at AND t.n = o.n) ORDER BY id"#,
+            r#"1; 5; 6; 7; 9"#,
+        ),
+        (
+            r#"SELECT id, at - (SELECT max(at) FROM t p WHERE p.k = t.k AND p.at < t.at) FROM t ORDER BY id"#,
+            r#"1,NULL; 2,10; 3,NULL; 4,NULL; 5,-7.5; 6,9.5; 7,2.5; 8,NULL; 9,NULL; 12,0.5"#,
+        ),
+        (
+            r#"SELECT id FROM t WHERE at = (SELECT max(at) FROM t p WHERE p.k = t.k) ORDER BY id"#,
+            r#"5; 6"#,
+        ),
+        (
+            r#"SELECT id FROM t WHERE id = (SELECT id FROM t p WHERE p.k = t.k ORDER BY at DESC, id LIMIT 1) ORDER BY id"#,
+            r#"5; 6; 9"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
 /// Steps charged by `sql` on a database of 2,000 users and 6,000 posts.
 fn steps_for(sql: &str) -> u64 {
     let meter = Arc::new(BudgetMeter::new(ResourceLimits::default()));
@@ -4432,5 +4608,39 @@ fn steps_for_reading_rows_stay_the_same() {
         let got = conn.execute(sql).unwrap();
         assert_eq!(got.rows.len(), rows, "{sql}");
         assert_eq!(meter.usage().steps - before, steps, "{sql}");
+    }
+}
+
+/// A correlated subquery reads the rows it asks for, not the whole group they are in.
+#[test]
+fn correlated_ranges_do_not_read_whole_groups() {
+    let meter = Arc::new(BudgetMeter::new(ResourceLimits::default()));
+    let mut conn = SqliteConnection::open_in_memory(ConnectionOptions {
+        meter: Some(meter.clone()),
+        ..ConnectionOptions::default()
+    })
+    .unwrap();
+    for sql in [
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, k INT, at INT, x INT)",
+        "CREATE INDEX t_at ON t(k, at)",
+        "INSERT INTO t WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000) \
+         SELECT i, i % 2, i, i % 7 FROM n",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    for (sql, expected) in [
+        ("SELECT count(*) FROM t o WHERE EXISTS (SELECT 1 FROM t WHERE t.k = o.k AND t.at > o.at)", 2998),
+        ("SELECT sum((SELECT at FROM t WHERE t.k = o.k AND t.at > o.at LIMIT 1) - at) FROM t o", 5996),
+        ("SELECT sum(at - (SELECT at FROM t WHERE t.k = o.k AND t.at < o.at ORDER BY at DESC LIMIT 1)) FROM t o", 5996),
+        ("SELECT sum(at - (SELECT max(at) FROM t WHERE t.k = o.k AND t.at < o.at)) FROM t o", 5996),
+        ("SELECT sum((SELECT count(*) FROM t WHERE t.k = o.k AND t.at BETWEEN o.at - 4 AND o.at)) FROM t o", 8994),
+        ("SELECT sum(id - (SELECT id FROM t WHERE t.id < o.id ORDER BY id DESC LIMIT 1)) FROM t o", 2999),
+        ("SELECT sum((SELECT at FROM t WHERE t.k = o.k ORDER BY at DESC LIMIT 1) = 3000 - k) FROM t o", 3000),
+    ] {
+        let before = meter.usage().steps;
+        let rows = conn.execute(sql).unwrap().rows;
+        assert_eq!(rows[0][0].as_i64(), Some(expected), "{sql}");
+        let steps = meter.usage().steps - before;
+        assert!(steps < 3000 * 100, "{steps} steps for {sql}");
     }
 }

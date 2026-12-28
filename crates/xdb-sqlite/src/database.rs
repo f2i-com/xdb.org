@@ -1613,6 +1613,14 @@ impl IndexEntryCursor {
         Ok(self.valid)
     }
 
+    /// Position on the first entry in index B-tree order; `false` if the index is empty.
+    pub(crate) fn first(&mut self) -> SqliteResult<bool> {
+        self.check_open()?;
+        self.started = true;
+        self.valid = self.cur.first()?;
+        Ok(self.valid)
+    }
+
     /// Position on the last entry in index B-tree order; `false` if the index is empty.
     pub fn last(&mut self) -> SqliteResult<bool> {
         self.check_open()?;
@@ -1639,14 +1647,6 @@ impl IndexEntryCursor {
         self.started = true;
         self.valid = self.cur.seek_key(key, op)?;
         Ok(self.valid)
-    }
-
-    /// Do the first columns of the current entry equal the values of `key`?
-    pub(crate) fn starts_with(&mut self, key: &mut crate::access::SearchKey) -> SqliteResult<bool> {
-        self.check_open()?;
-        key.eq_seen = false;
-        self.cur.compare_current(key)?;
-        Ok(key.eq_seen)
     }
 
     /// Compare the current entry with `key`: negative if the entry is less.
