@@ -92,6 +92,92 @@ impl QueryExec<'_> {
     }
 }
 
+impl QueryExec<'_> {
+    /// Does a walk by `hint`, which has the order of the first term, have the order of all `terms`
+    /// too? The terms after the first have to be the next columns of its index. Rows that are equal
+    /// by all terms have to come in rowid order, or there must be none because the rowid is a term.
+    pub(super) fn walk_has_order(
+        &self,
+        core: &SelectCore,
+        terms: &[OrderingTerm],
+        tmeta: &TableMeta,
+        alias: &str,
+        hint: &TableScanHint,
+    ) -> bool {
+        let (name, fixed) = match hint {
+            TableScanHint::IndexOrder { index_name, .. }
+            | TableScanHint::IndexRange { index_name, .. } => (index_name, 0),
+            TableScanHint::IndexEq { index_name, values }
+            | TableScanHint::IndexEqRange {
+                index_name, values, ..
+            } => (index_name, values.len()),
+            _ => return false,
+        };
+        let Some(ix) = tmeta.indexes.iter().find(|ix| ix.name == *name) else {
+            return false;
+        };
+        if !tmeta.has_rowid || ix.partial {
+            return false;
+        }
+        let mut backward = None;
+        for (at, term) in (fixed..).zip(terms) {
+            let Some(term) = self.order_term(core, term) else {
+                return false;
+            };
+            // The rowid follows the last key column.
+            let is_last = at == ix.key_columns.len();
+            let key = ix.key_columns.get(at).copied();
+            let against = term.desc != ix.key_desc.get(at).copied().unwrap_or(false);
+            if *backward.get_or_insert(against) != against {
+                return false;
+            }
+            if is_rowid_column_ref(term.expr, tmeta, alias) {
+                return is_last || key.is_some_and(|key| key.is_some() && is_rowid(tmeta, key));
+            }
+            let Some(column) = match_table_col_ref(term.expr, tmeta, alias) else {
+                return false;
+            };
+            let collation = term
+                .collation
+                .unwrap_or(tmeta.columns[column].collation.as_str());
+            let is_builtin = matches!(
+                self.options.collations.find(collation),
+                Some(Collation::Builtin { .. })
+            );
+            if key != Some(Some(column))
+                || !ix.key_collations[at].eq_ignore_ascii_case(collation)
+                || !is_builtin
+                || term.nulls_first == term.desc
+            {
+                return false;
+            }
+        }
+        fixed + terms.len() == ix.key_columns.len() && backward == Some(false)
+    }
+
+    /// The walk of a whole index that has the order of all `terms`, of which there are several.
+    pub(super) fn index_with_order(
+        &self,
+        core: &SelectCore,
+        terms: &[OrderingTerm],
+        tmeta: &TableMeta,
+        alias: &str,
+    ) -> Option<TableScanHint> {
+        if terms.len() < 2 {
+            return None;
+        }
+        tmeta.indexes.iter().find_map(|ix| {
+            let hint = TableScanHint::IndexOrder {
+                index_name: ix.name.clone(),
+                desc: false,
+                limit: usize::MAX,
+            };
+            self.walk_has_order(core, terms, tmeta, alias, &hint)
+                .then_some(hint)
+        })
+    }
+}
+
 /// Is this column (`None` for the rowid itself) the rowid?
 pub(super) fn is_rowid(tmeta: &TableMeta, column: Option<usize>) -> bool {
     column.is_none() || column == tmeta.ipk_column

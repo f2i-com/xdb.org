@@ -3283,6 +3283,176 @@ fn offsets_match_sqlite() {
     check(&setup, &cases, None);
 }
 
+/// Several terms, with an index that has their order and without.
+#[test]
+fn orders_by_several_terms_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE t(id INTEGER PRIMARY KEY, a, b TEXT COLLATE NOCASE, c INT)"#,
+        r#"CREATE INDEX t_a_id ON t(a, id)"#,
+        r#"CREATE INDEX t_ba ON t(b, a DESC)"#,
+        r#"CREATE INDEX t_c ON t(c)"#,
+        r#"CREATE INDEX t_ca ON t(c, a, id DESC)"#,
+        r#"WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 600) INSERT INTO t SELECT i, CASE WHEN i % 11 = 0 THEN NULL ELSE i * 31 % 40 END, substr('aAbBcC', 1 + i * 13 % 6, 1) || (i % 4), i * 37 % 7 FROM n"#,
+        r#"DELETE FROM t WHERE id BETWEEN 200 AND 260"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT id, a FROM t ORDER BY a, id LIMIT 4 OFFSET 200"#,
+            r#"172,12; 292,12; 332,12; 372,12"#,
+        ),
+        (
+            r#"SELECT id, a FROM t ORDER BY a DESC, id DESC LIMIT 4 OFFSET 200"#,
+            r#"353,23; 313,23; 273,23; 193,23"#,
+        ),
+        (
+            r#"SELECT id, a FROM t ORDER BY a DESC, id LIMIT 4 OFFSET 200"#,
+            r#"313,23; 353,23; 393,23; 433,23"#,
+        ),
+        (
+            r#"SELECT id, a FROM t ORDER BY a, rowid, b LIMIT 3 OFFSET 45"#,
+            r#"561,NULL; 572,NULL; 583,NULL"#,
+        ),
+        (
+            r#"SELECT id, a FROM t ORDER BY a NULLS LAST, id LIMIT 3 OFFSET 490"#,
+            r#"11,NULL; 22,NULL; 33,NULL"#,
+        ),
+        (
+            r#"SELECT id, b, a FROM t ORDER BY b, a DESC, id LIMIT 4 OFFSET 100"#,
+            r#"450,'a2',30; 570,'a2',30; 6,'a2',26; 126,'a2',26"#,
+        ),
+        (
+            r#"SELECT id, b, a FROM t ORDER BY b DESC, a, id DESC LIMIT 4 OFFSET 100"#,
+            r#"137,'C1',7; 17,'C1',7; 581,'C1',11; 461,'C1',11"#,
+        ),
+        (
+            r#"SELECT id, b, a FROM t ORDER BY b DESC, a, id LIMIT 4 OFFSET 100"#,
+            r#"377,'C1',7; 497,'C1',7; 101,'C1',11; 461,'C1',11"#,
+        ),
+        (
+            r#"SELECT id, b, a FROM t ORDER BY b COLLATE BINARY, a DESC, id LIMIT 4 OFFSET 100"#,
+            r#"441,'B1',31; 117,'B1',27; 357,'B1',27; 477,'B1',27"#,
+        ),
+        (
+            r#"SELECT id, c, a FROM t ORDER BY c, a, id DESC LIMIT 4 OFFSET 300"#,
+            r#"285,3,35; 5,3,35; 516,3,36; 467,3,37"#,
+        ),
+        (
+            r#"SELECT id, c, a FROM t ORDER BY c, a, id LIMIT 4 OFFSET 300"#,
+            r#"285,3,35; 565,3,35; 516,3,36; 467,3,37"#,
+        ),
+        (
+            r#"SELECT id AS n, c AS a FROM t ORDER BY a, n LIMIT 4 OFFSET 300"#,
+            r#"558,3; 565,3; 572,3; 579,3"#,
+        ),
+        (
+            r#"SELECT id FROM t WHERE c = 3 ORDER BY a, id DESC LIMIT 4 OFFSET 50"#,
+            r#"313; 544; 446; 166"#,
+        ),
+        (
+            r#"SELECT id FROM t WHERE c = 3 ORDER BY a DESC, id LIMIT 4 OFFSET 50"#,
+            r#"159; 439; 488; 537"#,
+        ),
+        (
+            r#"SELECT id, a FROM t WHERE c > 3 ORDER BY a, id LIMIT 4 OFFSET 100"#,
+            r#"185,15; 265,15; 345,15; 465,15"#,
+        ),
+        (
+            r#"SELECT id, a FROM t WHERE b = 'A1' ORDER BY a DESC, id LIMIT 4 OFFSET 20"#,
+            r#"553,23; 109,19; 349,19; 469,19"#,
+        ),
+        (
+            r#"SELECT id, a FROM t WHERE a > 30 ORDER BY a, id LIMIT 4 OFFSET 70"#,
+            r#"516,36; 556,36; 596,36; 27,37"#,
+        ),
+        (
+            r#"SELECT id, a FROM t WHERE length(b) = 2 AND c < 2 ORDER BY a, id LIMIT 3 OFFSET 140"#,
+            r#"476,36; 67,37; 147,37"#,
+        ),
+        (
+            r#"SELECT id, a FROM t NOT INDEXED ORDER BY a, id LIMIT 4 OFFSET 200"#,
+            r#"172,12; 292,12; 332,12; 372,12"#,
+        ),
+        (
+            r#"SELECT id, a FROM t INDEXED BY t_c ORDER BY a, id LIMIT 4 OFFSET 200"#,
+            r#"172,12; 292,12; 332,12; 372,12"#,
+        ),
+        (
+            r#"SELECT count(*), sum(id) FROM (SELECT id FROM t ORDER BY a, id LIMIT -1 OFFSET 530)"#,
+            r#"9,3601"#,
+        ),
+        (r#"SELECT id FROM t ORDER BY a, id LIMIT 0 OFFSET 5"#, r#""#),
+        (
+            r#"SELECT id, a FROM t ORDER BY a, id LIMIT 3 OFFSET 0"#,
+            r#"11,NULL; 22,NULL; 33,NULL"#,
+        ),
+        (
+            r#"SELECT id, a, sum(id) OVER (ORDER BY id) FROM t ORDER BY a, id LIMIT 2 OFFSET 200"#,
+            r#"172,12,14878; 292,12,28748"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
+/// Plans say which index gives the first rows without sorting.
+#[test]
+fn plans_for_first_rows_match_sqlite() {
+    let mut conn = SqliteConnection::open_in_memory(ConnectionOptions::default()).unwrap();
+    for sql in [
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a, b TEXT, c)",
+        "CREATE INDEX t_a ON t(a)",
+        "CREATE INDEX t_bc ON t(b, c DESC)",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    for (sql, expected) in [
+        (
+            "SELECT * FROM t ORDER BY a LIMIT 5",
+            "SCAN t USING INDEX t_a",
+        ),
+        (
+            "SELECT * FROM t ORDER BY a DESC LIMIT 5 OFFSET 2",
+            "SCAN t USING INDEX t_a",
+        ),
+        (
+            "SELECT * FROM t ORDER BY a, id LIMIT 5",
+            "SCAN t USING INDEX t_a",
+        ),
+        (
+            "SELECT * FROM t ORDER BY a DESC, id DESC LIMIT 5",
+            "SCAN t USING INDEX t_a",
+        ),
+        (
+            "SELECT id, a FROM t ORDER BY a, id LIMIT 5",
+            "SCAN t USING COVERING INDEX t_a",
+        ),
+        (
+            "SELECT * FROM t ORDER BY b, c DESC LIMIT 5",
+            "SCAN t USING INDEX t_bc",
+        ),
+        (
+            "SELECT * FROM t ORDER BY b DESC, c, id DESC LIMIT 5",
+            "SCAN t USING INDEX t_bc",
+        ),
+        (
+            "SELECT * FROM t WHERE a = 1 ORDER BY id LIMIT 5",
+            "SEARCH t USING INDEX t_a (a=?)",
+        ),
+        (
+            "SELECT * FROM t NOT INDEXED ORDER BY a, id LIMIT 5",
+            "SCAN t; USE TEMP B-TREE FOR ORDER BY",
+        ),
+        (
+            "SELECT * FROM t ORDER BY c LIMIT 5",
+            "SCAN t; USE TEMP B-TREE FOR ORDER BY",
+        ),
+        ("SELECT * FROM t ORDER BY id DESC LIMIT 5", "SCAN t"),
+    ] {
+        let plan = conn.query(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let steps: Vec<&str> = plan.rows.iter().map(|r| r[3].as_str().unwrap()).collect();
+        assert_eq!(steps.join("; "), expected, "{sql}");
+    }
+}
+
 /// The SQL text that is stored after `ALTER TABLE` and for `CREATE TABLE … AS`.
 #[test]
 fn altered_schemas_match_sqlite() {
@@ -10973,6 +11143,9 @@ fn first_rows_of_a_join_do_not_need_the_whole_join() {
         ("SELECT p.id, u.name FROM p LEFT JOIN u ON u.id = p.uid ORDER BY p.at", "LIMIT 10 OFFSET 10"),
         ("SELECT p.id FROM p WHERE st <> 'draft' ORDER BY at DESC, id", "LIMIT 20"),
         ("SELECT p.id FROM p ORDER BY at DESC, id", "LIMIT 20"),
+        ("SELECT p.id, uid FROM p ORDER BY at, id", "LIMIT 20 OFFSET 3000"),
+        ("SELECT p.id, uid FROM p ORDER BY at DESC, id DESC", "LIMIT 20 OFFSET 3000"),
+        ("SELECT p.id, uid FROM p ORDER BY st, at DESC, id", "LIMIT 20 OFFSET 3000"),
     ] {
         let (all_rows, all) = steps(query);
         let (rows, few) = steps(&format!("{query} {limit}"));

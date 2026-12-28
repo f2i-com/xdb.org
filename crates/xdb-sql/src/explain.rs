@@ -3,13 +3,14 @@
 
 use xdb_core::{Meter, SqlValue};
 use xdb_parser::{
-    join_flag, BinaryOp, CompoundOperator, DistinctKind, Expr, FromSource, OrderingTerm,
-    ParseOptions, ResultColumn, SelectBody, SelectCore, SelectStmt, SortOrder, Statement,
-    WindowDefinition, WindowRef, WindowSpec, WithClause,
+    join_flag, BinaryOp, CompoundOperator, DistinctKind, Expr, FromSource, FromTable, LimitClause,
+    Name, OrderingTerm, ParseOptions, ResultColumn, SelectBody, SelectCore, SelectStmt, SortOrder,
+    Statement, WindowDefinition, WindowRef, WindowSpec, WithClause,
 };
 
 use crate::catalog::{IndexMeta, QueryOptions, QueryParams, QueryResult, SqlCatalog, TableMeta};
 use crate::errors::{SqlError, SqlResult};
+use crate::eval::expr_contains_aggregate;
 
 const MAX_EQP_VIEW_DEPTH: usize = 64;
 const MAX_EQP_EXPR_DEPTH: usize = 1000;
@@ -298,7 +299,13 @@ impl<'a> EqpBuilder<'a> {
                 let _ = self.push_with(with, parent)?;
             }
             let has_order_by = sel.order_by.is_some() || sel.order_by_all.is_some();
-            self.explain_body(&sel.body, parent, has_order_by, sel.order_by.as_deref())?;
+            self.explain_body(
+                &sel.body,
+                parent,
+                has_order_by,
+                sel.order_by.as_deref(),
+                sel.limit.as_ref(),
+            )?;
             if let Some(ref obs) = sel.order_by {
                 for ot in obs {
                     self.explain_expr_subqueries(&ot.expr, parent, 0)?;
@@ -323,11 +330,12 @@ impl<'a> EqpBuilder<'a> {
         parent: i64,
         has_order_by: bool,
         order_by: Option<&[OrderingTerm]>,
+        limit: Option<&LimitClause>,
     ) -> SqlResult<()> {
         self.charge_step()?;
         match body {
             SelectBody::Core(core) => {
-                let single_plan = self.explain_core(core, order_by, parent)?;
+                let single_plan = self.explain_core(core, order_by, limit, parent)?;
                 let order_satisfied = match (&single_plan, order_by) {
                     (Some((tbl, alias, access)), Some(obs)) if !obs.is_empty() => {
                         order_by_satisfied_by_single_table(core, tbl, alias, access, obs)
@@ -378,7 +386,7 @@ impl<'a> EqpBuilder<'a> {
                 terms.reverse();
                 let cmp_id = self.emit(parent, "COMPOUND QUERY")?;
                 let left_id = self.emit(cmp_id, "LEFT-MOST SUBQUERY")?;
-                self.explain_body(terms[0].1, left_id, false, None)?;
+                self.explain_body(terms[0].1, left_id, false, None, None)?;
                 for (op_opt, branch) in &terms[1..] {
                     let op_label = match op_opt.expect("compound op") {
                         CompoundOperator::Union => "UNION USING TEMP B-TREE",
@@ -387,7 +395,7 @@ impl<'a> EqpBuilder<'a> {
                         CompoundOperator::Except => "EXCEPT USING TEMP B-TREE",
                     };
                     let right_id = self.emit(cmp_id, op_label)?;
-                    self.explain_body(branch, right_id, false, None)?;
+                    self.explain_body(branch, right_id, false, None, None)?;
                 }
                 if has_order_by {
                     self.emit(cmp_id, "USE TEMP B-TREE FOR ORDER BY")?;
@@ -401,6 +409,7 @@ impl<'a> EqpBuilder<'a> {
         &mut self,
         core: &SelectCore,
         order_by: Option<&[OrderingTerm]>,
+        limit: Option<&LimitClause>,
         parent: i64,
     ) -> SqlResult<Option<(std::sync::Arc<TableMeta>, String, ChosenAccess)>> {
         let extra_refs = ExtraRefs {
@@ -418,8 +427,18 @@ impl<'a> EqpBuilder<'a> {
         let single_plan = if let Some(ref from) = core.from {
             let mut from_tables: Vec<(String, std::sync::Arc<TableMeta>)> = Vec::new();
             self.collect_from_tables(from, &mut from_tables, 0)?;
+            let in_order = match (from, order_by, limit, from_tables.as_slice()) {
+                (FromSource::Table(ft), Some(obs), Some(limit), [(alias, tbl)]) => self
+                    .index_walked_for_limit(core, ft, obs, limit, tbl, alias)
+                    .map(|index| {
+                        let mut ft = ft.clone();
+                        ft.indexed_by = Some(index);
+                        FromSource::Table(ft)
+                    }),
+                _ => None,
+            };
             self.explain_from(
-                from,
+                in_order.as_ref().unwrap_or(from),
                 &preds,
                 &[],
                 Some((&core.columns, &extra_refs)),
@@ -460,6 +479,56 @@ impl<'a> EqpBuilder<'a> {
             self.emit(parent, "USE TEMP B-TREE FOR DISTINCT")?;
         }
         Ok(single_plan)
+    }
+
+    /// The index that is read from its start or its end to have the first rows by `ORDER BY`
+    /// without sorting. This is for queries without a `WHERE`: with one, it depends on the data.
+    fn index_walked_for_limit(
+        &self,
+        core: &SelectCore,
+        ft: &FromTable,
+        obs: &[OrderingTerm],
+        limit: &LimitClause,
+        tbl: &TableMeta,
+        alias: &str,
+    ) -> Option<Name> {
+        let aggregates = core.columns.iter().any(|rc| {
+            matches!(rc, ResultColumn::Expr(re) if expr_contains_aggregate(&re.expr, self.options))
+        });
+        if core.where_clause.is_some()
+            || core.having.is_some()
+            || aggregates
+            || ft.indexed_by.is_some()
+            || ft.not_indexed
+            || !tbl.has_rowid
+            || tbl.columns.iter().any(|c| c.is_generated)
+            || matches!(*limit.count, Expr::Unary { .. })
+        {
+            return None;
+        }
+        let by_rowid = |ot: &OrderingTerm| is_rowid_ref(unwrap_collate(&ot.expr).0, tbl, alias);
+        if obs.first().is_none_or(by_rowid) {
+            return None;
+        }
+        let has_order = |ix: &&IndexMeta| {
+            let access = ChosenAccess::Index {
+                key_columns: ix.key_columns.clone(),
+                key_collations: ix.key_collations.clone(),
+                key_desc: ix.key_desc.clone(),
+                eq_prefix_len: 0,
+            };
+            let forward =
+                (obs[0].order == Some(SortOrder::Desc)) == ix.key_desc.first().is_some_and(|d| *d);
+            !ix.partial
+                && order_by_satisfied_by_single_table(core, tbl, alias, &access, obs)
+                && (obs.len() == 1
+                    || obs.iter().any(by_rowid)
+                    || (obs.len() == ix.key_columns.len() && forward))
+        };
+        tbl.indexes.iter().find(has_order).map(|ix| Name {
+            name: ix.name.clone(),
+            ..ft.name.clone()
+        })
     }
 
     fn explain_window_spec_subqueries(
@@ -1790,13 +1859,18 @@ fn order_by_satisfied_by_single_table(
                 return false;
             }
             let k = eq_prefix_len + i;
-            let Some(Some(kcid)) = key_columns.get(k) else {
-                return false;
-            };
             let (inner, explicit_coll) = unwrap_collate(&ot.expr);
             if order_by_unqual_shadowed_by_alias(core, inner) {
                 return false;
             }
+            // The rowid follows the last key column, and settles the order.
+            if k == key_columns.len() && k > 0 && is_rowid_ref(inner, tbl, alias) {
+                let forward = ot.order != Some(SortOrder::Desc);
+                return dir_match.is_none_or(|prev| prev == forward);
+            }
+            let Some(Some(kcid)) = key_columns.get(k) else {
+                return false;
+            };
             if col_ref_cid(inner, tbl, alias) != Some(*kcid) {
                 return false;
             }
