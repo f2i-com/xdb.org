@@ -74,6 +74,26 @@ pub(crate) fn common_scalar(lower_name: &str, arity: usize) -> Option<ScalarFn> 
     })
 }
 
+/// Is the result of a core function one of its arguments, and that argument JSON?
+pub(crate) fn returns_json_argument(
+    name: &str,
+    args: &[SqlValue],
+    ctx: &FunctionContext<'_>,
+) -> bool {
+    if !ctx.has_json_args() {
+        return false;
+    }
+    let is = |s: &str| name.eq_ignore_ascii_case(s);
+    let index = if is("nullif") || is("likely") || is("unlikely") || is("likelihood") {
+        Some(0)
+    } else if args.len() > 1 && (is("min") || is("max")) {
+        minmax_index(args, ctx, is("max"))
+    } else {
+        None
+    };
+    index.is_some_and(|i| ctx.arg_is_json(i))
+}
+
 /// Dispatch any SQLite core scalar function by lowercase ASCII name.
 /// Returns `Ok(None)` if not a core scalar function.
 pub fn call_core_scalar(
@@ -1167,13 +1187,18 @@ fn concat_ws_fn(args: &[SqlValue], ctx: &FunctionContext<'_>) -> SqlResult<SqlVa
 }
 
 fn minmax_scalar(args: &[SqlValue], ctx: &FunctionContext<'_>, is_max: bool) -> SqlValue {
+    minmax_index(args, ctx, is_max).map_or(SqlValue::Null, |i| args[i].clone())
+}
+
+/// Which argument is the smallest or largest? `None` if one is NULL.
+fn minmax_index(args: &[SqlValue], ctx: &FunctionContext<'_>, is_max: bool) -> Option<usize> {
     if args[0].is_null() {
-        return SqlValue::Null;
+        return None;
     }
     let mut best = 0usize;
     for i in 1..args.len() {
         if args[i].is_null() {
-            return SqlValue::Null;
+            return None;
         }
         let cmp = mem_compare(&args[best], &args[i], ctx.collation);
         let better = if is_max {
@@ -1185,7 +1210,7 @@ fn minmax_scalar(args: &[SqlValue], ctx: &FunctionContext<'_>, is_max: bool) -> 
             best = i;
         }
     }
-    args[best].clone()
+    Some(best)
 }
 
 fn is_id_byte(c: u8) -> bool {

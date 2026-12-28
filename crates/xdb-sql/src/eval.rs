@@ -1152,12 +1152,11 @@ pub fn eval_expr_tagged(
                     return Ok((val, false));
                 }
             }
-            let (v, _) = eval_expr_tagged(operand, scopes, env)?;
-            let out = match op {
-                UnaryOp::Pos => v,
-                _ => unary_value(*op, &v, env),
-            };
-            Ok((out, false))
+            let (v, is_json) = eval_expr_tagged(operand, scopes, env)?;
+            Ok(match op {
+                UnaryOp::Pos => (v, is_json),
+                _ => (unary_value(*op, &v, env), false),
+            })
         }
         Expr::Binary {
             op, left, right, ..
@@ -1412,10 +1411,13 @@ pub fn eval_expr_tagged(
         Expr::Cast {
             operand, type_name, ..
         } => {
-            let (v, _) = eval_expr_tagged(operand, scopes, env)?;
+            let (v, is_json) = eval_expr_tagged(operand, scopes, env)?;
             let decl = type_name.as_ref().map_or("", |t| t.text.as_str());
             let enc = env.options.collations.encoding();
-            Ok((cast_to_type(v, decl.as_bytes(), enc), false))
+            let v = cast_to_type(v, decl.as_bytes(), enc);
+            // Text cast to text is what it was. Everything else JSON is cast to is not text.
+            let is_json = is_json && matches!(v, SqlValue::Text(_));
+            Ok((v, is_json))
         }
         Expr::Collate {
             operand, collation, ..

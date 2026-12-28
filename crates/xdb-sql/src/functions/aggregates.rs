@@ -35,6 +35,11 @@ pub trait AggregateAcc: std::fmt::Debug {
         self.value(ctx)
     }
 
+    /// Is the result JSON, so that `json_array()` and its like do not quote it?
+    fn is_json(&self) -> bool {
+        false
+    }
+
     /// SQLite `sqlite3SkipAccumulatorLoad` hint for single `min(x)`/`max(x)` queries:
     /// true if the most recent `step()` did NOT establish a new minimum/maximum.
     fn skip_bare_column_load(&self) -> bool {
@@ -467,6 +472,7 @@ impl AggregateAcc for SumAcc {
 struct MinMaxAcc {
     is_max: bool,
     best: Option<SqlValue>,
+    best_is_json: bool,
     skip_load: bool,
 }
 
@@ -475,6 +481,7 @@ impl MinMaxAcc {
         Self {
             is_max,
             best: None,
+            best_is_json: false,
             skip_load: false,
         }
     }
@@ -490,12 +497,14 @@ impl AggregateAcc for MinMaxAcc {
             if (self.is_max && cmp == Ordering::Less) || (!self.is_max && cmp == Ordering::Greater)
             {
                 self.best = Some(v.clone());
+                self.best_is_json = ctx.arg_is_json(0);
                 self.skip_load = false;
             } else {
                 self.skip_load = true;
             }
         } else {
             self.best = Some(v.clone());
+            self.best_is_json = ctx.arg_is_json(0);
             self.skip_load = false;
         }
         Ok(())
@@ -503,6 +512,10 @@ impl AggregateAcc for MinMaxAcc {
 
     fn value(&self, _ctx: &FunctionContext<'_>) -> SqlResult<SqlValue> {
         Ok(self.best.clone().unwrap_or(SqlValue::Null))
+    }
+
+    fn is_json(&self) -> bool {
+        self.best_is_json
     }
 
     fn skip_bare_column_load(&self) -> bool {
@@ -804,6 +817,10 @@ impl JsonGroupArrayAcc {
 }
 
 impl AggregateAcc for JsonGroupArrayAcc {
+    fn is_json(&self) -> bool {
+        true
+    }
+
     fn step(&mut self, args: &[SqlValue], ctx: &FunctionContext<'_>) -> SqlResult<()> {
         let is_json = ctx.arg_is_json(0);
         let jv = crate::functions::json::json_value_from_sql_metered(&args[0], is_json, ctx)?;
@@ -856,6 +873,10 @@ impl JsonGroupObjectAcc {
 }
 
 impl AggregateAcc for JsonGroupObjectAcc {
+    fn is_json(&self) -> bool {
+        true
+    }
+
     fn step(&mut self, args: &[SqlValue], ctx: &FunctionContext<'_>) -> SqlResult<()> {
         let Some(k_bytes) = text_bytes_of(&args[0]) else {
             return Ok(());

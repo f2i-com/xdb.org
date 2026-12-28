@@ -119,7 +119,8 @@ struct Place<'p> {
 enum State {
     Count(i64),
     Sum(SumAcc),
-    Extreme(Option<SqlValue>),
+    /// The value, and whether it is JSON.
+    Extreme(Option<SqlValue>, bool),
     Other(Box<dyn AggregateAcc>),
 }
 
@@ -773,7 +774,7 @@ impl Groups<'_> {
             self.states.push(match call.kind {
                 Kind::Count => State::Count(0),
                 Kind::Sum(kind) => State::Sum(SumAcc::new(kind)),
-                Kind::Extreme { .. } => State::Extreme(None),
+                Kind::Extreme { .. } => State::Extreme(None, false),
                 Kind::Other => State::Other(plan.options.functions.create_aggregate(
                     &call.call.name.name,
                     call.call.args.len(),
@@ -903,7 +904,7 @@ impl OnlineAggregation<'_, '_> {
                 match state {
                     State::Count(n) => *n += 1,
                     State::Other(acc) => acc.step(&[], &env.fn_ctx)?,
-                    State::Sum(_) | State::Extreme(_) => {}
+                    State::Sum(_) | State::Extreme(..) => {}
                 }
                 continue;
             };
@@ -924,7 +925,7 @@ impl OnlineAggregation<'_, '_> {
                     acc.step_value(&v, options.collations.encoding());
                     false
                 }
-                State::Extreme(best) => {
+                State::Extreme(best, best_is_json) => {
                     let wanted = match call.kind {
                         Kind::Extreme { max: true } => Ordering::Greater,
                         _ => Ordering::Less,
@@ -939,6 +940,7 @@ impl OnlineAggregation<'_, '_> {
                         mem.reserve(estimate_value_bytes(&v))?;
                         mem.release(best.as_ref().map_or(0, estimate_value_bytes));
                         *best = Some(v.into_owned());
+                        *best_is_json = is_json;
                     }
                     decides
                 }
@@ -996,7 +998,8 @@ impl OnlineAggregation<'_, '_> {
                 done.push(match state {
                     State::Other(acc) => {
                         let ctx = env.fn_ctx.with_collation_and_json_mask(call.collation, 0);
-                        State::Extreme(Some(acc.finalize(&ctx)?))
+                        let is_json = acc.is_json();
+                        State::Extreme(Some(acc.finalize(&ctx)?), is_json)
                     }
                     state => state,
                 });
@@ -1004,15 +1007,15 @@ impl OnlineAggregation<'_, '_> {
             let mut results =
                 PrecomputedRow::with_capacity(plan.places.len() + plan.key_items.len());
             for place in &plan.places {
-                let v = match (&mut done[place.state], place.kind) {
-                    (State::Count(n), _) => SqlValue::Int(*n),
-                    (State::Sum(acc), Kind::Sum(kind)) => acc.value_as(kind)?,
-                    (State::Extreme(v), _) if place.last => v.take().unwrap_or(SqlValue::Null),
-                    (State::Extreme(v), _) => v.clone().unwrap_or(SqlValue::Null),
-                    (State::Sum(_) | State::Other(_), _) => SqlValue::Null,
+                let (v, is_json) = match (&mut done[place.state], place.kind) {
+                    (State::Count(n), _) => (Some(SqlValue::Int(*n)), false),
+                    (State::Sum(acc), Kind::Sum(kind)) => (Some(acc.value_as(kind)?), false),
+                    (State::Extreme(v, is_json), _) if place.last => (v.take(), *is_json),
+                    (State::Extreme(v, is_json), _) => (v.clone(), *is_json),
+                    (State::Sum(_) | State::Other(_), _) => (None, false),
                 };
-                let (span, name) = (place.call.span, &place.call.name.name);
-                results.push(span.start, span.end, v, is_json_aggregate_name(name));
+                let span = place.call.span;
+                results.push(span.start, span.end, v.unwrap_or(SqlValue::Null), is_json);
             }
             key.clear();
             key.extend(keys.by_ref().take(plan.keys.len()));

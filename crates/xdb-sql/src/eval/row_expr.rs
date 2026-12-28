@@ -18,8 +18,8 @@ use super::{
 };
 use crate::errors::SqlResult;
 use crate::functions::{
-    common_scalar, like_values, CompareInfo, LikePattern, ScalarFn, GLOB_INFO, LIKE_CASE_SENSITIVE_INFO,
-    LIKE_INFO,
+    common_scalar, like_values, returns_json_argument, CompareInfo, LikePattern, ScalarFn,
+    GLOB_INFO, LIKE_CASE_SENSITIVE_INFO, LIKE_INFO,
 };
 
 /// An expression prepared for evaluation on many rows.
@@ -310,7 +310,7 @@ impl<'env> Node<'_, 'env> {
                 let v = scopes[*scope].values.get(*col).unwrap_or(&NULL);
                 (Cow::Borrowed(v), false)
             }
-            Self::Unary(UnaryOp::Pos, operand) => (operand.value(scopes, env)?, false),
+            Self::Unary(UnaryOp::Pos, operand) => operand.eval(scopes, env)?,
             Self::Unary(op, operand) => {
                 let v = operand.value(scopes, env)?;
                 plain(unary_value(*op, &v, env))
@@ -374,7 +374,7 @@ impl<'env> Node<'_, 'env> {
                 plain(truth(Some(v.is_null() != *not)))
             }
             Self::Cast(aff, operand) => {
-                let v = operand.value(scopes, env)?;
+                let (v, is_json) = operand.eval(scopes, env)?;
                 let enc = env.options.collations.encoding();
                 let same = matches!(
                     (&*v, aff),
@@ -382,7 +382,7 @@ impl<'env> Node<'_, 'env> {
                         | (SqlValue::Text(_), Affinity::Text)
                 );
                 if same {
-                    (v, false)
+                    (v, is_json)
                 } else {
                     let cast = cast_value(v.into_owned(), *aff, enc);
                     plain(cast.expect("a declared type is never FLEXNUM"))
@@ -503,7 +503,7 @@ impl<'env> Call<'_, 'env> {
             .fn_ctx
             .with_collation_and_json_flags(self.collation, json_mask, None);
         match self.function {
-            Some(f) => Ok((f(args, &ctx)?, false)),
+            Some(f) => Ok((f(args, &ctx)?, returns_json_argument(&self.name, args, &ctx))),
             None => env.options.functions.call_scalar(&self.name, args, &ctx),
         }
     }

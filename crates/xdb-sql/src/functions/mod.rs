@@ -20,7 +20,7 @@ use xdb_core::{Meter, SqlValue};
 use crate::errors::{SqlError, SqlResult};
 use crate::utf8::{DEFAULT_MAX_LENGTH, DEFAULT_MAX_LIKE_PATTERN_LENGTH};
 
-pub(crate) use self::core::{common_scalar, ScalarFn};
+pub(crate) use self::core::{common_scalar, returns_json_argument, ScalarFn};
 pub use aggregates::{is_builtin_aggregate, make_builtin_aggregate, AggregateAcc};
 pub use json::{call_builtin_tvf, eval_json_arrow, TableValuedResult};
 pub(crate) use like::{like_values, LikePattern};
@@ -122,6 +122,11 @@ impl<'a> FunctionContext<'a> {
             )));
         }
         Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn has_json_args(&self) -> bool {
+        self.arg_json_mask != 0 || self.arg_json_extra.is_some_and(|s| s.contains(&true))
     }
 
     #[inline]
@@ -297,7 +302,7 @@ impl FunctionRegistry {
             &owned
         };
         if let Some(val) = core::call_core_scalar(lower, args, ctx)? {
-            return Ok((val, false));
+            return Ok((val, core::returns_json_argument(lower, args, ctx)));
         }
         if let Some(val) = math::call_math(lower, args)? {
             return Ok((val, false));

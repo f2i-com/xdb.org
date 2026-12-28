@@ -4148,6 +4148,281 @@ fn correlated_lookups_match_sqlite() {
     check(&setup, &cases, None);
 }
 
+/// What `json_array()` and its like insert as JSON, because it was the unchanged result of a JSON function.
+#[test]
+fn results_stay_json() {
+    let setup = [
+        r#"CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT, g INT)"#,
+        r#"INSERT INTO t VALUES (1,'[1]',1),(2,'[2]',1),(3,NULL,2)"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT json_array(nullif(json('[1]'), 2), nullif('[1]', json('[2]')), nullif(json('[1]'), json('[1]')))"#,
+            r#"'[[1],"[1]",null]'"#,
+        ),
+        (
+            r#"SELECT json_array(+json('[1]'), json('[1]') COLLATE NOCASE, -json('1'), json('[1]') || '')"#,
+            r#"'[[1],[1],-1,"[1]"]'"#,
+        ),
+        (
+            r#"SELECT json_array(likely(json('[1]')), unlikely(json('[1]')), likelihood(json('[1]'), 0.5), likely('[1]'))"#,
+            r#"'[[1],[1],[1],"[1]"]'"#,
+        ),
+        (
+            r#"SELECT json_array(CAST(json('[1]') AS TEXT), CAST(json('[1]') AS VARCHAR(3)), CAST(json('1') AS INT), CAST('[1]' AS TEXT))"#,
+            r#"'[[1],[1],1,"[1]"]'"#,
+        ),
+        (
+            r#"SELECT json_array(max(json('[1]'), json('[2]')), max(json('[1]'), '[2]'), min('[1]', json('[2]')), max(1, json('[1]')), min(1, json('[1]')))"#,
+            r#"'[[2],"[2]","[1]",[1],1]'"#,
+        ),
+        (
+            r#"SELECT json_array(max('[1]', json('[1]')), max(json('[1]'), '[1]'), min('[1]', json('[1]')), max(json('[1]'), json(NULL)))"#,
+            r#"'["[1]",[1],[1],null]'"#,
+        ),
+        (
+            r#"SELECT json_array(coalesce(NULL, json('[1]')), ifnull(json('[1]'), 2), iif(0, 1, json('[1]')), CASE 1 WHEN 1 THEN json('[1]') END)"#,
+            r#"'[[1],[1],[1],[1]]'"#,
+        ),
+        (
+            r#"SELECT json_array(nullif(json(x), 'y'), +json(x), likely(json(x)), CAST(json(x) AS TEXT), max(json(x), '')) FROM t ORDER BY id"#,
+            r#"'[[1],[1],[1],[1],[1]]'; '[[2],[2],[2],[2],[2]]'; '[null,null,null,null,null]'"#,
+        ),
+        (
+            r#"SELECT json_array(max(json(x)), min(json(x)), max(x), max(+json(x)), max(json(x)) FILTER (WHERE id < 2)) FROM t"#,
+            r#"'[[2],[1],"[2]",[2],[1]]'"#,
+        ),
+        (
+            r#"SELECT json_array(max(json(x) ORDER BY id), max(DISTINCT json(x)), coalesce(max(json(x)), 'none')) FROM t"#,
+            r#"'[[2],[2],[2]]'"#,
+        ),
+        (
+            r#"SELECT g, json_object('m', max(json(x)), 'n', count(*)) FROM t GROUP BY g ORDER BY g"#,
+            r#"1,'{"m":[2],"n":2}'; 2,'{"m":null,"n":1}'"#,
+        ),
+        (
+            r#"SELECT g FROM t GROUP BY g HAVING json_array(max(json(x))) = '[[2]]'"#,
+            r#"1"#,
+        ),
+        (
+            r#"SELECT json_array(max(json(x)) OVER (ORDER BY id), first_value(json(x)) OVER (ORDER BY id)) FROM t ORDER BY id"#,
+            r#"'["[1]","[1]"]'; '["[2]","[1]"]'; '["[2]","[1]"]'"#,
+        ),
+        (
+            r#"SELECT json_array(json_group_array(id), json_group_object(id, g), group_concat(json(x))) FROM t"#,
+            r#"'[[1,2,3],{"1":1,"2":1,"3":2},"[1],[2]"]'"#,
+        ),
+        (
+            r#"SELECT json_array((SELECT json(x) FROM t WHERE id = 1), (SELECT json_group_array(id) FROM t))"#,
+            r#"'["[1]","[1,2,3]"]'"#,
+        ),
+        (
+            r#"SELECT json_array(m) FROM (SELECT max(json(x)) AS m FROM t)"#,
+            r#"'["[2]"]'"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
+/// Correlated subqueries with several aggregates, or an expression around them.
+#[test]
+fn correlated_aggregates_match_sqlite() {
+    let setup = [
+        r#"CREATE TABLE t(id INTEGER PRIMARY KEY, k INT, a INT, n TEXT COLLATE NOCASE, j TEXT)"#,
+        r#"CREATE INDEX t_k ON t(k, a)"#,
+        r#"CREATE TABLE o(id INTEGER PRIMARY KEY, k INT, v INT)"#,
+        r#"INSERT INTO t VALUES (1,1,5,'a','[1]'),(2,1,3,'B','{"q":2}'),(3,1,3,'b','3'),(4,2,NULL,'A',NULL),(5,2,7,NULL,'[4]'),(6,2,7,'c','[5]'),(7,4,1,'x','"s"'),(8,1,9,'A','[1]'),(9,NULL,2,'z','[9]')"#,
+        r#"INSERT INTO o VALUES (1,1,4),(2,2,7),(3,3,1),(4,4,0),(5,1,8),(6,NULL,2),(7,2,NULL),(8,1,3)"#,
+    ];
+    let cases = [
+        (
+            r#"SELECT id, (SELECT coalesce(max(a), 0) FROM t WHERE t.k = o.k) FROM o ORDER BY id"#,
+            r#"1,9; 2,7; 3,0; 4,1; 5,9; 6,0; 7,7; 8,9"#,
+        ),
+        (
+            r#"SELECT id, (SELECT coalesce(max(a), o.v) FROM t WHERE t.k = o.k) FROM o ORDER BY id"#,
+            r#"1,9; 2,7; 3,1; 4,1; 5,9; 6,2; 7,7; 8,9"#,
+        ),
+        (
+            r#"SELECT id, (SELECT sum(a) / count(*) FROM t WHERE t.k = o.k) FROM o ORDER BY id"#,
+            r#"1,5; 2,4; 3,NULL; 4,1; 5,5; 6,NULL; 7,4; 8,5"#,
+        ),
+        (
+            r#"SELECT id, (SELECT sum(a) + total(a) - count(a) FROM t WHERE t.k = o.k) FROM o ORDER BY id"#,
+            r#"1,36.0; 2,26.0; 3,NULL; 4,1.0; 5,36.0; 6,NULL; 7,26.0; 8,36.0"#,
+        ),
+        (
+            r#"SELECT id, (SELECT min(a) || '-' || max(a) FROM t WHERE t.k = o.k) FROM o ORDER BY id"#,
+            r#"1,'3-9'; 2,'7-7'; 3,NULL; 4,'1-1'; 5,'3-9'; 6,NULL; 7,'7-7'; 8,'3-9'"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(DISTINCT a) FROM t WHERE t.k = o.k) FROM o ORDER BY id"#,
+            r#"1,3; 2,1; 3,0; 4,1; 5,3; 6,0; 7,1; 8,3"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(DISTINCT n) FROM t WHERE t.k = o.k) FROM o ORDER BY id"#,
+            r#"1,2; 2,2; 3,0; 4,1; 5,2; 6,0; 7,2; 8,2"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(DISTINCT n COLLATE BINARY) FROM t WHERE t.k = o.k) FROM o ORDER BY id"#,
+            r#"1,4; 2,2; 3,0; 4,1; 5,4; 6,0; 7,2; 8,4"#,
+        ),
+        (
+            r#"SELECT id, (SELECT sum(DISTINCT a) FROM t WHERE t.k = o.k) FROM o ORDER BY id"#,
+            r#"1,17; 2,7; 3,NULL; 4,1; 5,17; 6,NULL; 7,7; 8,17"#,
+        ),
+        (
+            r#"SELECT id, (SELECT group_concat(DISTINCT n) FROM t WHERE t.k = o.k) FROM o ORDER BY id"#,
+            r#"1,'B,a'; 2,'A,c'; 3,NULL; 4,'x'; 5,'B,a'; 6,NULL; 7,'A,c'; 8,'B,a'"#,
+        ),
+        (
+            r#"SELECT id, (SELECT group_concat(id, '/') FROM t WHERE t.k = o.k) FROM o ORDER BY id"#,
+            r#"1,'2/3/1/8'; 2,'4/5/6'; 3,NULL; 4,'7'; 5,'2/3/1/8'; 6,NULL; 7,'4/5/6'; 8,'2/3/1/8'"#,
+        ),
+        (
+            r#"SELECT id, (SELECT string_agg(id, o.id) FROM t WHERE t.k = o.k) FROM o ORDER BY id"#,
+            r#"1,'2131118'; 2,'42526'; 3,NULL; 4,'7'; 5,'2535158'; 6,NULL; 7,'47576'; 8,'2838188'"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(*) FILTER (WHERE a > 3) FROM t WHERE t.k = o.k) FROM o ORDER BY id"#,
+            r#"1,2; 2,2; 3,0; 4,0; 5,2; 6,0; 7,2; 8,2"#,
+        ),
+        (
+            r#"SELECT id, (SELECT sum(a) FILTER (WHERE a > o.v) FROM t WHERE t.k = o.k) FROM o ORDER BY id"#,
+            r#"1,14; 2,NULL; 3,NULL; 4,1; 5,9; 6,NULL; 7,NULL; 8,14"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(DISTINCT a) FILTER (WHERE n = 'B') FROM t WHERE t.k = o.k) FROM o ORDER BY id"#,
+            r#"1,1; 2,0; 3,0; 4,0; 5,1; 6,0; 7,0; 8,1"#,
+        ),
+        (
+            r#"SELECT id, (SELECT json_group_array(a) FROM t WHERE t.k = o.k) FROM o ORDER BY id"#,
+            r#"1,'[3,3,5,9]'; 2,'[null,7,7]'; 3,'[]'; 4,'[1]'; 5,'[3,3,5,9]'; 6,'[]'; 7,'[null,7,7]'; 8,'[3,3,5,9]'"#,
+        ),
+        (
+            r#"SELECT id, (SELECT json_group_array(DISTINCT a) FROM t WHERE t.k = o.k) FROM o ORDER BY id"#,
+            r#"1,'[3,5,9]'; 2,'[null,7]'; 3,'[]'; 4,'[1]'; 5,'[3,5,9]'; 6,'[]'; 7,'[null,7]'; 8,'[3,5,9]'"#,
+        ),
+        (
+            r#"SELECT id, (SELECT json_group_array(json(j)) FROM t WHERE t.k = o.k) FROM o ORDER BY id"#,
+            r#"1,'[{"q":2},3,[1],[1]]'; 2,'[null,[4],[5]]'; 3,'[]'; 4,'["s"]'; 5,'[{"q":2},3,[1],[1]]'; 6,'[]'; 7,'[null,[4],[5]]'; 8,'[{"q":2},3,[1],[1]]'"#,
+        ),
+        (
+            r#"SELECT id, (SELECT json_group_array(json_object('id', id, 'n', n)) FROM t WHERE t.k = o.k) FROM o ORDER BY id"#,
+            r#"1,'[{"id":2,"n":"B"},{"id":3,"n":"b"},{"id":1,"n":"a"},{"id":8,"n":"A"}]'; 2,'[{"id":4,"n":"A"},{"id":5,"n":null},{"id":6,"n":"c"}]'; 3,'[]'; 4,'[{"id":7,"n":"x"}]'; 5,'[{"id":2,"n":"B"},{"id":3,"n":"b"},{"id":1,"n":"a"},{"id":8,"n":"A"}]'; 6,'[]'; 7,'[{"id":4,"n":"A"},{"id":5,"n":null},{"id":6,"n":"c"}]'; 8,'[{"id":2,"n":"B"},{"id":3,"n":"b"},{"id":1,"n":"a"},{"id":8,"n":"A"}]'"#,
+        ),
+        (
+            r#"SELECT id, (SELECT json_group_object(id, json(j)) FROM t WHERE t.k = o.k) FROM o ORDER BY id"#,
+            r#"1,'{"2":{"q":2},"3":3,"1":[1],"8":[1]}'; 2,'{"4":null,"5":[4],"6":[5]}'; 3,'{}'; 4,'{"7":"s"}'; 5,'{"2":{"q":2},"3":3,"1":[1],"8":[1]}'; 6,'{}'; 7,'{"4":null,"5":[4],"6":[5]}'; 8,'{"2":{"q":2},"3":3,"1":[1],"8":[1]}'"#,
+        ),
+        (
+            r#"SELECT id, (SELECT json_array(max(json(j)), count(*), json_group_array(id)) FROM t WHERE t.k = o.k) FROM o ORDER BY id"#,
+            r#"1,'[{"q":2},4,[2,3,1,8]]'; 2,'[[5],3,[4,5,6]]'; 3,'[null,0,[]]'; 4,'["s",1,[7]]'; 5,'[{"q":2},4,[2,3,1,8]]'; 6,'[null,0,[]]'; 7,'[[5],3,[4,5,6]]'; 8,'[{"q":2},4,[2,3,1,8]]'"#,
+        ),
+        (
+            r#"SELECT id, (SELECT json_object('n', count(*), 'max', max(a), 'v', o.v) FROM t WHERE t.k = o.k) FROM o ORDER BY id"#,
+            r#"1,'{"n":4,"max":9,"v":4}'; 2,'{"n":3,"max":7,"v":7}'; 3,'{"n":0,"max":null,"v":1}'; 4,'{"n":1,"max":1,"v":0}'; 5,'{"n":4,"max":9,"v":8}'; 6,'{"n":0,"max":null,"v":2}'; 7,'{"n":3,"max":7,"v":null}'; 8,'{"n":4,"max":9,"v":3}'"#,
+        ),
+        (
+            r#"SELECT id, (SELECT CASE WHEN count(*) > 2 THEN 'many' ELSE o.id END FROM t WHERE t.k = o.k) FROM o ORDER BY id"#,
+            r#"1,'many'; 2,'many'; 3,3; 4,4; 5,'many'; 6,6; 7,'many'; 8,'many'"#,
+        ),
+        (
+            r#"SELECT id, (SELECT max(n) = 'C' FROM t WHERE t.k = o.k) FROM o ORDER BY id"#,
+            r#"1,0; 2,0; 3,NULL; 4,0; 5,0; 6,NULL; 7,0; 8,0"#,
+        ),
+        (
+            r#"SELECT id, (SELECT max(n COLLATE BINARY) = 'c' FROM t WHERE t.k = o.k) FROM o ORDER BY id"#,
+            r#"1,0; 2,1; 3,NULL; 4,0; 5,0; 6,NULL; 7,1; 8,0"#,
+        ),
+        (
+            r#"SELECT id, (SELECT round(avg(a), 1) FROM t WHERE t.k = o.k) FROM o ORDER BY id"#,
+            r#"1,5.0; 2,7.0; 3,NULL; 4,1.0; 5,5.0; 6,NULL; 7,7.0; 8,5.0"#,
+        ),
+        (
+            r#"SELECT id, (SELECT typeof(sum(a)) FROM t WHERE t.k = o.k) FROM o ORDER BY id"#,
+            r#"1,'integer'; 2,'integer'; 3,'null'; 4,'integer'; 5,'integer'; 6,'null'; 7,'integer'; 8,'integer'"#,
+        ),
+        (
+            r#"SELECT id, (SELECT median(a) FROM t WHERE t.k = o.k) FROM o ORDER BY id"#,
+            r#"1,4.0; 2,7.0; 3,NULL; 4,1.0; 5,4.0; 6,NULL; 7,7.0; 8,4.0"#,
+        ),
+        (
+            r#"SELECT id, (SELECT max(a) IS NULL FROM t WHERE t.k = o.k) FROM o ORDER BY id"#,
+            r#"1,0; 2,0; 3,1; 4,0; 5,0; 6,1; 7,0; 8,0"#,
+        ),
+        (
+            r#"SELECT id, (SELECT max(max(a), 4) FROM t WHERE t.k = o.k) FROM o ORDER BY id"#,
+            r#"1,9; 2,7; 3,NULL; 4,4; 5,9; 6,NULL; 7,7; 8,9"#,
+        ),
+        (
+            r#"SELECT id, (SELECT nullif(count(*), 0) FROM t WHERE t.k = o.k) FROM o ORDER BY id"#,
+            r#"1,4; 2,3; 3,NULL; 4,1; 5,4; 6,NULL; 7,3; 8,4"#,
+        ),
+        (
+            r#"SELECT id, (SELECT sum(a + o.v) FROM t WHERE t.k = o.k) FROM o ORDER BY id"#,
+            r#"1,36; 2,28; 3,NULL; 4,1; 5,52; 6,NULL; 7,NULL; 8,32"#,
+        ),
+        (
+            r#"SELECT id, (SELECT sum(a) + a FROM t WHERE t.k = o.k) FROM o ORDER BY id"#,
+            r#"1,23; 2,NULL; 3,NULL; 4,2; 5,23; 6,NULL; 7,NULL; 8,23"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(*) + o.v FROM t WHERE t.k = o.k) FROM o ORDER BY id"#,
+            r#"1,8; 2,10; 3,1; 4,1; 5,12; 6,2; 7,NULL; 8,7"#,
+        ),
+        (
+            r#"SELECT id, (SELECT group_concat(id ORDER BY a DESC, id) FROM t WHERE t.k = o.k) FROM o ORDER BY id"#,
+            r#"1,'8,1,2,3'; 2,'5,6,4'; 3,NULL; 4,'7'; 5,'8,1,2,3'; 6,NULL; 7,'5,6,4'; 8,'8,1,2,3'"#,
+        ),
+        (
+            r#"SELECT id, (SELECT coalesce(sum(a), 0) FROM t WHERE t.k = o.k AND t.a >= o.v) FROM o ORDER BY id"#,
+            r#"1,14; 2,14; 3,0; 4,1; 5,9; 6,0; 7,0; 8,20"#,
+        ),
+        (
+            r#"SELECT id, (SELECT coalesce(max(id), 0) FROM t WHERE t.id < o.id) FROM o ORDER BY id"#,
+            r#"1,0; 2,1; 3,2; 4,3; 5,4; 6,5; 7,6; 8,7"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(*) || ':' || count(a) FROM t WHERE t.n = o.k OR t.id = o.id) FROM o ORDER BY id"#,
+            r#"1,'1:1'; 2,'1:1'; 3,'1:1'; 4,'1:0'; 5,'1:1'; 6,'1:1'; 7,'1:1'; 8,'1:1'"#,
+        ),
+        (
+            r#"SELECT id, (SELECT coalesce(max(a), -1) FROM t WHERE t.k = o.k AND 0) FROM o ORDER BY id"#,
+            r#"1,-1; 2,-1; 3,-1; 4,-1; 5,-1; 6,-1; 7,-1; 8,-1"#,
+        ),
+        (
+            r#"SELECT id FROM o WHERE (SELECT coalesce(max(a), 0) FROM t WHERE t.k = o.k) > v ORDER BY id"#,
+            r#"1; 4; 5; 8"#,
+        ),
+        (
+            r#"SELECT id FROM o ORDER BY (SELECT count(*) * 10 + coalesce(min(a), 0) FROM t WHERE t.k = o.k), id"#,
+            r#"3; 6; 4; 2; 7; 1; 5; 8"#,
+        ),
+        (
+            r#"SELECT id, json_array((SELECT json_group_array(id) FROM t WHERE t.k = o.k)) FROM o ORDER BY id"#,
+            r#"1,'["[2,3,1,8]"]'; 2,'["[4,5,6]"]'; 3,'["[]"]'; 4,'["[7]"]'; 5,'["[2,3,1,8]"]'; 6,'["[]"]'; 7,'["[4,5,6]"]'; 8,'["[2,3,1,8]"]'"#,
+        ),
+        (
+            r#"SELECT id, (SELECT coalesce(max(a), 0) FROM t WHERE t.k = o.k LIMIT 0) FROM o ORDER BY id"#,
+            r#"1,NULL; 2,NULL; 3,NULL; 4,NULL; 5,NULL; 6,NULL; 7,NULL; 8,NULL"#,
+        ),
+        (
+            r#"SELECT id, (SELECT max(a) + nope FROM t WHERE t.k = o.k) FROM o"#,
+            r#"error: no such column: nope"#,
+        ),
+        (
+            r#"SELECT id, (SELECT count(DISTINCT a, n) FROM t WHERE t.k = o.k) FROM o"#,
+            r#"error: wrong number of arguments to function count()"#,
+        ),
+        (
+            r#"SELECT id, (SELECT sum(max(a)) FROM t WHERE t.k = o.k) FROM o"#,
+            r#"error: misuse of aggregate function max()"#,
+        ),
+    ];
+    check(&setup, &cases, None);
+}
+
 /// Steps charged by `sql` on a database of 2,000 users and 6,000 posts.
 fn steps_for(sql: &str) -> u64 {
     let meter = Arc::new(BudgetMeter::new(ResourceLimits::default()));

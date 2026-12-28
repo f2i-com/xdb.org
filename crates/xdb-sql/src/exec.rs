@@ -5236,7 +5236,7 @@ impl<'a> QueryExec<'a> {
             let mut chosen_row_idx: Option<usize> = row_indices.first().copied();
 
             for (aidx, fcall) in agg_calls.iter().enumerate() {
-                let (val, winner) = self.eval_single_aggregate(
+                let ((val, is_json), winner) = self.eval_single_aggregate(
                     fcall,
                     &agg_inputs[aidx],
                     &rel.columns,
@@ -5250,8 +5250,7 @@ impl<'a> QueryExec<'a> {
                 if calls.bare_row == Some(aidx) && winner.is_some() {
                     chosen_row_idx = winner;
                 }
-                let is_j = is_json_aggregate_name(&fcall.name.name);
-                pre.push(fcall.span.start, fcall.span.end, val, is_j);
+                pre.push(fcall.span.start, fcall.span.end, val, is_json);
             }
 
             for (term, item) in &key_items {
@@ -5287,7 +5286,7 @@ impl<'a> QueryExec<'a> {
         row_indices: &[usize],
         outer_scopes: &[EvalScope<'_>],
         env: &EvalEnv<'env>,
-    ) -> SqlResult<(SqlValue, Option<usize>)> {
+    ) -> SqlResult<((SqlValue, bool), Option<usize>)> {
         let mut acc = self
             .options
             .functions
@@ -5332,7 +5331,8 @@ impl<'a> QueryExec<'a> {
             if !row_indices.is_empty() {
                 self.charge_steps(row_indices.len() as u64)?;
             }
-            return Ok((SqlValue::Int(row_indices.len() as i64), None));
+            let count = SqlValue::Int(row_indices.len() as i64);
+            return Ok(((count, false), None));
         }
 
         // Fast streaming path when no aggregate ORDER BY and no DISTINCT: steps accumulator
@@ -5361,7 +5361,8 @@ impl<'a> QueryExec<'a> {
                             }
                         }
                         let final_ctx = env.fn_ctx.with_collation_and_json_mask(agg_coll, 0);
-                        let val = acc.finalize(&final_ctx)?;
+                        let is_json = acc.is_json();
+                        let val = (acc.finalize(&final_ctx)?, is_json);
                         return Ok((val, winner));
                     }
                 }
@@ -5411,7 +5412,8 @@ impl<'a> QueryExec<'a> {
                 }
             }
             let final_ctx = env.fn_ctx.with_collation_and_json_mask(agg_coll, 0);
-            let val = acc.finalize(&final_ctx)?;
+            let is_json = acc.is_json();
+            let val = (acc.finalize(&final_ctx)?, is_json);
             return Ok((val, winner));
         }
 
@@ -5562,7 +5564,8 @@ impl<'a> QueryExec<'a> {
         }
 
         let final_ctx = env.fn_ctx.with_collation_and_json_mask(agg_coll, 0);
-        let val = acc.finalize(&final_ctx)?;
+        let is_json = acc.is_json();
+        let val = (acc.finalize(&final_ctx)?, is_json);
         Ok((val, winner))
     }
 
