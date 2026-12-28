@@ -13,7 +13,7 @@ use super::{
     truth_keyword, OperandCollation, Ordering, QueryExec, QueryOptions, SelectBody, SelectStmt,
     SqlResult, SqlValue, TableScanHint,
 };
-use crate::catalog::{IndexMeta, ScannedRow, TableMeta};
+use crate::catalog::{IndexMeta, ScannedRow, TableMeta, Tails};
 use crate::eval::CachedSelect;
 use crate::functions::like::{prefix_bounds, GLOB_INFO, LIKE_CASE_SENSITIVE_INFO, LIKE_INFO};
 use crate::utf8::value_byte_len;
@@ -57,9 +57,9 @@ pub(super) struct SeekTarget<'x> {
 }
 
 #[derive(Clone)]
-struct SeekVal<'q> {
+pub(super) struct SeekVal<'q> {
     expr: &'q Expr,
-    value: SqlValue,
+    pub value: SqlValue,
     aff: Option<Affinity>,
     coll: ExprCollation,
     col_on_left: bool,
@@ -68,7 +68,7 @@ struct SeekVal<'q> {
 }
 
 #[derive(Clone)]
-enum TermKind<'q> {
+pub(super) enum TermKind<'q> {
     Eq(SeekVal<'q>),
     /// Comparison normalized to `column op value`.
     Range(BinaryOp, SeekVal<'q>),
@@ -76,9 +76,9 @@ enum TermKind<'q> {
 }
 
 #[derive(Clone)]
-struct Term<'q> {
-    col: SeekCol,
-    kind: TermKind<'q>,
+pub(super) struct Term<'q> {
+    pub col: SeekCol,
+    pub kind: TermKind<'q>,
     /// Which of the conditions it comes from.
     conj: usize,
 }
@@ -320,7 +320,7 @@ pub(super) fn same_lookup(a: &TableScanHint, b: &TableScanHint) -> bool {
 }
 
 impl SeekTarget<'_> {
-    fn is_rowid(&self, col: SeekCol) -> bool {
+    pub(super) fn is_rowid(&self, col: SeekCol) -> bool {
         self.tmeta.has_rowid
             && match col {
                 SeekCol::Rowid => true,
@@ -328,7 +328,7 @@ impl SeekTarget<'_> {
             }
     }
 
-    fn indexes(&self) -> impl Iterator<Item = &IndexMeta> {
+    pub(super) fn indexes(&self) -> impl Iterator<Item = &IndexMeta> {
         self.pk
             .into_iter()
             .chain(&self.tmeta.indexes)
@@ -336,7 +336,7 @@ impl SeekTarget<'_> {
     }
 
     /// Comparison affinity of `column cid = val` if key `kpos` of `idx` can serve it.
-    fn index_accepts(
+    pub(super) fn index_accepts(
         &self,
         idx: &IndexMeta,
         kpos: usize,
@@ -454,6 +454,7 @@ impl SeekTarget<'_> {
                 values,
                 low,
                 high,
+                tails: Tails::default(),
             },
             None => TableScanHint::IndexEq { index_name, values },
         })
@@ -474,7 +475,7 @@ impl SeekTarget<'_> {
 
     /// Does the rowid come right after the first `kpos` columns of the index, with more than one
     /// row to choose from?
-    fn is_rowid_next(&self, idx: &IndexMeta, kpos: usize) -> bool {
+    pub(super) fn is_rowid_next(&self, idx: &IndexMeta, kpos: usize) -> bool {
         self.tmeta.has_rowid && !idx.unique && kpos == idx.key_columns.len()
     }
 
@@ -596,6 +597,7 @@ impl SeekTarget<'_> {
                     index_name: idx.name.clone(),
                     low,
                     high,
+                    tails: Tails::default(),
                 });
                 if both {
                     break;
@@ -870,6 +872,7 @@ impl QueryExec<'_> {
                 index_name: idx.name.clone(),
                 low,
                 high,
+                tails: Tails::default(),
             })
         })
     }
@@ -1101,10 +1104,11 @@ impl QueryExec<'_> {
         let with_prefixes = |hint: &dyn Fn(&[Term<'_>]) -> Option<TableScanHint>| {
             self.hint_with_prefixes(target, &terms, &prefixes, hint)
         };
-        if let Some(h) = with_prefixes(&|terms| target.index_eq_hint(terms, env)) {
+        if let Some(mut h) = with_prefixes(&|terms| target.index_eq_hint(terms, env)) {
             if let Some(met) = met {
                 *met = target.met_by_index(&h, &terms, conjs);
             }
+            self.add_tails(&mut h, target, conjs, outer_scopes);
             return h;
         }
         for t in &terms {
@@ -1132,7 +1136,9 @@ impl QueryExec<'_> {
         if let (Some(met), Some(range)) = (met, &range) {
             *met = target.met_by_index(range, &terms, conjs);
         }
-        range.unwrap_or(TableScanHint::FullScan)
+        let mut range = range.unwrap_or(TableScanHint::FullScan);
+        self.add_tails(&mut range, target, conjs, outer_scopes);
+        range
     }
 
     /// The hint for `terms`, or for them and `prefixes` if that finds fewer rows.
@@ -1155,6 +1161,7 @@ impl QueryExec<'_> {
                 index_name: index_name.clone(),
                 low,
                 high,
+                tails: Tails::default(),
             },
             Some(TableScanHint::IndexEqRange {
                 index_name, values, ..
@@ -1163,6 +1170,7 @@ impl QueryExec<'_> {
                 values: values.clone(),
                 low,
                 high,
+                tails: Tails::default(),
             },
             _ => return plain,
         };
@@ -1275,7 +1283,7 @@ impl QueryExec<'_> {
 
     /// Comparisons of a column with a scan-constant value. Returns `None` if one of them can
     /// never be true (`x = NULL`).
-    fn collect_seek_terms<'q>(
+    pub(super) fn collect_seek_terms<'q>(
         &self,
         target: &SeekTarget<'_>,
         conjs: &[TaggedConj<'q>],

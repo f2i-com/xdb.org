@@ -24,6 +24,7 @@ pub use actions::{dequote_number, DequotedNumber};
 pub use ast::*;
 pub use errors::{ParseResult, SqlParseError, SqlParseErrorKind};
 pub use parser::{ParseOptions, ParsedAt, Parser};
+pub use row_values::is_plain;
 pub use schema::{
     any_child, build_index, build_table, declared_type, expr_children, get_int32_token,
     is_constant_or_function, BuildOptions, CheckDefinition, ColumnDefinition, ColumnHidden,

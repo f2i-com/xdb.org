@@ -17,8 +17,8 @@ pub mod shared_str;
 pub mod utf8;
 
 pub use catalog::{
-    Bound, ColumnMeta, IndexMeta, IndexedValue, MemoryCatalog, PreparedLookup, QueryOptions, QueryParams,
-    QueryResult, RowOrder, ScannedRow, SqlCatalog, TableMeta, TableScanHint, ViewMeta, VisitRow,
+    Bound, BoundTail, ColumnMeta, IndexMeta, IndexedValue, MemoryCatalog, PreparedLookup, QueryOptions, QueryParams,
+    QueryResult, RowOrder, ScannedRow, SqlCatalog, TableMeta, TableScanHint, Tails, ViewMeta, VisitRow,
     DEFAULT_MAX_CTE_ITERATIONS,
 };
 pub use errors::{SqlError, SqlResult};

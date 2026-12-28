@@ -4,7 +4,7 @@
 //! `(user_id, created)` yields one user's rows by `created`, and `(user_id)` by rowid.
 
 use xdb_core::{Meter, SqlValue};
-use xdb_sql::{Bound, RowOrder, SqlResult, TableScanHint};
+use xdb_sql::{Bound, RowOrder, SqlResult, TableScanHint, Tails};
 
 use crate::access::SearchKey;
 use crate::btree::{SeekOp, SeekResult};
@@ -116,7 +116,8 @@ impl SqliteSqlCatalog<'_> {
             &Bound::Unbounded => &above_null,
             low => low,
         };
-        let (index_name, prefix, low, high) = match hint {
+        let no_tails = Tails::default();
+        let (index_name, prefix, low, high, tails) = match hint {
             TableScanHint::FullScan if by_rowid => {
                 let all = (i64::MIN, i64::MAX);
                 self.walk_rowids(reader, all, order.desc, skip, stored_cids, meter, on_row)?;
@@ -151,21 +152,23 @@ impl SqliteSqlCatalog<'_> {
                 return Ok(true);
             }
             TableScanHint::IndexEq { index_name, values } => {
-                (index_name, values.as_slice(), &Bound::Unbounded, &Bound::Unbounded)
+                (index_name, values.as_slice(), &Bound::Unbounded, &Bound::Unbounded, &no_tails)
             }
             TableScanHint::IndexRange {
                 index_name,
                 low,
                 high,
-            } => (index_name, &[] as &[SqlValue], above(low), high),
+                tails,
+            } => (index_name, &[] as &[SqlValue], above(low), high, tails),
             TableScanHint::IndexEqRange {
                 index_name,
                 values,
                 low,
                 high,
-            } => (index_name, values.as_slice(), above(low), high),
+                tails,
+            } => (index_name, values.as_slice(), above(low), high, tails),
             TableScanHint::IndexOrder { index_name, .. } => {
-                (index_name, &[] as &[SqlValue], &Bound::Unbounded, &Bound::Unbounded)
+                (index_name, &[] as &[SqlValue], &Bound::Unbounded, &Bound::Unbounded, &no_tails)
             }
             _ => return Ok(false),
         };
@@ -190,26 +193,14 @@ impl SqliteSqlCatalog<'_> {
             return Ok(false);
         }
         // Bound where the walk starts, and the one that ends it.
+        let (low, high) = ((low, tails.low.as_ref()), (high, tails.high.as_ref()));
         let (first, last) = if order.desc { (high, low) } else { (low, high) };
         let backward = order.desc != index_desc;
         let mut key = prefix.to_vec();
-        let inclusive = match first {
-            Bound::Unbounded => true,
-            Bound::Included(v) => {
-                key.push(v.clone());
-                true
-            }
-            Bound::Excluded(v) => {
-                key.push(v.clone());
-                false
-            }
-        };
+        let inclusive = first.0.push_to(first.1, &mut key);
         // Entries up to the end of the walk come before this key, or start with it.
         let mut end = prefix.to_vec();
-        if let Bound::Included(v) | Bound::Excluded(v) = last {
-            end.push(v.clone());
-        }
-        let past_equal = matches!(last, Bound::Excluded(_));
+        let past_equal = !last.0.push_to(last.1, &mut end);
         let ending = if past_equal != backward { 1 } else { -1 };
         let Ok(mut end_key) = SearchKey::new(key_info.clone(), &end, ending) else {
             return Ok(false);
@@ -289,12 +280,14 @@ impl SqliteSqlCatalog<'_> {
                 index_name,
                 low,
                 high,
+                ..
             } => (index_name, &[] as &[SqlValue], low, high),
             TableScanHint::IndexEqRange {
                 index_name,
                 values,
                 low,
                 high,
+                ..
             } => (index_name, values.as_slice(), low, high),
             _ => return Ok(None),
         };

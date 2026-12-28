@@ -57,6 +57,7 @@ mod pushdown;
 mod row_stream;
 mod sorting;
 mod table_functions;
+mod tails;
 mod updates;
 
 use aggregate::{group_key_items, Having};

@@ -5,7 +5,9 @@ use std::cmp::Ordering;
 
 use xdb_core::value::{mem_compare, BuiltinCollation, Collation};
 use xdb_core::{Meter, SqlValue};
-use xdb_sql::{Bound, PreparedLookup, RowOrder, SqlError, SqlResult, TableScanHint, VisitRow};
+use xdb_sql::{
+    Bound, PreparedLookup, RowOrder, SqlError, SqlResult, TableScanHint, Tails, VisitRow,
+};
 
 use crate::access::SearchKey;
 use crate::btree::{SeekOp, SeekResult};
@@ -27,7 +29,7 @@ fn charge(meter: Option<&dyn Meter>) -> SqlResult<()> {
 const ENTRIES_TO_LOOK_AT: u32 = 6;
 
 /// Values for the leading columns of an index, and bounds for the column after them.
-type IndexKey<'h> = (&'h [SqlValue], Option<(&'h Bound, &'h Bound)>);
+type IndexKey<'h> = (&'h [SqlValue], Option<(&'h Bound, &'h Bound, &'h Tails)>);
 
 /// The name of the index and the key, if `hint` is a lookup in one.
 fn index_key(hint: &TableScanHint) -> Option<(&str, IndexKey<'_>)> {
@@ -38,12 +40,14 @@ fn index_key(hint: &TableScanHint) -> Option<(&str, IndexKey<'_>)> {
             values,
             low,
             high,
-        } => (index_name, (values, Some((low, high)))),
+            tails,
+        } => (index_name, (values, Some((low, high, tails)))),
         TableScanHint::IndexRange {
             index_name,
             low,
             high,
-        } => (index_name, (&[], Some((low, high)))),
+            tails,
+        } => (index_name, (&[], Some((low, high, tails)))),
         TableScanHint::IndexOrder { index_name, .. } => (index_name, (&[], None)),
         _ => return None,
     })
@@ -314,7 +318,7 @@ impl IndexLookup {
     /// [`Self::to`].
     fn start(&mut self, (values, range): IndexKey<'_>) -> SqliteResult<(bool, bool)> {
         let backward = self.backward;
-        let Some((low, high)) = range else {
+        let Some((low, high, tails)) = range else {
             let (op, rc) = match backward {
                 true => (SeekOp::Le, -1),
                 false => (SeekOp::Ge, 1),
@@ -328,29 +332,28 @@ impl IndexLookup {
             Bound::Unbounded => &above_null,
             low => low,
         };
+        let (low, high) = ((low, tails.low.as_ref()), (high, tails.high.as_ref()));
         let (first, last) = match backward != self.descending {
             true => (high, low),
             false => (low, high),
         };
-        let mut set = |key: &mut SearchKey, bound: &Bound, rc: i8| {
-            self.key.clear();
-            self.key.extend_from_slice(values);
-            if let Bound::Included(v) | Bound::Excluded(v) = bound {
-                self.key.push(v.clone());
-            }
-            key.set(&self.key, rc)?;
-            Ok::<bool, SqliteError>(!self.key.is_empty())
-        };
         // An entry that starts with the last key is before the end if that is included.
-        let past_equal = matches!(last, Bound::Excluded(_));
-        let has_end = set(&mut self.to, last, if past_equal != backward { 1 } else { -1 })?;
-        let (op, rc) = match (backward, matches!(first, Bound::Excluded(_))) {
-            (false, false) => (SeekOp::Ge, 1),
-            (false, true) => (SeekOp::Gt, -1),
-            (true, false) => (SeekOp::Le, -1),
-            (true, true) => (SeekOp::Lt, 1),
+        self.key.clear();
+        self.key.extend_from_slice(values);
+        let past_equal = !last.0.push_to(last.1, &mut self.key);
+        self.to.set(&self.key, if past_equal != backward { 1 } else { -1 })?;
+        let has_end = !self.key.is_empty();
+
+        self.key.clear();
+        self.key.extend_from_slice(values);
+        let (op, rc) = match (backward, first.0.push_to(first.1, &mut self.key)) {
+            (false, true) => (SeekOp::Ge, 1),
+            (false, false) => (SeekOp::Gt, -1),
+            (true, true) => (SeekOp::Le, -1),
+            (true, false) => (SeekOp::Lt, 1),
         };
-        let found = if set(&mut self.from, first, rc)? {
+        let found = if !self.key.is_empty() {
+            self.from.set(&self.key, rc)?;
             self.entries.seek_key(&mut self.from, op)?
         } else if backward {
             self.entries.last()?

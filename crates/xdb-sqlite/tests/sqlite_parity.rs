@@ -14486,3 +14486,62 @@ fn with_tables_can_be_read_once_or_more() {
         assert_eq!(got.rows[0][0].as_i64(), Some(expected), "{query}");
     }
 }
+
+/// `(a, b) > (1, 2)` starts behind the entry `1, 2` of an index on `a` and `b`, not at the first one
+/// with `a = 1`. The rowid counts as the last column of an index.
+#[test]
+fn row_values_bound_more_than_one_column_of_an_index() {
+    let meter = Arc::new(BudgetMeter::new(ResourceLimits::default()));
+    let mut conn = SqliteConnection::open_in_memory(ConnectionOptions {
+        meter: Some(meter.clone()),
+        ..ConnectionOptions::default()
+    })
+    .unwrap();
+    conn.execute(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, c TEXT);
+         INSERT INTO t WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 5999)
+         SELECT i + 1, i % 3, CASE WHEN i % 100 = 0 THEN NULL ELSE i % 1000 END, 'c' || i FROM n;
+         CREATE INDEX t_a ON t(a);
+         CREATE INDEX t_ba ON t(b DESC, a DESC);",
+    )
+    .unwrap();
+    let mut steps = |sql: &str, expected: &[i64]| {
+        let before = meter.usage().steps;
+        let got = conn.execute(sql).unwrap();
+        let ids: Vec<i64> = got.rows.iter().map(|r| r[0].as_i64().unwrap()).collect();
+        assert_eq!(ids, expected, "{sql}");
+        meter.usage().steps - before
+    };
+    // There are 2,000 rows with each value of `a`, and six with each value of `b`.
+    for (sql, expected) in [
+        (
+            "SELECT id FROM t WHERE (a, id) > (1, 5900) ORDER BY a, id LIMIT 3",
+            [5903, 5906, 5909],
+        ),
+        (
+            "SELECT id FROM t WHERE (a, id) <= (1, 5900) ORDER BY a DESC, id DESC LIMIT 3",
+            [5900, 5897, 5894],
+        ),
+        (
+            "SELECT id FROM t WHERE a >= 1 AND (a > 1 OR id >= 5900) ORDER BY a, id LIMIT 3",
+            [5900, 5903, 5906],
+        ),
+        (
+            "SELECT id FROM t WHERE a = 1 AND id > 5900 ORDER BY id LIMIT 3",
+            [5903, 5906, 5909],
+        ),
+    ] {
+        let used = steps(sql, &expected);
+        assert!(used < 400, "{used} steps for {sql}");
+    }
+    steps(
+        "SELECT id FROM t WHERE (b, a) > (998, 1) ORDER BY b, a, id LIMIT 5",
+        &[999, 3999, 1000, 4000, 2000],
+    );
+    // Nothing is known about the rows with `a = 2` if one of the values is NULL.
+    steps("SELECT id FROM t WHERE (a, id) > (2, NULL)", &[]);
+    steps(
+        "SELECT count(*) FROM t WHERE (b, a) < (1, 2) OR b IS NULL",
+        &[64],
+    );
+}

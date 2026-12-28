@@ -147,12 +147,14 @@ impl SqliteSqlCatalog<'_> {
                 index_name,
                 low,
                 high,
+                ..
             } => (index_name, Probe::Range(&[], low, high)),
             TableScanHint::IndexEqRange {
                 index_name,
                 values,
                 low,
                 high,
+                ..
             } => (index_name, Probe::Range(values, low, high)),
             _ => return Ok(None),
         };

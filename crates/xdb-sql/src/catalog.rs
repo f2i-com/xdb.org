@@ -85,6 +85,42 @@ pub enum Bound {
     Excluded(SqlValue),
 }
 
+impl Bound {
+    /// Put the value of the bound at the end of `key`, and those of its tail after it. Returns
+    /// whether an entry that has all of them is within the bound.
+    pub fn push_to(&self, tail: Option<&BoundTail>, key: &mut Vec<SqlValue>) -> bool {
+        let (Self::Included(value) | Self::Excluded(value)) = self else {
+            return true;
+        };
+        key.push(value.clone());
+        match (self, tail) {
+            (Self::Excluded(_), _) => false,
+            (_, Some(tail)) => {
+                key.extend_from_slice(&tail.values);
+                tail.included
+            }
+            (_, None) => true,
+        }
+    }
+}
+
+/// Where a range begins or ends among the entries that have the value of its [`Bound::Included`]:
+/// values of the columns after it. `(a, b) > (1, 2)` is the range `a >= 1` with the tail 2.
+#[derive(Debug, Clone)]
+pub struct BoundTail {
+    pub values: Vec<SqlValue>,
+    /// Entries that have all of the values are within the range.
+    pub included: bool,
+}
+
+/// The tails of both bounds of a range. A scan that does not use them finds too many rows, which
+/// is allowed.
+#[derive(Debug, Clone, Default)]
+pub struct Tails {
+    pub low: Option<BoundTail>,
+    pub high: Option<BoundTail>,
+}
+
 /// Optional access hint produced by the planner from simple `WHERE` predicates.
 #[derive(Debug, Clone, Default)]
 pub enum TableScanHint {
@@ -109,6 +145,7 @@ pub enum TableScanHint {
         index_name: String,
         low: Bound,
         high: Bound,
+        tails: Tails,
     },
     /// Equality with the leading key values of an index and a range of the key column after them,
     /// or of the rowid if that was the last one. Like [`Self::IndexRange`], it never includes `NULL`.
@@ -117,6 +154,7 @@ pub enum TableScanHint {
         values: Vec<SqlValue>,
         low: Bound,
         high: Bound,
+        tails: Tails,
     },
     /// Secondary index IN lookup on the leading key column (`col IN (?, ?, ...)`).
     IndexIn {

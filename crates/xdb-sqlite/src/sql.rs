@@ -26,7 +26,7 @@ use xdb_sql::column_tests::ColumnTest;
 use xdb_sql::{
     eval_generated_expr, execute_query, execute_select_stmt, Bound, ColumnMeta, IndexMeta,
     IndexedValue, PreparedLookup, QueryOptions, QueryParams, QueryResult, RowOrder, ScannedRow, ScopeColumn,
-    SharedStr, SqlCatalog, SqlError, SqlResult, TableMeta, TableScanHint, TableValuedResult, ViewMeta, VisitRow,
+    SharedStr, SqlCatalog, SqlError, SqlResult, TableMeta, TableScanHint, Tails, TableValuedResult, ViewMeta, VisitRow,
 };
 
 use crate::access::SearchKey;
@@ -279,6 +279,7 @@ impl<'a> SqliteSqlCatalog<'a> {
                 index_name,
                 low,
                 high,
+                tails,
             } if has_rowid => {
                 let mut visited = false;
                 let mut buf = new_buf();
@@ -287,6 +288,7 @@ impl<'a> SqliteSqlCatalog<'a> {
                     index_name,
                     low,
                     high,
+                    tails,
                     stored_cids,
                     meter,
                     &mut |rid, row| {
@@ -510,9 +512,10 @@ impl<'a> SqliteSqlCatalog<'a> {
                 index_name,
                 low,
                 high,
+                tails,
             } if has_rowid => {
                 if let Some(rows) = self.try_index_range_scan(
-                    reader, index_name, low, high, stored_cids, shape, meter,
+                    reader, index_name, low, high, tails, stored_cids, shape, meter,
                 )? {
                     return Ok(rows);
                 }
@@ -1077,6 +1080,7 @@ impl<'a> SqliteSqlCatalog<'a> {
         index_name: &str,
         low: &Bound,
         high: &Bound,
+        tails: &Tails,
         scan_opts: &[usize],
         shape: RowShape<'_>,
         meter: Option<&dyn Meter>,
@@ -1088,6 +1092,7 @@ impl<'a> SqliteSqlCatalog<'a> {
             index_name,
             low,
             high,
+            tails,
             scan_opts,
             meter,
             &mut |rid, row| {
@@ -1114,6 +1119,7 @@ impl<'a> SqliteSqlCatalog<'a> {
         index_name: &str,
         low: &Bound,
         high: &Bound,
+        tails: &Tails,
         scan_opts: &[usize],
         meter: Option<&dyn Meter>,
         on_row: &mut dyn FnMut(i64, &mut dyn StoredRow) -> SqlResult<bool>,
@@ -1139,10 +1145,10 @@ impl<'a> SqliteSqlCatalog<'a> {
 
         // For ASC indexes, scan from `low` upward until `high`.
         // For DESC indexes, index order is reversed, so scan from `high` downward until `low`.
-        let (start_bound, stop_bound) = if is_desc {
-            (high, low)
+        let (start_bound, start_tail, stop_bound) = if is_desc {
+            (high, tails.high.as_ref(), low)
         } else {
-            (low, high)
+            (low, tails.low.as_ref(), high)
         };
 
         let mut icur = idx_reader.cursor().map_err(map_sqlite_err)?;
@@ -1151,23 +1157,20 @@ impl<'a> SqliteSqlCatalog<'a> {
             return Ok(false);
         }
         let rid_col = width - 1;
-        let positioned = match start_bound {
-            Bound::Unbounded => icur.next().map_err(map_sqlite_err)?,
-            Bound::Included(v) => {
-                let Ok(mut sk) = SearchKey::new(key_info.clone(), std::slice::from_ref(v), 1)
-                else {
-                    return Ok(false);
-                };
-                icur.seek_key(&mut sk, SeekOp::Ge).map_err(map_sqlite_err)?
-            }
-            Bound::Excluded(v) => {
-                let Ok(mut sk) = SearchKey::new(key_info.clone(), std::slice::from_ref(v), -1)
-                else {
-                    return Ok(false);
-                };
-                icur.seek_key(&mut sk, SeekOp::Gt).map_err(map_sqlite_err)?
-            }
+        let mut start = Vec::new();
+        let (op, rc) = match start_bound.push_to(start_tail, &mut start) {
+            true => (SeekOp::Ge, 1),
+            false => (SeekOp::Gt, -1),
         };
+        let positioned = if start.is_empty() {
+            icur.next()
+        } else {
+            let Ok(mut sk) = SearchKey::new(key_info.clone(), &start, rc) else {
+                return Ok(false);
+            };
+            icur.seek_key(&mut sk, op)
+        }
+        .map_err(map_sqlite_err)?;
         if !positioned {
             return Ok(true);
         }

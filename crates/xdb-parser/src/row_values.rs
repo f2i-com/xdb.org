@@ -99,7 +99,7 @@ fn binary(span: Span, op: BinaryOp, left: Expr, right: Expr) -> Expr {
 }
 
 /// Is it a column, a parameter or a literal, which costs nothing to look at twice?
-fn is_plain(e: &Expr) -> bool {
+pub fn is_plain(e: &Expr) -> bool {
     match e {
         Expr::Column(_)
         | Expr::Variable(_)
