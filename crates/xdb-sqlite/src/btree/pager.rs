@@ -2,7 +2,8 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use xdb_core::{Meter, NoopMeter};
 
@@ -61,13 +62,34 @@ struct PagerInner {
     tracked_bytes: u64,
 }
 
-impl Drop for PagerInner {
-    fn drop(&mut self) {
+impl PagerInner {
+    fn clear(&mut self) {
+        self.cache.clear();
+        self.lru.clear();
+        self.release_memory();
+    }
+
+    fn release_memory(&mut self) {
         if self.tracked_bytes > 0 {
             self.meter.release_memory(self.tracked_bytes);
             self.tracked_bytes = 0;
         }
     }
+}
+
+impl Drop for PagerInner {
+    fn drop(&mut self) {
+        self.release_memory();
+    }
+}
+
+/// What the handles of a pager have in common.
+#[derive(Debug)]
+struct Shared {
+    inner: Mutex<PagerInner>,
+    page_count: AtomicU32,
+    /// Another number once the pages have been replaced.
+    version: AtomicU32,
 }
 
 /// Thread-safe, metered LRU pager handle (cheaply cloneable via `Arc`).
@@ -76,7 +98,27 @@ pub struct Pager {
     db: DatabaseInfo,
     meter: Arc<dyn Meter>,
     noop_meter: bool,
-    inner: Arc<Mutex<PagerInner>>,
+    shared: Arc<Shared>,
+}
+
+/// The source of a pager whose pages were taken away.
+#[derive(Debug)]
+struct NoPages {
+    page_size: u32,
+}
+
+impl PageSource for NoPages {
+    fn page_size(&self) -> u32 {
+        self.page_size
+    }
+
+    fn page_count(&self) -> u32 {
+        0
+    }
+
+    fn read_page(&mut self, pgno: u32) -> SqliteResult<Vec<u8>> {
+        Err(SqliteError::misuse(format!("page {pgno} read from a snapshot that is not in use")))
+    }
 }
 
 impl Pager {
@@ -89,22 +131,55 @@ impl Pager {
         let meter = meter.unwrap_or_else(|| Arc::new(NoopMeter));
         let noop_meter = meter.is_noop();
         let capacity = cache_pages.max(1);
+        let page_count = AtomicU32::new(db.page_count);
         Self {
             db,
             meter: meter.clone(),
             noop_meter,
-            inner: Arc::new(Mutex::new(PagerInner {
-                source,
-                capacity,
-                stats: PagerStats::default(),
-                cache: HashMap::default(),
-                lru: VecDeque::new(),
-                tick: 0,
-                meter,
-                noop_meter,
-                tracked_bytes: 0,
-            })),
+            shared: Arc::new(Shared {
+                inner: Mutex::new(PagerInner {
+                    source,
+                    capacity,
+                    stats: PagerStats::default(),
+                    cache: HashMap::default(),
+                    lru: VecDeque::new(),
+                    tick: 0,
+                    meter,
+                    noop_meter,
+                    tracked_bytes: 0,
+                }),
+                page_count,
+                version: AtomicU32::new(0),
+            }),
         }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, PagerInner> {
+        self.shared.inner.lock().expect("pager poisoned")
+    }
+
+    /// Read from `source` from now on, a later state of the same database with the same schema.
+    /// Cursors have to seek again before they are read.
+    pub(crate) fn set_source(&self, source: Box<dyn PageSource>) {
+        let page_count = source.page_count();
+        let mut inner = self.lock();
+        inner.clear();
+        inner.source = source;
+        self.shared.page_count.store(page_count, Ordering::Relaxed);
+        self.shared.version.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Let go of all pages until there is another source.
+    pub(crate) fn release_source(&self) {
+        self.set_source(Box::new(NoPages {
+            page_size: self.db.page_size,
+        }));
+    }
+
+    /// Changes when there is another source.
+    #[inline]
+    pub(crate) fn version(&self) -> u32 {
+        self.shared.version.load(Ordering::Relaxed)
     }
 
     #[inline]
@@ -119,7 +194,7 @@ impl Pager {
 
     #[inline]
     pub fn page_count(&self) -> u32 {
-        self.db.page_count
+        self.shared.page_count.load(Ordering::Relaxed)
     }
 
     #[inline]
@@ -133,44 +208,31 @@ impl Pager {
     }
 
     pub fn stats(&self) -> PagerStats {
-        self.inner.lock().expect("pager poisoned").stats
+        self.lock().stats
     }
 
     pub fn cached_pages(&self) -> usize {
-        self.inner.lock().expect("pager poisoned").cache.len()
+        self.lock().cache.len()
     }
 
     pub fn clear(&self) {
-        let mut guard = self.inner.lock().expect("pager poisoned");
-        let inner = &mut *guard;
-        inner.cache.clear();
-        inner.lru.clear();
-        if inner.tracked_bytes > 0 {
-            inner.meter.release_memory(inner.tracked_bytes);
-            inner.tracked_bytes = 0;
-        }
+        self.lock().clear();
     }
 
     /// Clear cached pages and close the underlying [`PageSource`] (releasing locks).
     pub fn close(&self) -> SqliteResult<()> {
-        let mut guard = self.inner.lock().expect("pager poisoned");
-        let inner = &mut *guard;
-        inner.cache.clear();
-        inner.lru.clear();
-        if inner.tracked_bytes > 0 {
-            inner.meter.release_memory(inner.tracked_bytes);
-            inner.tracked_bytes = 0;
-        }
+        let mut inner = self.lock();
+        inner.clear();
         inner.source.close()
     }
 
     /// Validate that `pgno` names a readable page (`1..=page_count`, not `lock_byte_page`).
     #[inline]
     pub fn check_pgno(&self, pgno: u32, what: &str) -> SqliteResult<()> {
-        if pgno < 1 || pgno > self.db.page_count {
+        let page_count = self.page_count();
+        if pgno < 1 || pgno > page_count {
             return Err(SqliteError::corrupt(format!(
-                "{what}: page {pgno} is outside 1..={}",
-                self.db.page_count
+                "{what}: page {pgno} is outside 1..={page_count}"
             )));
         }
         if pgno == self.db.lock_byte_page {
@@ -191,7 +253,7 @@ impl Pager {
         if data.len() != self.db.page_size as usize {
             return Ok(());
         }
-        let mut guard = self.inner.lock().expect("pager poisoned");
+        let mut guard = self.lock();
         let inner = &mut *guard;
         if inner.cache.contains_key(&pgno) {
             return Ok(());
@@ -203,7 +265,7 @@ impl Pager {
     /// Shared immutable bytes of page `pgno`.
     pub fn get_page(&self, pgno: u32, what: &str) -> SqliteResult<Arc<[u8]>> {
         self.check_pgno(pgno, what)?;
-        let mut guard = self.inner.lock().expect("pager poisoned");
+        let mut guard = self.lock();
         let inner = &mut *guard;
         Self::fetch_page_locked(inner, pgno, self.db.page_size)
     }
@@ -211,7 +273,7 @@ impl Pager {
     /// Memoized parsed [`BtreePage`] for page `pgno`.
     pub fn get_btree_page(&self, pgno: u32, what: &str) -> SqliteResult<Arc<BtreePage>> {
         self.check_pgno(pgno, what)?;
-        let mut guard = self.inner.lock().expect("pager poisoned");
+        let mut guard = self.lock();
         let inner = &mut *guard;
         inner.tick += 1;
         let tick = inner.tick;

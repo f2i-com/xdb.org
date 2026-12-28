@@ -11930,3 +11930,36 @@ fn independent_subqueries_run_once_like_in_sqlite() {
     ];
     check(&setup, &cases, None);
 }
+
+/// The table gets more and other pages while its rows are looked up.
+#[test]
+fn update_subqueries_find_rows_that_move() {
+    let mut conn = SqliteConnection::open_in_memory(ConnectionOptions::default()).unwrap();
+    let sizes = "SELECT sum(length(s)), sum(length(s) * id), sum(g * id) FROM t";
+    for (sql, expected) in [
+        ("PRAGMA page_size = 512", ""),
+        ("CREATE TABLE t(id INTEGER PRIMARY KEY, g INT, s TEXT)", ""),
+        ("CREATE INDEX tg ON t(g, s)", ""),
+        (
+            "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 300)
+             INSERT INTO t SELECT i, i % 7, 'row ' || i FROM c",
+            "1992,311055,136654",
+        ),
+        (
+            "UPDATE t SET s = s || coalesce(
+                 (SELECT ' after ' || substr(x.s, 1, 60) FROM t x WHERE x.id = t.id - 1), '')",
+            "21870,3335538,136654",
+        ),
+        (
+            "UPDATE t SET s = (SELECT max(x.s) FROM t x WHERE x.g = t.g AND x.id <> t.id) || id,
+                          g = (SELECT count(*) FROM t x WHERE x.g = t.g) % 7",
+            "36240,6236315,135875",
+        ),
+    ] {
+        run(&mut conn, sql);
+        if !expected.is_empty() {
+            assert_eq!(run(&mut conn, sizes), expected, "after {sql}");
+        }
+    }
+    assert_eq!(run(&mut conn, "PRAGMA integrity_check"), "'ok'");
+}

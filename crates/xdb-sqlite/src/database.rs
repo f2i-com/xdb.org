@@ -287,6 +287,16 @@ pub struct SqliteDatabase {
 }
 
 impl SqliteDatabase {
+    /// Show a later state of the database, with the same schema. Without a source nothing can be
+    /// read until there is one again.
+    pub(crate) fn set_pages(&self, source: Option<Box<dyn crate::page_source::PageSource>>) {
+        let pager = self.btree.pager();
+        match source {
+            Some(source) => pager.set_source(source),
+            None => pager.release_source(),
+        }
+    }
+
     pub fn path(&self) -> &str {
         &self.meta.path
     }

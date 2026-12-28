@@ -3,6 +3,7 @@
 //! `STRICT`, `GENERATED`), transactions & nested savepoints, `PRAGMA`, and crash-safe
 //! rollback journal commits.
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -85,6 +86,15 @@ use crate::write::trigger::{
     compile_triggers_for_target, rewrite_trigger_column_name, rewrite_trigger_table_name,
     CompiledTrigger, TriggerNames, TriggerOutcome, TriggerRowCtx,
 };
+
+type LazyBox<'c, T> = &'c OnceCell<Box<T>>;
+/// See [`SqliteConnection::env_now`]. Each borrows from those before it.
+type LiveCells<'v, 'c, 'r, 'e> = (
+    LazyBox<'v, SqliteDatabase>,
+    LazyBox<'c, crate::sql::SqliteSqlCatalog<'v>>,
+    LazyBox<'r, CatalogSubqueryRunner<'c>>,
+    LazyBox<'e, EvalEnv<'r>>,
+);
 
 /// Options for opening a read-write [`SqliteConnection`].
 #[derive(Debug, Clone)]
@@ -837,13 +847,8 @@ impl SqliteConnection {
             .ok()
             .and_then(|g| g.as_ref().and_then(|(cg, s)| (*cg == gen).then(|| Arc::clone(s))));
         let hit = cached.is_some();
-        let page_source = if let Some(ov) = self.cow_overlay_with_flushed_seq() {
-            ov.snapshot_page_source()
-        } else {
-            self.pager.snapshot_page_source()
-        };
         let view = open_from_page_source_cached(
-            page_source,
+            self.live_pages(),
             self.pager.path().to_string(),
             Some(self.pager.meter().clone()),
             cached,
@@ -854,6 +859,14 @@ impl SqliteConnection {
             }
         }
         Ok(view)
+    }
+
+    /// The pages as they are now, for a [`Self::live_view`].
+    fn live_pages(&self) -> Box<dyn crate::PageSource> {
+        match self.cow_overlay_with_flushed_seq() {
+            Some(overlay) => overlay.snapshot_page_source(),
+            None => self.pager.snapshot_page_source(),
+        }
     }
 
     fn query_options(&self, dialect: Dialect) -> QueryOptions {
@@ -11321,6 +11334,11 @@ impl SqliteConnection {
             t.event == TriggerEventKind::Update && t.time == TriggerTime::Before
         };
         let has_before_triggers = dml.triggers.iter().any(is_before);
+        // What `SET` is evaluated with if that waits for the turn of a row.
+        let live_view = OnceCell::new();
+        let live_catalog = OnceCell::new();
+        let live_runner = OnceCell::new();
+        let live_env = OnceCell::new();
         let mut is_first = true;
         for (old_rowid, mut old_row, mut new_rowid, mut new_row) in updates {
             let is_as_before = std::mem::take(&mut is_first);
@@ -11362,7 +11380,18 @@ impl SqliteConnection {
                         if stmt.from.is_none() && (row_changed || set_may_change) {
                             let row = (old_rowid, &live_row[..]);
                             let (cols, kept) = (&live_reval_scope_cols, &mut kept_subqueries);
-                            let reval = self.eval_set_again(stmt, table, row, cols, kept, params, &qopts)?;
+                            let reval = if stmt.with.is_some() {
+                                self.eval_set_with(stmt, table, row, cols, kept, params, &qopts)?
+                            } else {
+                                let cells = (&live_view, &live_catalog, &live_runner, &live_env);
+                                let env = self.env_now(cells, kept, params, &qopts)?;
+                                let reval = self.eval_set_again(stmt, table, row, cols, kept, env);
+                                if let Some(view) = live_view.get() {
+                                    // Otherwise every page would be copied before it is changed.
+                                    view.set_pages(None);
+                                }
+                                reval
+                            };
                             match reval {
                                 Ok((nr, mut nrow)) => {
                                     if !table.without_rowid && nr != old_rowid {
@@ -11938,14 +11967,41 @@ impl SqliteConnection {
         Ok(Some((ecols, erows)))
     }
 
-    /// Evaluates `SET` for a row as it is now. The outer error is one of preparing that.
+    /// The environment to evaluate expressions of a statement in, with the tables as they are now.
+    /// It is made once and stays in `cells`, so that subqueries need not be prepared for every row.
+    #[inline(never)]
+    fn env_now<'q: 'v, 'v, 'c, 'r, 'e>(
+        &self,
+        (view, catalog, runner, env): LiveCells<'v, 'c, 'r, 'e>,
+        kept_subqueries: &KeptSubqueries,
+        params: &'q QueryParams,
+        qopts: &'q QueryOptions,
+    ) -> SqliteResult<&'e EvalEnv<'r>> {
+        if let (Some(view), Some(env)) = (view.get(), env.get()) {
+            view.set_pages(Some(self.live_pages()));
+            env.tables_may_have_changed(kept_subqueries);
+            return Ok(env);
+        }
+        let new_view = Box::new(self.live_view()?);
+        let view = view.get_or_init(|| new_view);
+        let catalog =
+            catalog.get_or_init(|| Box::new(crate::sql::live_catalog_for(view, qopts)));
+        let runner = runner
+            .get_or_init(|| Box::new(CatalogSubqueryRunner::new(&**catalog, qopts, params)));
+        let new_env =
+            EvalEnv::new(qopts, params, &**runner).with_saved_subqueries(kept_subqueries)?;
+        Ok(env.get_or_init(|| Box::new(new_env)))
+    }
+
+    /// Evaluates `SET` of a statement with a `WITH` clause, whose tables are made anew, for a row as
+    /// it is now. The outer error is one of preparing that.
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
-    fn eval_set_again(
-        &mut self,
+    fn eval_set_with(
+        &self,
         stmt: &UpdateStmt,
         table: &TableInfo,
-        (rowid, row): (Option<i64>, &[SqlValue]),
+        row: (Option<i64>, &[SqlValue]),
         scope_cols: &[ScopeColumn],
         kept_subqueries: &mut KeptSubqueries,
         params: &QueryParams,
@@ -11957,6 +12013,20 @@ impl SqliteConnection {
             CatalogSubqueryRunner::with_ctes(&catalog, qopts, params, stmt.with.as_ref())?;
         let env =
             EvalEnv::new(qopts, params, &sub_runner).with_saved_subqueries(kept_subqueries)?;
+        Ok(self.eval_set_again(stmt, table, row, scope_cols, kept_subqueries, &env))
+    }
+
+    /// Evaluates `SET` for a row as it is now.
+    #[inline(never)]
+    fn eval_set_again(
+        &self,
+        stmt: &UpdateStmt,
+        table: &TableInfo,
+        (rowid, row): (Option<i64>, &[SqlValue]),
+        scope_cols: &[ScopeColumn],
+        kept_subqueries: &mut KeptSubqueries,
+        env: &EvalEnv<'_>,
+    ) -> Result<RowAndId, SqlError> {
         let mut vals = row.to_vec();
         if !table.without_rowid {
             let of_rowid = rowid.map_or(SqlValue::Null, SqlValue::Int);
@@ -11965,9 +12035,9 @@ impl SqliteConnection {
         let own = EvalScope::simple(scope_cols, &vals);
         let trigger = self.trigger_ctx.as_ref().map(|t| t.as_eval_scope());
         let scope: Vec<_> = trigger.into_iter().chain([own]).collect();
-        let result = apply_set_clauses_sql_err(table, rowid, row, &stmt.set, &scope, &env);
+        let result = apply_set_clauses_sql_err(table, rowid, row, &stmt.set, &scope, env);
         env.save_subqueries(kept_subqueries);
-        Ok(result)
+        result
     }
 
     // ───────────────────────────── DML: DELETE ─────────────────────────────

@@ -678,6 +678,16 @@ impl<'a> EvalEnv<'a> {
         }
     }
 
+    /// Forgets what was read from tables, as they may have changed. What `kept` does not exclude
+    /// stays the same for the whole statement.
+    pub fn tables_may_have_changed(&self, kept: &KeptSubqueries) {
+        self.in_table_cache.borrow_mut().clear();
+        if !kept.excluded.is_empty() {
+            let mut cache = self.subquery_cache.borrow_mut();
+            cache.retain(|(key, _)| !kept.excluded.contains(key));
+        }
+    }
+
     /// Goes on with the results of subqueries saved by [`Self::save_subqueries`], and keeps new
     /// ones. The queries must still be at the same address.
     pub fn with_saved_subqueries(self, kept: &KeptSubqueries) -> SqlResult<Self> {

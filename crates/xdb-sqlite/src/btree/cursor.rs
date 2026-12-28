@@ -48,6 +48,8 @@ struct CursorCore {
     noop_meter: bool,
     root_page: u32,
     is_table: bool,
+    /// The [`Pager::version`] that `pages` and `record` are from.
+    version: u32,
     pages: Vec<Arc<BtreePage>>,
     idx: [usize; BTREE_MAX_DEPTH],
     valid: bool,
@@ -69,6 +71,7 @@ impl CursorCore {
         }
         let noop_meter = pager.is_noop_meter();
         Ok(Self {
+            version: pager.version(),
             pager,
             noop_meter,
             root_page,
@@ -196,6 +199,11 @@ impl CursorCore {
         self.moves = 0;
         self.dir = 0;
         self.pages.clear();
+        let version = self.pager.version();
+        if self.version != version {
+            self.version = version;
+            self.record = None;
+        }
         if self.root_page == 1 && self.pager.page_count() == 0 {
             self.valid = false;
             return Ok(false);
@@ -700,7 +708,8 @@ impl TableCursor {
     fn move_to_inner(&mut self, rowid: i64) -> SqliteResult<Option<i32>> {
         // Rowids that come from an index are often near each other: look on the same leaf and on
         // the next one before going down from the root.
-        if self.core.valid && !self.core.pages.is_empty() {
+        let is_current = self.core.version == self.core.pager.version();
+        if self.core.valid && is_current && !self.core.pages.is_empty() {
             let d = self.core.depth();
             let page = &self.core.pages[d];
             if page.is_leaf && page.n_cell > 0 {
