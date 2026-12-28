@@ -119,8 +119,8 @@ const SEARCHES_BEFORE_KEYS: u32 = 8;
 #[derive(Debug, Default)]
 struct DecodedKeys {
     searches: AtomicU32,
-    /// Empty if they cannot be read.
-    keys: OnceLock<Box<[i64]>>,
+    /// `None` if they cannot be read.
+    keys: OnceLock<Option<SortedKeys>>,
 }
 
 impl Clone for DecodedKeys {
@@ -155,25 +155,125 @@ pub struct BtreePage {
     decoded: DecodedKeys,
 }
 
-/// [`BtreePage::search_rowid`] in the rowids of all its cells, of which there is at least one.
-fn search_keys(keys: &[i64], rowid: i64, looks: &mut u64) -> RowidPlace {
-    let (mut from, mut size) = (0, keys.len());
+/// The rowids of all cells of a page, of which there is at least one.
+#[derive(Debug)]
+struct SortedKeys {
+    keys: Box<[i64]>,
+    /// How many cells there are for a distance of one.
+    cells_per_key: f64,
+}
+
+impl SortedKeys {
+    fn new(keys: Box<[i64]>) -> Option<Self> {
+        let (first, last) = (*keys.first()?, *keys.last()?);
+        let distance = last.saturating_sub(first).max(1);
+        Some(Self {
+            cells_per_key: (keys.len() - 1) as f64 / distance as f64,
+            keys,
+        })
+    }
+
+    /// The first cell whose rowid is not less than `rowid`, and whether it is the same.
+    #[inline]
+    fn first_not_before(&self, rowid: i64) -> (usize, bool) {
+        let keys = &*self.keys;
+        // Rowids are mostly spaced evenly.
+        let distance = rowid.saturating_sub(keys[0]) as f64;
+        let mut at = ((distance * self.cells_per_key) as usize).min(keys.len() - 1);
+        for _ in 0..4 {
+            if keys[at] < rowid {
+                at += 1;
+                match keys.get(at) {
+                    Some(&key) if key < rowid => {}
+                    key => return (at, key == Some(&rowid)),
+                }
+            } else if at == 0 || keys[at - 1] < rowid {
+                return (at, keys[at] == rowid);
+            } else {
+                at -= 1;
+            }
+        }
+        let at = keys.partition_point(|&key| key < rowid);
+        (at, keys.get(at) == Some(&rowid))
+    }
+}
+
+/// Pages with more cells than that have small ones.
+const MOST_CELLS_KNOWN: usize = 1024;
+
+/// How a binary search in a number of cells goes, by where it ends. For each cell, how many cells
+/// it looks at to find that one. Then for each place between them, from the one before the first
+/// cell on, twice that number, plus one if the last cell looked at was the one before the place.
+type Searches = Box<[u8]>;
+
+static SEARCHES: [OnceLock<Searches>; MOST_CELLS_KNOWN] =
+    [const { OnceLock::new() }; MOST_CELLS_KNOWN];
+
+fn searches(n_cell: usize) -> Searches {
+    let place = |not_before, is_there| walk_search(n_cell, not_before, is_there);
+    let there = (0..n_cell).map(|cell| place(cell, true).1 as u8);
+    let between = (0..=n_cell).map(|cell| {
+        let (place, looks) = place(cell, false);
+        looks as u8 * 2 + u8::from(place.order.is_lt())
+    });
+    there.chain(between).collect()
+}
+
+/// Where a binary search in `n_cell` cells ends, and how many of them it looks at. `not_before` is
+/// the first cell whose rowid is not less than the one searched for.
+fn walk_search(n_cell: usize, not_before: usize, is_there: bool) -> (RowidPlace, u64) {
+    let (mut from, mut size) = (0, n_cell);
+    let mut looks = 0;
     loop {
         let half = (size - 1) / 2;
         let cell = from + half;
-        *looks += 1;
-        let key = keys[cell];
-        let is_before = key < rowid;
+        looks += 1;
+        let is_before = cell < not_before;
         from = if is_before { cell + 1 } else { from };
         size = if is_before { size - half - 1 } else { half };
-        if key == rowid || size == 0 {
-            return RowidPlace {
-                cell,
-                order: key.cmp(&rowid),
-                not_before: from + usize::from(key == rowid) * half,
+        let is_found = is_there && cell == not_before;
+        if is_found || size == 0 {
+            let order = match (is_found, is_before) {
+                (true, _) => Ordering::Equal,
+                (_, true) => Ordering::Less,
+                _ => Ordering::Greater,
             };
+            let place = RowidPlace {
+                cell,
+                order,
+                not_before,
+            };
+            return (place, looks);
         }
     }
+}
+
+/// [`walk_search`] without walking.
+#[inline]
+fn end_of_search(n_cell: usize, not_before: usize, is_there: bool) -> (RowidPlace, u64) {
+    let Some(known) = SEARCHES.get(n_cell) else {
+        return walk_search(n_cell, not_before, is_there);
+    };
+    let known = known.get_or_init(|| searches(n_cell));
+    if is_there {
+        let place = RowidPlace {
+            cell: not_before,
+            order: Ordering::Equal,
+            not_before,
+        };
+        return (place, u64::from(known[not_before]));
+    }
+    let end = known[n_cell + not_before];
+    let (cell, order) = match end % 2 {
+        1 => (not_before - 1, Ordering::Less),
+        _ => (not_before, Ordering::Greater),
+    };
+    let place = RowidPlace {
+        cell,
+        order,
+        not_before,
+    };
+    (place, u64::from(end / 2))
 }
 
 impl BtreePage {
@@ -296,6 +396,21 @@ impl BtreePage {
     /// Parse cell `i` exactly as SQLite's `xParseCell` does (using masked `cell_offset`).
     pub fn parse_cell(&self, i: usize) -> SqliteResult<CellInfo> {
         self.parse_at(self.cell_offset(i), i)
+    }
+
+    /// The payload of cell `i` of a leaf of an index, if it is small. `None` if it takes
+    /// [`Self::parse_cell`] to find it.
+    #[inline]
+    pub(crate) fn small_entry(&self, i: usize) -> Option<&[u8]> {
+        if !self.is_leaf || self.is_table {
+            return None;
+        }
+        let page: &[u8] = self.data.get(..self.usable_size)?;
+        let (&size, rest) = page.get(self.cell_offset(i)..)?.split_first()?;
+        if size >= 0x80 || u32::from(size) > self.max_local {
+            return None;
+        }
+        rest.get(..usize::from(size))
     }
 
     /// Parse cell `i` with strict `btreeCellSizeCheck` bounds (for `dbstat` / `page_stats`).
@@ -460,66 +575,106 @@ impl BtreePage {
     /// Search for `rowid` among the cells of a table page, which has at least one. Adds the number
     /// of cells that a binary search looks at to `looks`. `below` is the largest rowid that can
     /// be on the page before.
+    #[inline]
     pub(crate) fn search_rowid(
         &self,
         rowid: i64,
         below: Option<i64>,
         looks: &mut u64,
     ) -> SqliteResult<RowidPlace> {
-        if !self.is_leaf {
-            if let Some(keys) = self.decoded_keys() {
-                return Ok(search_keys(keys, rowid, looks));
-            }
-        }
-        // Rowids mostly follow each other without gaps.
-        let place = below.and_then(|below| usize::try_from(rowid.checked_sub(below)? - 1).ok());
-        let guess = place.filter(|&cell| cell < self.n_cell);
-        let (not_before, is_there) = match guess {
-            Some(cell) if self.short_rowid_at(cell) == Some(rowid) => (cell, true),
-            _ => self.first_not_before(rowid)?,
+        let keys = if self.is_leaf { None } else { self.decoded_keys() };
+        let (not_before, is_there) = match keys {
+            Some(keys) => keys.first_not_before(rowid),
+            None => match self.guess_cell(rowid, below) {
+                Some(cell) if self.short_rowid_at(cell) == Some(rowid) => (cell, true),
+                _ => self.first_not_before(rowid)?,
+            },
         };
-        let (mut from, mut size) = (0usize, self.n_cell);
-        loop {
-            let half = (size - 1) / 2;
-            let cell = from + half;
-            *looks += 1;
-            if is_there && cell == not_before {
-                return Ok(RowidPlace {
-                    cell,
-                    order: Ordering::Equal,
-                    not_before,
-                });
-            }
-            let is_before = cell < not_before;
-            from = if is_before { cell + 1 } else { from };
-            size = if is_before { size - half - 1 } else { half };
-            if size == 0 {
-                return Ok(RowidPlace {
-                    cell,
-                    order: if is_before { Ordering::Less } else { Ordering::Greater },
-                    not_before,
-                });
-            }
+        let (place, n) = end_of_search(self.n_cell, not_before, is_there);
+        *looks += n;
+        Ok(place)
+    }
+
+    /// The cell with `rowid` if there are no gaps between the rowids after `below`, the largest
+    /// that can be on the page before.
+    #[inline]
+    fn guess_cell(&self, rowid: i64, below: Option<i64>) -> Option<usize> {
+        let cell = usize::try_from(rowid.checked_sub(below?)? - 1).ok()?;
+        (cell < self.n_cell).then_some(cell)
+    }
+
+    /// [`Self::search_rowid`] and [`Self::parse_cell`] at once, for a small row of a leaf that is
+    /// where it is without gaps between the rowids. `None` if it is not found that way.
+    #[inline]
+    pub(crate) fn find_row(
+        &self,
+        rowid: i64,
+        below: Option<i64>,
+        looks: &mut u64,
+    ) -> Option<(usize, CellInfo)> {
+        let i = self.guess_cell(rowid, below)?;
+        let pc = self.cell_offset(i);
+        let page: &[u8] = self.data.get(..self.usable_size)?;
+        let bits = |b: u8| u32::from(b & 0x7f);
+        let (size, size_len) = match *page.get(pc..)?.first_chunk::<2>()? {
+            [x @ 0..0x80, _] => (u32::from(x), 1),
+            [x, y @ 0..0x80] => (bits(x) << 7 | u32::from(y), 2),
+            _ => return None,
+        };
+        let (key, key_len) = match *page.get(pc + size_len..)?.first_chunk::<4>()? {
+            [x @ 0..0x80, ..] => (u32::from(x), 1),
+            [x, y @ 0..0x80, ..] => (bits(x) << 7 | u32::from(y), 2),
+            [x, y, z @ 0..0x80, ..] => (bits(x) << 14 | bits(y) << 7 | u32::from(z), 3),
+            [x, y, z, w @ 0..0x80] => (
+                bits(x) << 21 | bits(y) << 14 | bits(z) << 7 | u32::from(w),
+                4,
+            ),
+            _ => return None,
+        };
+        if i64::from(key) != rowid || size > self.max_local {
+            return None;
+        }
+        *looks += end_of_search(self.n_cell, i, true).1;
+        let start = size_len + key_len;
+        let info = CellInfo {
+            pc,
+            key: rowid,
+            payload_size: size,
+            payload_offset: pc + start,
+            local_size: size as usize,
+            cell_size: (start + size as usize).max(4),
+            ..CellInfo::default()
+        };
+        Some((i, info))
+    }
+
+    /// The rowids of all cells of an interior page of a table, if it is searched often.
+    #[inline]
+    fn decoded_keys(&self) -> Option<&SortedKeys> {
+        match self.decoded.keys.get() {
+            Some(keys) => keys.as_ref(),
+            None => self.decode_keys(),
         }
     }
 
+    /// [`Self::rowid_at`] for an interior page.
     #[inline]
-    fn decoded_keys(&self) -> Option<&[i64]> {
-        let keys = match self.decoded.keys.get() {
-            Some(keys) => keys,
-            None => self.decode_keys()?,
-        };
-        (!keys.is_empty()).then_some(keys)
+    pub(crate) fn key_at(&self, i: usize) -> SqliteResult<i64> {
+        match self.decoded.keys.get() {
+            Some(Some(sorted)) if i < sorted.keys.len() => Ok(sorted.keys[i]),
+            _ => self.rowid_at(i),
+        }
     }
 
     #[cold]
-    fn decode_keys(&self) -> Option<&[i64]> {
+    fn decode_keys(&self) -> Option<&SortedKeys> {
         let searches = self.decoded.searches.fetch_add(1, AtomicOrdering::Relaxed);
         if searches < SEARCHES_BEFORE_KEYS {
             return None;
         }
         let keys = || (0..self.n_cell).map(|i| self.rowid_at(i).ok()).collect::<Option<_>>();
-        Some(self.decoded.keys.get_or_init(|| keys().unwrap_or_default()))
+        let sorted = || keys().and_then(SortedKeys::new);
+        self.decoded.keys.get_or_init(sorted).as_ref()
     }
 
     /// The first cell whose rowid is not less than `rowid`, and whether it is the same.
@@ -623,5 +778,56 @@ impl BtreePage {
             )));
         }
         Ok(n_free - i_cell_first)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Where a binary search ends, and the number of rowids it looks at.
+    fn bisect(keys: &[i64], rowid: i64) -> (usize, Ordering, u64) {
+        let (mut from, mut to, mut looks) = (0, keys.len(), 0);
+        loop {
+            let cell = from + (to - from - 1) / 2;
+            looks += 1;
+            match keys[cell].cmp(&rowid) {
+                Ordering::Less => from = cell + 1,
+                Ordering::Equal => return (cell, Ordering::Equal, looks),
+                Ordering::Greater => to = cell,
+            }
+            if from == to {
+                return (cell, keys[cell].cmp(&rowid), looks);
+            }
+        }
+    }
+
+    #[test]
+    fn searches_end_where_a_binary_search_does() {
+        for n in (1..70).chain([255, 256, 1023, 1024, 1500]) {
+            for spread in [1, 3, 1000] {
+                let mut key = -5;
+                let keys: Vec<i64> = (0..n)
+                    .map(|i| {
+                        key += 1 + (i * i * 7 + 3) % spread;
+                        key
+                    })
+                    .collect();
+                let sorted = SortedKeys::new(keys.clone().into()).unwrap();
+                let around = keys.iter().flat_map(|&key| [key - 1, key, key + 1]);
+                for rowid in around.chain([i64::MIN, 0, i64::MAX]) {
+                    let (not_before, is_there) = sorted.first_not_before(rowid);
+                    assert_eq!(not_before, keys.iter().filter(|&&key| key < rowid).count());
+                    let (place, looks) = end_of_search(keys.len(), not_before, is_there);
+                    let found = (place.cell, place.order, looks);
+                    assert_eq!(found, bisect(&keys, rowid), "{rowid} in {n}");
+                    assert_eq!(place.not_before, not_before);
+                }
+            }
+        }
+        let ends = SortedKeys::new([i64::MIN, 0, i64::MAX].into()).unwrap();
+        assert_eq!(ends.first_not_before(i64::MIN), (0, true));
+        assert_eq!(ends.first_not_before(1), (2, false));
+        assert_eq!(ends.first_not_before(i64::MAX), (2, true));
     }
 }

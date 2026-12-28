@@ -26,7 +26,7 @@ use xdb_sql::column_tests::ColumnTest;
 use xdb_sql::{
     eval_generated_expr, execute_query, execute_select_stmt, Bound, ColumnMeta, IndexMeta,
     IndexedValue, PreparedLookup, QueryOptions, QueryParams, QueryResult, RowOrder, ScannedRow, ScopeColumn,
-    SqlCatalog, SqlError, SqlResult, TableMeta, TableScanHint, TableValuedResult, ViewMeta,
+    SqlCatalog, SqlError, SqlResult, TableMeta, TableScanHint, TableValuedResult, ViewMeta, VisitRow,
 };
 
 use crate::access::SearchKey;
@@ -262,6 +262,89 @@ impl<'a> SqliteSqlCatalog<'a> {
         Ok(rows)
     }
 
+    /// Visit the rows that a lookup in an index finds. Returns `false`, having visited nothing, if
+    /// `hint` is no such lookup or the index cannot be used.
+    fn visit_by_index(
+        &self,
+        reader: &TableReader,
+        hint: &TableScanHint,
+        stored_cids: &[usize],
+        meter: Option<&dyn Meter>,
+        visit: &mut VisitRow<'_>,
+    ) -> SqlResult<bool> {
+        let has_rowid = !reader.info().without_rowid;
+        let mut buf = vec![SqlValue::Null; reader.info().columns.len()];
+        match hint {
+            TableScanHint::IndexRange {
+                index_name,
+                low,
+                high,
+            } if has_rowid => {
+                let mut visited = false;
+                let done = self.walk_index_range(
+                    reader,
+                    index_name,
+                    low,
+                    high,
+                    stored_cids,
+                    meter,
+                    &mut |rid, row| {
+                        visited = true;
+                        row.read_into(&mut buf, stored_cids)?;
+                        visit(Some(rid), &buf)
+                    },
+                )?;
+                if done {
+                    return Ok(true);
+                }
+                if visited {
+                    return Err(map_sqlite_err(SqliteError::corrupt(
+                        "index entry without a rowid",
+                    )));
+                }
+            }
+            TableScanHint::IndexEq { .. }
+            | TableScanHint::IndexEqRange { .. }
+            | TableScanHint::IndexRange { .. }
+                if !has_rowid =>
+            {
+                if let Some(mut lookup) = self.lookup_for(reader, hint, None, stored_cids)? {
+                    lookup.visit(hint, meter, visit)?;
+                    return Ok(true);
+                }
+            }
+            TableScanHint::IndexEqRange { .. } if has_rowid => {
+                let done = self.walk_eq_range(reader, hint, stored_cids, meter, &mut |rid, row| {
+                    row.read_into(&mut buf, stored_cids)?;
+                    visit(Some(rid), &buf)
+                })?;
+                if done {
+                    return Ok(true);
+                }
+            }
+            TableScanHint::IndexEq { .. } if has_rowid => {
+                if let Some(mut lookup) = IndexLookup::new(self, reader, hint, None, stored_cids)? {
+                    lookup.visit(hint, meter, visit)?;
+                    return Ok(true);
+                }
+            }
+            TableScanHint::IndexIn { index_name, values } if has_rowid => {
+                let keys: Vec<_> = values.iter().map(std::slice::from_ref).collect();
+                if self.visit_keys(reader, index_name, &keys, stored_cids, meter, visit)? {
+                    return Ok(true);
+                }
+            }
+            TableScanHint::IndexInKeys { index_name, keys } if has_rowid => {
+                let keys: Vec<_> = keys.iter().map(Vec::as_slice).collect();
+                if self.visit_keys(reader, index_name, &keys, stored_cids, meter, visit)? {
+                    return Ok(true);
+                }
+            }
+            _ => {}
+        }
+        Ok(false)
+    }
+
     #[allow(clippy::type_complexity)]
     fn visit_with_virtuals(
         &self,
@@ -332,70 +415,10 @@ impl<'a> SqliteSqlCatalog<'a> {
                 )?;
                 return Ok(());
             }
-            TableScanHint::IndexRange {
-                index_name,
-                low,
-                high,
-            } if has_rowid => {
-                let mut visited = false;
-                let done = self.walk_index_range(
-                    reader,
-                    index_name,
-                    low,
-                    high,
-                    &stored_cids,
-                    meter,
-                    &mut |rid, row| {
-                        visited = true;
-                        row.read_into(&mut buf, &stored_cids)?;
-                        visit(Some(rid), &buf)
-                    },
-                )?;
-                if done {
-                    return Ok(());
-                }
-                if visited {
-                    return Err(map_sqlite_err(SqliteError::corrupt(
-                        "index entry without a rowid",
-                    )));
-                }
-            }
-            TableScanHint::IndexEq { .. }
-            | TableScanHint::IndexEqRange { .. }
-            | TableScanHint::IndexRange { .. }
-                if !has_rowid =>
-            {
-                if let Some(mut lookup) = self.lookup_for(reader, hint, None, &stored_cids)? {
-                    return lookup.visit(hint, meter, visit);
-                }
-            }
-            TableScanHint::IndexEqRange { .. } if has_rowid => {
-                let done = self.walk_eq_range(reader, hint, &stored_cids, meter, &mut |rid, row| {
-                    row.read_into(&mut buf, &stored_cids)?;
-                    visit(Some(rid), &buf)
-                })?;
-                if done {
-                    return Ok(());
-                }
-            }
-            TableScanHint::IndexEq { .. } if has_rowid => {
-                if let Some(mut lookup) = IndexLookup::new(self, reader, hint, None, &stored_cids)? {
-                    return lookup.visit(hint, meter, visit);
-                }
-            }
-            TableScanHint::IndexIn { index_name, values } if has_rowid => {
-                let keys: Vec<_> = values.iter().map(std::slice::from_ref).collect();
-                if self.visit_keys(reader, index_name, &keys, &stored_cids, meter, visit)? {
-                    return Ok(());
-                }
-            }
-            TableScanHint::IndexInKeys { index_name, keys } if has_rowid => {
-                let keys: Vec<_> = keys.iter().map(Vec::as_slice).collect();
-                if self.visit_keys(reader, index_name, &keys, &stored_cids, meter, visit)? {
-                    return Ok(());
-                }
-            }
             _ => {}
+        }
+        if self.visit_by_index(reader, hint, &stored_cids, meter, visit)? {
+            return Ok(());
         }
 
         // Fallback for remaining hints (RowidIn, IndexRange, RowidOrder, IndexOrder, TopK)
@@ -2602,6 +2625,25 @@ impl SqlCatalog for SqliteSqlCatalog<'_> {
         }
         let reader = self.db.table(name).map_err(map_sqlite_err)?;
         self.visit_with_virtuals(&reader, hint, tests, needed_columns, meter, visit)
+    }
+
+    fn visit_lookup(
+        &self,
+        schema: Option<&str>,
+        name: &str,
+        hint: &TableScanHint,
+        needed_columns: Option<&[usize]>,
+        meter: Option<&dyn Meter>,
+        visit: &mut VisitRow<'_>,
+    ) -> SqlResult<bool> {
+        if !Self::check_schema(schema) {
+            return Ok(false);
+        }
+        let reader = self.db.table(name).map_err(map_sqlite_err)?;
+        match stored_columns(reader.info(), needed_columns) {
+            Some(cids) => self.visit_by_index(&reader, hint, &cids, meter, visit),
+            None => Ok(false),
+        }
     }
 
     fn prepare_lookup(

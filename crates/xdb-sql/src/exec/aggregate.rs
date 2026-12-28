@@ -12,8 +12,9 @@ use xdb_parser::FromTable;
 
 use super::hashing::{charge_looks, finish, hash_value, mix, Equality, KeyIndex};
 use super::ordered::{hint_in_order, index_in_order, walk_budget};
+use super::probe::all_of;
 use super::*;
-use crate::catalog::{IndexedValue, TableMeta, VisitRow};
+use crate::catalog::{ColumnMeta, IndexedValue, TableMeta, VisitRow};
 
 /// One row for each group, and the results of its aggregates.
 pub(super) type GroupedRows = (Vec<Vec<SqlValue>>, Vec<PrecomputedRow>);
@@ -34,6 +35,15 @@ pub(super) struct ScannedTable<'p> {
     slots: usize,
     /// The columns to read, or `None` for all.
     needed: Option<Vec<usize>>,
+}
+
+/// What is known of the function that rows are passed to.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Visitor<'v> {
+    /// The columns it uses, if it is known which of those of the query these are.
+    used: Option<&'v [usize]>,
+    /// The steps to charge for each of its rows.
+    steps: u64,
 }
 
 /// The aggregates of a query, once for each place where one is used.
@@ -151,6 +161,8 @@ struct Plan<'p, 'env> {
     key_items: Vec<(usize, &'p Expr)>,
     /// Steps to charge for a row, apart from those of expressions.
     steps: u64,
+    /// There is no more to it than rows to count and columns to count or add up.
+    is_plain: bool,
 }
 
 struct Groups<'p> {
@@ -173,6 +185,21 @@ pub(super) struct OnlineAggregation<'p, 'env> {
     groups: Groups<'p>,
     key: Vec<SqlValue>,
     args: Vec<SqlValue>,
+}
+
+/// What is left of `condition` without the parts `met`, counted as [`collect_and_conjuncts`] lists
+/// them. `None` if there are no such parts, or if the rest is better not taken apart.
+fn rest_of(condition: &Expr, met: &[usize]) -> Option<Option<Expr>> {
+    if met.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    collect_and_conjuncts(condition, &mut parts);
+    let rest = parts.iter().enumerate().filter(|(i, _)| !met.contains(i));
+    let rest: Vec<&Expr> = rest.map(|(_, part)| *part).collect();
+    // The results of subqueries are kept for the expression they belong to.
+    let is_plain = |part: &&Expr| collect_expr_col_names_no_subquery(part, &mut Vec::new());
+    rest.iter().all(is_plain).then(|| all_of(rest.iter().copied()))
 }
 
 impl QueryExec<'_> {
@@ -254,8 +281,13 @@ impl QueryExec<'_> {
         {
             online.add(&row, 1)?;
         } else {
-            self.visit_where(core, &source, compiled, outer_scopes, env, &mut |row| {
-                online.add(row, 1)?;
+            let used = online.columns_used();
+            let visitor = Visitor {
+                used: used.as_deref(),
+                steps: online.plan.steps,
+            };
+            self.visit_where(core, &source, compiled, visitor, outer_scopes, env, &mut |row| {
+                online.add_charged(row, 1)?;
                 Ok(true)
             })?;
         }
@@ -401,7 +433,8 @@ impl QueryExec<'_> {
         let rows = || self.catalog.estimate_table_rows(schema, &ft.name.name);
         let mut budget = walk_budget(&walk, if by_index { rows() } else { None });
         let mut found = None;
-        let mut accept = self.accept_where(core, source, compiled, outer_scopes, env, |row| {
+        let condition = core.where_clause.as_ref();
+        let mut accept = self.accept_where(condition, source, compiled, 0, outer_scopes, env, |row| {
             // NULL is the lowest value, and does not count.
             if row[column].is_null() {
                 return Ok(!desc);
@@ -444,20 +477,22 @@ impl QueryExec<'_> {
         }
     }
 
-    /// Passes on to `visit` the rows of a table that `WHERE` accepts. `compiled` is the
-    /// [`Self::row_filter`] for them.
+    /// Passes on to `visit` the rows of a table that meet `condition`. `compiled` is the
+    /// [`Self::row_filter`] for them. Such a row costs `steps` more than others.
+    #[allow(clippy::too_many_arguments)]
     fn accept_where<'a, 'env>(
         &'a self,
-        core: &'a SelectCore,
+        condition: Option<&'a Expr>,
         source: &'a ScannedTable<'_>,
         compiled: &'a mut Option<CompiledRowPred<'_, 'env>>,
+        steps: u64,
         outer_scopes: &'a [EvalScope<'_>],
         env: &'a EvalEnv<'env>,
         mut visit: impl FnMut(&[SqlValue]) -> SqlResult<bool> + 'a,
     ) -> Box<VisitRow<'a>> {
         let mut with_rowid: Vec<SqlValue> = Vec::new();
         Box::new(move |rowid, vals| {
-            self.charge_steps(1)?;
+            self.charge_steps(if condition.is_none() { 1 + steps } else { 1 })?;
             let row: &[SqlValue] = if source.slots == 0 {
                 vals
             } else {
@@ -467,41 +502,95 @@ impl QueryExec<'_> {
                 with_rowid.extend(std::iter::repeat_n(rid, source.slots));
                 &with_rowid
             };
-            let keep = match &core.where_clause {
+            let keep = match condition {
                 Some(e) => self.keep_row(&source.rel, compiled, e, row, outer_scopes, env)?,
                 None => true,
             };
-            if keep {
-                visit(row)
-            } else {
-                Ok(true)
+            if !keep {
+                return Ok(true);
             }
+            if condition.is_some() && steps > 0 {
+                self.charge_steps(steps)?;
+            }
+            visit(row)
         })
     }
 
     /// Call `visit` for the rows of a table that `WHERE` accepts, until it returns `false`.
     /// `compiled` is the [`Self::row_filter`] for them.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn visit_where<'e, 'env>(
         &self,
         core: &SelectCore,
         source: &ScannedTable<'_>,
         mut compiled: Option<CompiledRowPred<'e, 'env>>,
+        visitor: Visitor<'_>,
         outer_scopes: &[EvalScope<'_>],
         env: &EvalEnv<'env>,
         visit: &mut dyn FnMut(&[SqlValue]) -> SqlResult<bool>,
     ) -> SqlResult<()> {
         let ft = source.ft;
-        let hint = self.hint_for(core, source, outer_scopes, env);
+        let (schema, name) = (ft.schema.as_ref().map(|n| n.name.as_str()), &ft.name.name);
+        let (needed, meter) = (source.needed.as_deref(), self.options.meter.as_deref());
+        let condition = core.where_clause.as_ref();
+        let (hint, met) = match condition {
+            Some(e) if !ft.not_indexed => {
+                self.scan_hint_and_covered(schema, &source.tmeta, source.alias, e, outer_scopes, env)
+            }
+            _ => (TableScanHint::FullScan, Vec::new()),
+        };
+        if let Some(rest) = condition.and_then(|e| rest_of(e, &met)) {
+            let mut compiled = match &rest {
+                Some(e) => self.row_filter(&source.rel, e, outer_scopes, env)?,
+                None => None,
+            };
+            let rest = rest.as_ref();
+            // The columns of the conditions that are met need not be read.
+            let less = visitor.used.map(|used| {
+                let mut names = Vec::new();
+                if let Some(rest) = rest {
+                    collect_expr_col_names_no_subquery(rest, &mut names);
+                }
+                let columns = source.tmeta.columns.iter().enumerate();
+                let is_used = |(i, column): &(usize, &ColumnMeta)| {
+                    used.contains(i) || names.iter().any(|n| n.eq_ignore_ascii_case(&column.name))
+                };
+                columns.filter(is_used).map(|(i, _)| i).collect::<Vec<_>>()
+            });
+            let needed = less.as_deref().or(needed);
+            let (compiled, visit) = (&mut compiled, &mut *visit);
+            let accept = &mut *self.accept_where(
+                rest,
+                source,
+                compiled,
+                visitor.steps,
+                outer_scopes,
+                env,
+                visit,
+            );
+            if (self.catalog).visit_lookup(schema, name, &hint, needed, meter, accept)? {
+                return Ok(());
+            }
+        }
         let width = source.tmeta.columns.len();
         let tests = compiled.as_ref().map(|pred| pred.column_tests(width));
+        let compiled = &mut compiled;
         self.catalog.visit_table_where(
-            ft.schema.as_ref().map(|n| n.name.as_str()),
-            &ft.name.name,
+            schema,
+            name,
             &hint,
             &tests.unwrap_or_default(),
-            source.needed.as_deref(),
-            self.options.meter.as_deref(),
-            &mut *self.accept_where(core, source, &mut compiled, outer_scopes, env, visit),
+            needed,
+            meter,
+            &mut *self.accept_where(
+                condition,
+                source,
+                compiled,
+                visitor.steps,
+                outer_scopes,
+                env,
+                visit,
+            ),
         )
     }
 
@@ -835,6 +924,15 @@ impl QueryExec<'_> {
         let with_distinct = different.iter().filter(|c| c.distinct.is_some()).count();
         let steps = usize::from(!keys.is_empty()) + different.len() + with_distinct;
         let seen = different.iter().map(|_| Seen::default()).collect();
+        let is_column = |input: &Input<'_, '_>| matches!(input, Input::Column(_));
+        let is_plain = keys.iter().all(|(key, _)| is_column(key))
+            && different.iter().all(|c| {
+                matches!(c.kind, Kind::Count | Kind::Sum(_))
+                    && c.filter.is_none()
+                    && c.distinct.is_none()
+                    && c.args.len() <= 1
+                    && c.args.iter().all(is_column)
+            });
         let mut online = OnlineAggregation {
             plan: Plan {
                 options: self.options,
@@ -850,6 +948,7 @@ impl QueryExec<'_> {
                 keeps_row,
                 key_items,
                 steps: steps as u64,
+                is_plain,
             },
             groups: Groups {
                 index: KeyIndex::default(),
@@ -1055,6 +1154,19 @@ impl OnlineAggregation<'_, '_> {
         column.filter(|_| all_fit).map(|c| (c, order_matters))
     }
 
+    /// The columns of a row that [`Self::add`] uses. `None` if it may be any.
+    fn columns_used(&self) -> Option<Vec<usize>> {
+        let plan = &self.plan;
+        let inputs = plan.keys.iter().map(|(key, _)| key);
+        let inputs = inputs.chain(plan.calls.iter().flat_map(|call| &call.args));
+        let column = |input: &Input<'_, '_>| match input {
+            Input::Column(i) => Some(*i),
+            Input::Expr(_) => None,
+        };
+        let is_known = plan.is_plain && !plan.keeps_row;
+        is_known.then(|| inputs.map(column).collect()).flatten()
+    }
+
     /// If one row has the result, of a `min()` or `max()` of a column: that column, how its values
     /// compare, and whether it is the highest.
     fn extreme_column(&self) -> Option<(usize, BuiltinCollation, bool)> {
@@ -1093,6 +1205,15 @@ impl OnlineAggregation<'_, '_> {
     /// Add `times` rows that are all like `row`. More than one only as [`Self::single_column`]
     /// allows.
     pub(super) fn add(&mut self, row: &[SqlValue], times: i64) -> SqlResult<()> {
+        charge_steps(self.plan.options, self.plan.steps)?;
+        self.add_charged(row, times)
+    }
+
+    /// [`Self::add`] when the steps for the rows are charged already.
+    fn add_charged(&mut self, row: &[SqlValue], times: i64) -> SqlResult<()> {
+        if self.plan.is_plain {
+            return self.add_plain(row, times);
+        }
         let mut scope = self.plan.rel.scope(&[]);
         scope.values = row;
         match self.plan.outer_scopes {
@@ -1103,6 +1224,34 @@ impl OnlineAggregation<'_, '_> {
                 self.add_in(row, &scopes, times)
             }
         }
+    }
+
+    /// [`Self::add`] if [`Plan::is_plain`].
+    fn add_plain(&mut self, row: &[SqlValue], times: i64) -> SqlResult<()> {
+        let Self {
+            plan, groups, key, ..
+        } = self;
+        let (group, is_first) = groups.of_row(plan, key, row, &[])?;
+        groups.untouched = false;
+        let states = &mut groups.states[group * plan.calls.len()..];
+        for (call, state) in plan.calls.iter().zip(states) {
+            let value = match call.args.first() {
+                Some(Input::Column(index)) => Some(&row[*index]),
+                _ => None,
+            };
+            match (state, value) {
+                (State::Count(n), None) => *n += times,
+                (State::Count(n), Some(v)) => *n += if v.is_null() { 0 } else { times },
+                (State::Sum(acc), Some(v)) => {
+                    acc.step_value(v, plan.options.collations.encoding());
+                }
+                _ => {}
+            }
+        }
+        if is_first && plan.keeps_row {
+            groups.keep_row(group, row)?;
+        }
+        Ok(())
     }
 
     fn add_in(
@@ -1118,7 +1267,6 @@ impl OnlineAggregation<'_, '_> {
             args,
         } = self;
         let (options, env) = (plan.options, plan.env);
-        charge_steps(options, plan.steps)?;
         let (group, is_first) = groups.of_row(plan, key, row, scopes)?;
         groups.untouched = false;
         let mut keep = is_first;

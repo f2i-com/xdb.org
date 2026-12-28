@@ -1,12 +1,12 @@
 //! Metered LRU page cache over a [`PageSource`] with memoized [`BtreePage`] views.
 
-use std::collections::{HashMap, VecDeque};
-use std::hash::{BuildHasherDefault, Hasher};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use xdb_core::{Meter, NoopMeter};
 
+use super::page_table::PageTable;
 use crate::errors::{SqliteError, SqliteResult};
 use crate::format::{BtreePage, DatabaseInfo};
 use crate::page_source::PageSource;
@@ -28,32 +28,12 @@ struct CacheEntry {
     tick: u64,
 }
 
-/// Page numbers are small and close to each other, so multiplying them spreads them well.
-#[derive(Debug, Default)]
-struct PageNumberHasher(u64);
-
-impl Hasher for PageNumberHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.write_u32(u32::from(b));
-        }
-    }
-
-    fn write_u32(&mut self, n: u32) {
-        self.0 = (self.0 ^ u64::from(n)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    }
-}
-
 #[derive(Debug)]
 struct PagerInner {
     source: Box<dyn PageSource>,
     capacity: usize,
     stats: PagerStats,
-    cache: HashMap<u32, CacheEntry, BuildHasherDefault<PageNumberHasher>>,
+    cache: PageTable<CacheEntry>,
     /// Approximate-LRU eviction queue storing `(pgno, inserted_tick)`.
     lru: VecDeque<(u32, u64)>,
     tick: u64,
@@ -141,7 +121,7 @@ impl Pager {
                     source,
                     capacity,
                     stats: PagerStats::default(),
-                    cache: HashMap::default(),
+                    cache: PageTable::new(),
                     lru: VecDeque::new(),
                     tick: 0,
                     meter,
@@ -255,11 +235,12 @@ impl Pager {
         }
         let mut guard = self.lock();
         let inner = &mut *guard;
-        if inner.cache.contains_key(&pgno) {
+        if inner.cache.get(pgno).is_some() {
             return Ok(());
         }
         inner.stats.misses += 1;
-        Self::insert_locked(inner, pgno, data, None, self.db.page_size as u64)
+        Self::insert_locked(inner, pgno, data, None, self.db.page_size as u64)?;
+        Ok(())
     }
 
     /// Shared immutable bytes of page `pgno`.
@@ -272,16 +253,26 @@ impl Pager {
 
     /// Memoized parsed [`BtreePage`] for page `pgno`.
     pub fn get_btree_page(&self, pgno: u32, what: &str) -> SqliteResult<Arc<BtreePage>> {
+        let (page, steps) = self.find_btree_page(pgno, what)?;
+        if !self.noop_meter && steps > 0 {
+            self.meter.charge_steps(steps)?;
+        }
+        Ok(page)
+    }
+
+    /// [`Self::get_btree_page`], and the steps that the caller has to charge for it.
+    pub(crate) fn find_btree_page(
+        &self,
+        pgno: u32,
+        what: &str,
+    ) -> SqliteResult<(Arc<BtreePage>, u64)> {
         self.check_pgno(pgno, what)?;
         let mut guard = self.lock();
         let inner = &mut *guard;
         inner.tick += 1;
         let tick = inner.tick;
         let half_cap = (inner.capacity >> 1).max(1) as u64;
-        if let Some(entry) = inner.cache.get_mut(&pgno) {
-            if !inner.noop_meter {
-                inner.meter.charge_steps(1)?;
-            }
+        if let Some(entry) = inner.cache.get_mut(pgno) {
             inner.stats.hits += 1;
             let bt = entry.btree.clone();
             let data = if bt.is_none() {
@@ -296,17 +287,17 @@ impl Pager {
                     let cache = &inner.cache;
                     inner
                         .lru
-                        .retain(|(p, t)| cache.get(p).is_some_and(|e| e.tick == *t));
+                        .retain(|(p, t)| cache.get(*p).is_some_and(|e| e.tick == *t));
                 }
             }
             if let Some(bt) = bt {
-                return Ok(bt);
+                return Ok((bt, 1));
             }
             let parsed = Arc::new(BtreePage::parse(pgno, data.expect("data cloned"), &self.db)?);
-            if let Some(entry) = inner.cache.get_mut(&pgno) {
+            if let Some(entry) = inner.cache.get_mut(pgno) {
                 entry.btree = Some(parsed.clone());
             }
-            return Ok(parsed);
+            return Ok((parsed, 1));
         }
         // Cache miss: load page bytes, parse BtreePage, and insert both in a single cache insert!
         if !inner.noop_meter {
@@ -321,15 +312,24 @@ impl Pager {
                 self.db.page_size
             )));
         }
-        let parsed = Arc::new(BtreePage::parse(pgno, arc.clone(), &self.db)?);
-        Self::insert_locked(
-            inner,
-            pgno,
-            arc,
-            Some(parsed.clone()),
-            u64::from(self.db.page_size),
-        )?;
-        Ok(parsed)
+        let page = BtreePage::parse(pgno, arc.clone(), &self.db)?;
+        let page_bytes = u64::from(self.db.page_size);
+        let dropped = Self::insert_locked(inner, pgno, arc, None, page_bytes)?;
+        let parsed = match dropped.and_then(|entry| entry.btree) {
+            // The memory of the parsed page before will do if nobody has it.
+            Some(mut old) => match Arc::get_mut(&mut old) {
+                Some(place) => {
+                    *place = page;
+                    old
+                }
+                None => Arc::new(page),
+            },
+            None => Arc::new(page),
+        };
+        if let Some(entry) = inner.cache.get_mut(pgno) {
+            entry.btree = Some(parsed.clone());
+        }
+        Ok((parsed, 0))
     }
 
     fn fetch_page_locked(
@@ -340,7 +340,7 @@ impl Pager {
         inner.tick += 1;
         let tick = inner.tick;
         let half_cap = (inner.capacity >> 1).max(1) as u64;
-        if let Some(entry) = inner.cache.get_mut(&pgno) {
+        if let Some(entry) = inner.cache.get_mut(pgno) {
             if !inner.noop_meter {
                 inner.meter.charge_steps(1)?;
             }
@@ -353,7 +353,7 @@ impl Pager {
                     let cache = &inner.cache;
                     inner
                         .lru
-                        .retain(|(p, t)| cache.get(p).is_some_and(|e| e.tick == *t));
+                        .retain(|(p, t)| cache.get(*p).is_some_and(|e| e.tick == *t));
                 }
             }
             return Ok(data);
@@ -374,50 +374,42 @@ impl Pager {
         Ok(arc)
     }
 
+    /// The page to be given up so that another one can be kept.
+    fn page_to_drop(inner: &mut PagerInner) -> Option<u32> {
+        if inner.cache.len() < inner.capacity {
+            return None;
+        }
+        while let Some((pgno, tick)) = inner.lru.pop_front() {
+            if inner.cache.get(pgno).is_some_and(|e| e.tick == tick) {
+                return Some(pgno);
+            }
+        }
+        // Fallback if queue was out of sync.
+        inner.cache.any_page()
+    }
+
+    /// Keep a page. Returns what was kept for the page that had to make room for it, if any.
     fn insert_locked(
         inner: &mut PagerInner,
         pgno: u32,
         data: Arc<[u8]>,
         btree: Option<Arc<BtreePage>>,
         page_bytes: u64,
-    ) -> SqliteResult<()> {
-        if inner.cache.len() >= inner.capacity {
-            while let Some((old_pgno, old_tick)) = inner.lru.pop_front() {
-                let stale = inner
-                    .cache
-                    .get(&old_pgno)
-                    .is_some_and(|e| e.tick == old_tick);
-                if stale {
-                    inner.cache.remove(&old_pgno);
-                    if !inner.noop_meter {
-                        inner.meter.release_memory(page_bytes);
-                    }
-                    inner.tracked_bytes = inner.tracked_bytes.saturating_sub(page_bytes);
-                    break;
-                }
-            }
-            // Fallback if queue was out of sync.
-            if inner.cache.len() >= inner.capacity {
-                if let Some(&k) = inner.cache.keys().next() {
-                    inner.cache.remove(&k);
-                    if !inner.noop_meter {
-                        inner.meter.release_memory(page_bytes);
-                    }
-                    inner.tracked_bytes = inner.tracked_bytes.saturating_sub(page_bytes);
-                }
-            }
-        }
-        if !inner.noop_meter {
+    ) -> SqliteResult<Option<CacheEntry>> {
+        let dropped = Self::page_to_drop(inner);
+        // The memory of the one is that of the other.
+        if dropped.is_none() && !inner.noop_meter {
             inner.meter.reserve_memory(page_bytes)?;
             inner.tracked_bytes = inner.tracked_bytes.saturating_add(page_bytes);
         }
         inner.tick += 1;
         let tick = inner.tick;
-        inner.cache.insert(
-            pgno,
-            CacheEntry { data, btree, tick },
-        );
         inner.lru.push_back((pgno, tick));
-        Ok(())
+        let entry = CacheEntry { data, btree, tick };
+        if let Some(old) = dropped {
+            return Ok(inner.cache.replace(old, pgno, entry));
+        }
+        inner.cache.insert(pgno, entry);
+        Ok(None)
     }
 }

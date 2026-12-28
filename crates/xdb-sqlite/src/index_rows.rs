@@ -114,6 +114,15 @@ impl IndexedRows {
         }
     }
 
+    /// The places of the columns in the index entry, if no table is needed to read them. The one
+    /// that has none is the rowid.
+    pub(crate) fn places(&self) -> Option<&[Option<usize>]> {
+        match self {
+            Self::Covered(places) => Some(places),
+            Self::Table(_) => None,
+        }
+    }
+
     /// Place in the index entry of the `i`-th column, if it is read from there.
     pub(crate) fn place(&self, i: usize) -> Option<usize> {
         match self {

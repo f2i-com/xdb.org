@@ -297,6 +297,15 @@ fn unfiltered_source_table(select: &SelectStmt) -> Option<(Option<&str>, &str)> 
     }
 }
 
+/// Does the lookup compare all of `columns`, each of them once?
+fn is_row_lookup(hint: &TableScanHint, columns: &[Option<SeekCol>]) -> bool {
+    let TableScanHint::IndexInKeys { keys, .. } = hint else {
+        return false;
+    };
+    let is_new = |i: usize| columns[i].is_some() && !columns[..i].contains(&columns[i]);
+    keys.iter().all(|key| key.len() == columns.len()) && (0..columns.len()).all(is_new)
+}
+
 /// Do two hints made from the same conditions use the same index in the same way?
 pub(super) fn same_lookup(a: &TableScanHint, b: &TableScanHint) -> bool {
     use TableScanHint::{IndexEq, IndexEqRange, IndexRange};
@@ -397,6 +406,37 @@ impl SeekTarget<'_> {
             }
         }
         best.map(|(_, idx, prefix)| (idx, prefix))
+    }
+
+    /// Which of the conditions, that `terms` come from, all rows meet that `hint` finds in an index.
+    fn met_by_index(
+        &self,
+        hint: &TableScanHint,
+        terms: &[Term<'_>],
+        conjs: &[TaggedConj<'_>],
+    ) -> Vec<usize> {
+        let (index_name, n, has_range) = match hint {
+            TableScanHint::IndexEq { index_name, values } => (index_name, values.len(), false),
+            TableScanHint::IndexEqRange {
+                index_name, values, ..
+            } => (index_name, values.len(), true),
+            TableScanHint::IndexRange { index_name, .. } => {
+                let index = self.indexes().find(|idx| idx.name == *index_name);
+                return index.map_or_else(Vec::new, |idx| {
+                    covered(terms, conjs, |t| self.is_in_range(idx, 0, t))
+                });
+            }
+            _ => return Vec::new(),
+        };
+        match self.index_eq_choice(terms) {
+            Some((idx, prefix)) if idx.name == *index_name && prefix.len() == n => {
+                covered(terms, conjs, |t| match &t.kind {
+                    TermKind::Eq(v) => prefix.iter().any(|(used, _)| std::ptr::eq(*used, v)),
+                    _ => has_range && self.is_in_range(idx, n, t),
+                })
+            }
+            _ => Vec::new(),
+        }
     }
 
     fn index_eq_hint(&self, terms: &[Term<'_>], env: &EvalEnv<'_>) -> Option<TableScanHint> {
@@ -754,6 +794,34 @@ impl QueryExec<'_> {
         )
     }
 
+    /// [`Self::extract_scan_hint`], and which of the conditions, in the order of
+    /// [`collect_and_conjuncts`], all rows that the hint describes meet. None for hints that are no
+    /// lookup in an index.
+    pub(super) fn scan_hint_and_covered(
+        &self,
+        schema: Option<&str>,
+        tmeta: &TableMeta,
+        alias: &str,
+        where_expr: &Expr,
+        outer_scopes: &[EvalScope<'_>],
+        env: &EvalEnv<'_>,
+    ) -> (TableScanHint, Vec<usize>) {
+        self.with_seek_target(
+            schema,
+            tmeta,
+            alias,
+            where_expr,
+            true,
+            outer_scopes,
+            |target, conjs| {
+                let mut covered = Vec::new();
+                let hint =
+                    self.choose_scan_hint(target, conjs, outer_scopes, env, Some(&mut covered));
+                (hint, covered)
+            },
+        )
+    }
+
     /// An index lookup that selects the rows of `where_expr` and no others, if there is one.
     pub(super) fn exact_scan_hint(
         &self,
@@ -984,6 +1052,19 @@ impl QueryExec<'_> {
         outer_scopes: &[EvalScope<'_>],
         env: &EvalEnv<'_>,
     ) -> TableScanHint {
+        self.choose_scan_hint(target, conjs, outer_scopes, env, None)
+    }
+
+    /// [`Self::best_scan_hint`]. Puts in `met` which of the conditions all rows of a lookup in an
+    /// index meet.
+    fn choose_scan_hint(
+        &self,
+        target: &SeekTarget<'_>,
+        conjs: &[TaggedConj<'_>],
+        outer_scopes: &[EvalScope<'_>],
+        env: &EvalEnv<'_>,
+        met: Option<&mut Vec<usize>>,
+    ) -> TableScanHint {
         let Some(terms) = self.collect_seek_terms(target, conjs, outer_scopes, env) else {
             return TableScanHint::Empty;
         };
@@ -1011,25 +1092,37 @@ impl QueryExec<'_> {
             self.hint_with_prefixes(target, &terms, &prefixes, hint)
         };
         if let Some(h) = with_prefixes(&|terms| target.index_eq_hint(terms, env)) {
+            if let Some(met) = met {
+                *met = target.met_by_index(&h, &terms, conjs);
+            }
             return h;
         }
         for t in &terms {
             if let TermKind::In(vals) = &t.kind {
                 if let Some(h) = target.in_hint(t.col, vals, target.affinity(t.col), env) {
+                    if let Some(met) = met {
+                        met.push(t.conj);
+                    }
                     return h;
                 }
             }
         }
-        if let Some(h) = self.in_select_hint(target, conjs, env) {
+        if let Some((h, is_exact)) = self.in_select_hint(target, conjs, env) {
+            if let (Some(met), Some(conj)) = (met, is_exact) {
+                met.push(conj);
+            }
             return h;
         }
         if let Some(h) = self.or_union_hint(target, conjs, outer_scopes, env) {
             return h;
         }
-        target
+        let range = target
             .rowid_range_hint(&terms)
-            .or_else(|| with_prefixes(&|terms| target.index_range_hint(terms, env)))
-            .unwrap_or(TableScanHint::FullScan)
+            .or_else(|| with_prefixes(&|terms| target.index_range_hint(terms, env)));
+        if let (Some(met), Some(range)) = (met, &range) {
+            *met = target.met_by_index(range, &terms, conjs);
+        }
+        range.unwrap_or(TableScanHint::FullScan)
     }
 
     /// The hint for `terms`, or for them and `prefixes` if that finds fewer rows.
@@ -1322,18 +1415,19 @@ impl QueryExec<'_> {
     }
 
     /// `column IN (SELECT ...)` where the subquery references nothing outside itself. Its rows are
-    /// kept in `env`'s subquery cache, which the later `WHERE` evaluation reads.
+    /// kept in `env`'s subquery cache, which the later `WHERE` evaluation reads. The condition is
+    /// returned too if the hint describes the rows that meet it and no others.
     fn in_select_hint(
         &self,
         target: &SeekTarget<'_>,
         conjs: &[TaggedConj<'_>],
         env: &EvalEnv<'_>,
-    ) -> Option<TableScanHint> {
+    ) -> Option<(TableScanHint, Option<usize>)> {
         let est = target.estimated_rows?;
         if est < MIN_ROWS_FOR_SEEK_LIST {
             return None;
         }
-        for &(conj, tag) in conjs {
+        for (i, &(conj, tag)) in conjs.iter().enumerate() {
             let Expr::InSelect {
                 not: false,
                 operand,
@@ -1370,7 +1464,9 @@ impl QueryExec<'_> {
                         && seek_list_is_cheaper(rhs.rows.len(), Some(est))
                     {
                         if let Some(h) = target.row_in_hint(conj, &columns, &rhs, env) {
-                            return Some(h);
+                            let is_exact = is_row_lookup(&h, &columns)
+                                && !rhs.colls.iter().any(|c| c.explicit);
+                            return Some((h, is_exact.then_some(i)));
                         }
                     }
                     continue;
@@ -1393,7 +1489,7 @@ impl QueryExec<'_> {
             }
             let cmp_aff = comparison_affinity(rhs.affinity, Some(target.affinity(col)));
             if let Some(h) = target.in_hint(col, &rhs.values, cmp_aff, env) {
-                return Some(h);
+                return Some((h, None));
             }
         }
         None

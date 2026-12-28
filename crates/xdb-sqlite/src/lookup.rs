@@ -403,11 +403,19 @@ impl IndexLookup {
                 continue;
             }
             let known = if first { &self.unread } else { &self.same };
-            let rowid = self.rows.rowid(&mut self.entries)?;
-            if self
-                .rows
-                .read_into(&mut self.entries, rowid, &mut self.buf, &self.cids, known)?
-            {
+            let (entry, buf, cids) = (&mut self.entries, &mut self.buf, &self.cids);
+            let mut rowid = None;
+            if let Rows::ByRowid(rows, last) = &self.rows {
+                if let Some(places) = rows.places() {
+                    let read = entry.read_row(*last, places, buf, cids, known);
+                    rowid = read.map_err(map_sqlite_err)?;
+                }
+            }
+            let is_read = rowid.is_some() || {
+                rowid = self.rows.rowid(entry)?;
+                self.rows.read_into(entry, rowid, buf, cids, known)?
+            };
+            if is_read {
                 if first {
                     // Numbers can be equal without being identical, like 2 and 2.0.
                     for (same, &cid) in self.same.iter_mut().zip(&self.cids) {

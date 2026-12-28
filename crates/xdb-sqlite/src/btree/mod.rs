@@ -3,6 +3,7 @@
 #[allow(clippy::module_inception)]
 pub mod btree;
 pub mod cursor;
+mod page_table;
 pub mod pager;
 pub mod record_view;
 

@@ -287,6 +287,20 @@ pub trait SqlCatalog {
         self.visit_table(schema, name, hint, needed_columns, meter, visit)
     }
 
+    /// Visit the rows that `hint`, a lookup in an index, describes, and no others. Returns `false`,
+    /// having visited nothing, if storage cannot do that.
+    fn visit_lookup(
+        &self,
+        _schema: Option<&str>,
+        _name: &str,
+        _hint: &TableScanHint,
+        _needed_columns: Option<&[usize]>,
+        _meter: Option<&dyn Meter>,
+        _visit: &mut VisitRow<'_>,
+    ) -> SqlResult<bool> {
+        Ok(false)
+    }
+
     /// Get ready for many lookups that differ only in the values of `hint`. `None` if there is
     /// nothing to gain, or if the rows would not come in `order`.
     fn prepare_lookup(

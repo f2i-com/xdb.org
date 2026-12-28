@@ -842,6 +842,31 @@ fn decode_int_serial_inline(payload: &[u8], st: u32, off: usize) -> Option<i64> 
     }
 }
 
+/// The serial types and places of all fields of a record, which has as many as `fields`, and the
+/// value of the last one. `None` if that is no integer or if the record has to be read in the
+/// general way.
+#[inline]
+fn short_fields(record: &[u8], fields: &mut [(u32, u32)]) -> Option<i64> {
+    let (&header_size, rest) = record.split_first()?;
+    if usize::from(header_size) != fields.len() + 1 {
+        return None;
+    }
+    let types = rest.get(..fields.len())?;
+    let mut end = fields.len() + 1;
+    for (field, &serial_type) in fields.iter_mut().zip(types) {
+        if serial_type >= 0x80 {
+            return None;
+        }
+        *field = (u32::from(serial_type), end as u32);
+        end += serial_type_length(u32::from(serial_type));
+    }
+    if end != record.len() {
+        return None;
+    }
+    let &(serial_type, start) = fields.last()?;
+    decode_int_serial_inline(record, serial_type, start as usize)
+}
+
 /// The last value of a record with this many `fields`. `None` if it is no integer or if the record
 /// has to be read in the general way.
 #[inline]
@@ -1182,6 +1207,40 @@ impl RowCursor {
         Some(Self::decode_fields(plan, slots, fields, rid, payload, enc, buf, cids))
     }
 
+    /// [`Self::find_fields`] for a record that has the field `last` and no large ones before it.
+    /// `None` also if anything is wrong with it.
+    #[inline(always)]
+    fn find_short_fields(
+        last: usize,
+        slots: &mut [(u32, u32, u32); 32],
+        payload: &[u8],
+    ) -> Option<usize> {
+        let header_size = usize::from(payload[0]);
+        if header_size >= 0x80 {
+            return None;
+        }
+        let types = payload.get(1..header_size)?;
+        if types.len() <= last {
+            return None;
+        }
+        let mut start = header_size as u32;
+        for (slot, &serial_type) in slots[..=last].iter_mut().zip(types) {
+            if serial_type >= 0x80 {
+                return None;
+            }
+            let serial_type = u32::from(serial_type);
+            let end = start + serial_type_length(serial_type) as u32;
+            *slot = (serial_type, start, end);
+            start = end;
+        }
+        let size = payload.len();
+        let fits = match types.len() == last + 1 {
+            true => start as usize == size,
+            false => start as usize <= size,
+        };
+        fits.then_some(last + 1)
+    }
+
     /// Where the fields of a record are, up to the last one that `plan` needs, and how many there
     /// are of these. `None` if the record has to be read through a [`RecordView`].
     #[inline(always)]
@@ -1193,6 +1252,9 @@ impl RowCursor {
         let max_f = plan.max_field;
         if max_f >= MAX_FAST_FIELDS || payload.is_empty() || payload.len() > u32::MAX as usize {
             return None;
+        }
+        if let Some(fields) = Self::find_short_fields(max_f, slots, payload) {
+            return Some(fields);
         }
         let b0 = payload[0];
         let (hdr_len_u32, mut hpos) = if b0 < 0x80 {
@@ -1924,6 +1986,50 @@ impl IndexEntryCursor {
             }
         }
         Ok(self.value(i)?.as_i64())
+    }
+
+    /// Read the row that the current entry stands for into `buf`: the columns `cids`, which the
+    /// entry has at `places`, or which are the rowid if there is no place. Those marked in `known`
+    /// are there already. The rowid is the `last` column of the entry. Returns it, or `None`, with
+    /// nothing read, if this takes the general way.
+    pub(crate) fn read_row(
+        &mut self,
+        last: usize,
+        places: &[Option<usize>],
+        buf: &mut [SqlValue],
+        cids: &[usize],
+        known: &[bool],
+    ) -> SqliteResult<Option<i64>> {
+        self.check_open()?;
+        let mut fields = [(0, 0); 12];
+        if last >= fields.len() || last + 1 != self.plan.read.len() {
+            return Ok(None);
+        }
+        let enc = self.cur.text_encoding();
+        let Some(record) = self.cur.current_local_payload()? else {
+            return Ok(None);
+        };
+        let Some(rowid) = short_fields(record, &mut fields[..=last]) else {
+            return Ok(None);
+        };
+        let columns = cids.iter().zip(places).zip(known).filter(|(_, known)| !**known);
+        let mut steps = 1;
+        for ((&cid, place), _) in columns {
+            let Some(place) = *place else {
+                buf[cid] = SqlValue::Int(rowid);
+                continue;
+            };
+            let read = self.plan.read[place];
+            if read == IxRead::Affinity {
+                return Ok(None);
+            }
+            let (st, start) = fields[place];
+            let end = start + serial_type_length(st) as u32;
+            decode_field(&mut buf[cid], record, st, start, end, enc, read == IxRead::Real);
+            steps += 1;
+        }
+        self.cur.charge_steps(steps)?;
+        Ok(Some(rowid))
     }
 
     /// Decode the `i`-th column of the current index entry (record order).

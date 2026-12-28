@@ -1,6 +1,7 @@
 //! `DISTINCT` and the set operations: telling whether a row was there before.
 
 use super::hashing::{charge_looks, finish, hash_value, Equality, KeyIndex};
+use super::aggregate::Visitor;
 use super::*;
 
 /// The different rows seen so far, compared with one collation for each column.
@@ -218,7 +219,8 @@ impl QueryExec<'_> {
                 add(&row)?;
             }
         } else {
-            self.visit_where(core, &source, compiled, outer_scopes, env, &mut add)?;
+            let visitor = Visitor::default();
+            self.visit_where(core, &source, compiled, visitor, outer_scopes, env, &mut add)?;
         }
         Ok(Some((source.rel, expanded, rows, results)))
     }
