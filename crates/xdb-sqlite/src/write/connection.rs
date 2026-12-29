@@ -9438,25 +9438,43 @@ impl SqliteConnection {
                 rows
             } else {
                 let view = self.live_view()?;
-                let qres = match self.eval_select_stmt_in_dml(
-                    &view,
-                    sel,
-                    stmt.with.as_ref(),
-                    params,
-                    &qopts,
-                )? {
-                    Some(r) => r,
-                    None => return Ok(self.empty_exec_result()),
+                let (width, rows) = match batch.take() {
+                    Some(mut ready) => {
+                        let with = stmt.with.as_ref();
+                        let fed = self.feed_batch(&view, &mut ready, sel, with, params, &qopts)?;
+                        // Or pages are copied before they change.
+                        drop(view);
+                        match fed {
+                            batch_inserts::Fed::All => match self.insert_batch(ready, &dml)? {
+                                Ok(count) => return Ok(self.inserted(count)),
+                                Err(rows) => (target_cols.len(), rows),
+                            },
+                            batch_inserts::Fed::Collected(width, rows, is_batch_spent) => {
+                                batch = Some(ready).filter(|_| !is_batch_spent);
+                                (width, rows)
+                            }
+                        }
+                    }
+                    None => match self.eval_select_stmt_in_dml(
+                        &view,
+                        sel,
+                        stmt.with.as_ref(),
+                        params,
+                        &qopts,
+                    )? {
+                        Some(r) => (r.columns.len(), r.rows),
+                        None => return Ok(self.empty_exec_result()),
+                    },
                 };
-                if qres.columns.len() != target_cols.len() {
-                    return Err(value_count_error(stmt, &table.name, target_cols.len(), qres.columns.len()));
+                if width != target_cols.len() {
+                    return Err(value_count_error(stmt, &table.name, target_cols.len(), width));
                 }
                 if _source_mem.meter.is_some() {
-                    for r in &qres.rows {
+                    for r in &rows {
                         _source_mem.reserve(estimate_sql_row_bytes(r))?;
                     }
                 }
-                qres.rows
+                rows
             }
         } else {
             // `INSERT INTO t DEFAULT VALUES`

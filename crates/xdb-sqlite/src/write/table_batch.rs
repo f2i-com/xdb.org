@@ -1,10 +1,13 @@
 //! Adding many rows to the end of a table with rowids at once.
 
-use xdb_core::SqlValue;
+use xdb_core::{SqlValue, TextEncoding};
 
 use crate::errors::SqliteResult;
 use crate::format::page::read_u16_be;
-use crate::format::{get_payload_size_varint, get_varint, BtreePageType, HEADER_SIZE};
+use crate::format::{
+    decode_serial_value, get_payload_size_varint, get_varint, get_varint32, serial_type_length,
+    BtreePageType, HEADER_SIZE,
+};
 use crate::write::btree::table_append_monotonic;
 use crate::write::pager::WritePager;
 use crate::write::record::{int_serial_type, put_varint, put_varint_slice, varint_size};
@@ -29,6 +32,13 @@ impl TableBatch {
         self.rows.push((rowid, self.records.len()));
     }
 
+    /// Take the last row out again.
+    pub fn pop(&mut self) {
+        self.rows.pop();
+        self.records
+            .truncate(self.rows.last().map_or(0, |&(_, end)| end));
+    }
+
     pub fn len(&self) -> usize {
         self.rows.len()
     }
@@ -48,6 +58,25 @@ impl TableBatch {
             None => 0,
         };
         &self.records[start..self.rows[row].1]
+    }
+
+    /// The rowid and the values of a row.
+    pub fn row(&self, row: usize) -> (i64, Vec<SqlValue>) {
+        let record = self.record(row);
+        let (header, mut at) = get_varint32(record, 0);
+        let mut body = header as usize;
+        let mut values = Vec::new();
+        while at < header as usize {
+            let (serial, len) = get_varint32(record, at);
+            let end = body + serial_type_length(serial);
+            values.push(decode_serial_value(
+                &record[body..end],
+                serial,
+                TextEncoding::Utf8,
+            ));
+            (at, body) = (at + len, end);
+        }
+        (self.rows[row].0, values)
     }
 
     /// Add the rows to the table, whose rowids are all less than theirs. `last_leaf` is its last
@@ -148,11 +177,8 @@ pub(super) fn append_record<'v>(
 ) {
     // Most often the header has one byte for its size and one for each value.
     let start = out.len();
-    out.push(0);
-    for _ in values.clone() {
-        out.push(0);
-    }
-    let header = out.len() - start;
+    let header = 1 + values.clone().count();
+    out.resize(start + header, 0);
     let mut at = start + 1;
     for value in values.clone() {
         let serial = serial_type(value, schema_format);
@@ -217,7 +243,7 @@ fn append_value(out: &mut Vec<u8>, value: &SqlValue, serial: u64) {
 
 #[cfg(test)]
 mod tests {
-    use xdb_core::TextEncoding;
+    use xdb_core::value::mem_compare;
 
     use super::*;
     use crate::write::record::encode_record_with_format;
@@ -244,6 +270,20 @@ mod tests {
                     let row: Vec<SqlValue> = row.cloned().collect();
                     let single = encode_record_with_format(&row, TextEncoding::Utf8, format);
                     assert_eq!(record[6..], single, "{width} values from number {start}");
+
+                    let mut batch = TableBatch::default();
+                    batch.push(7, [SqlValue::Null].iter(), format);
+                    batch.push(9, row.iter(), format);
+                    let (rowid, values) = batch.row(1);
+                    let given = row.iter().map(|value| match value {
+                        SqlValue::Real(r) if r.is_nan() => &SqlValue::Null,
+                        value => value,
+                    });
+                    assert!(rowid == 9 && values.len() == width);
+                    let is_same = |(a, b): (&SqlValue, &SqlValue)| {
+                        a.storage_class() == b.storage_class() && mem_compare(a, b, None).is_eq()
+                    };
+                    assert!(values.iter().zip(given).all(is_same));
                 }
             }
         }

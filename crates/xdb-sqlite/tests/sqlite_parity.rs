@@ -14685,3 +14685,114 @@ fn conditions_compare_stored_numbers_exactly() {
         assert_eq!(String::from_utf8(ids).unwrap(), expected, "{condition}");
     }
 }
+
+/// The rows of a join or of `WITH` tables go to the table while the query runs. If one of them
+/// cannot be added like the others, the ones before it must not have changed.
+#[test]
+fn rows_of_joins_are_inserted_while_they_are_read() {
+    let mut conn = SqliteConnection::open_in_memory(ConnectionOptions::default()).unwrap();
+    conn.execute(
+        "CREATE TABLE s(id INTEGER PRIMARY KEY, a, b);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400)
+           INSERT INTO s SELECT i, i * 7919 % 401, CASE i % 5 WHEN 0 THEN i || '.0' WHEN 1 THEN i / 4.0
+             WHEN 2 THEN x'00ff' WHEN 3 THEN 'text ' || i ELSE NULL END FROM n;",
+    )
+    .unwrap();
+    let tables = [
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b NUMERIC)",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT UNIQUE, b)",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a REAL, b TEXT NOT NULL)",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b); CREATE INDEX t_a ON t(a, b); CREATE INDEX t_b ON t(b DESC)",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a ANY, b ANY) STRICT",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b REAL) STRICT",
+    ];
+    // Ascending rowids, some that go back, two that are the same, and some that are up to the table.
+    let ids = [
+        "s.id",
+        "NULL",
+        "CASE WHEN s.id < 300 THEN s.id ELSE 1000 - s.id END",
+        "CASE WHEN s.id = 200 THEN 7 ELSE s.id END",
+        "CASE WHEN s.id % 50 = 0 THEN NULL ELSE s.id END",
+        "CASE WHEN s.id = 399 THEN 'x' ELSE s.id END",
+    ];
+    let values = [
+        "s.b",
+        "CASE WHEN s.id = 390 THEN NULL ELSE s.id END",
+        "printf('%0300d', s.a)",
+    ];
+    let sources = ["s.a", "s.a / 2", "s.a || ''"];
+    for table in tables {
+        for id in ids {
+            for (a, b) in sources.iter().flat_map(|a| values.map(|b| (a, b))) {
+                for conflict in ["", "OR IGNORE", "OR REPLACE"] {
+                    let query = format!("SELECT {id}, {a}, {b} FROM s JOIN s AS z ON z.id = s.id");
+                    let mut insert = |rows: &str| {
+                        conn.execute("DROP TABLE IF EXISTS t").unwrap();
+                        conn.execute(table).unwrap();
+                        let insert = format!("INSERT {conflict} INTO t {rows}");
+                        let result = match conn.execute(&insert) {
+                            Ok(result) => result.changes.to_string(),
+                            Err(error) => error.to_string(),
+                        };
+                        let rows = run(
+                            &mut conn,
+                            "SELECT id, typeof(a), a, typeof(b), b FROM t ORDER BY id",
+                        );
+                        let last = run(
+                            &mut conn,
+                            "SELECT last_insert_rowid() * (SELECT count(*) > 0 FROM t)",
+                        );
+                        let check = run(&mut conn, "PRAGMA integrity_check");
+                        assert_eq!(check, "'ok'", "{table}: {insert}");
+                        (result, rows, last)
+                    };
+                    // With a limit the rows are collected first.
+                    let collected = insert(&format!("{query} LIMIT 1000"));
+                    assert!(collected == insert(&query), "{table}: {conflict} {query}");
+                }
+            }
+        }
+    }
+}
+
+/// Index pages without room for all the entries that belong on them are split with all of these.
+#[test]
+fn index_pages_are_split_with_many_entries() {
+    for page_size in [512, 1024, 4096] {
+        for (width, old, new) in [
+            (0, 300, 40),
+            (0, 3000, 900),
+            (30, 900, 2500),
+            (90, 40, 1200),
+            (400, 200, 200),
+        ] {
+            // Before, after, between and among the others.
+            for key in ["-i", "9000 + i", "4000 + i", "i * 7919 % 9001", "i % 3"] {
+                let mut conn =
+                    SqliteConnection::open_in_memory(ConnectionOptions::default()).unwrap();
+                conn.execute(&format!("PRAGMA page_size = {page_size}"))
+                    .unwrap();
+                conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, k, w)")
+                    .unwrap();
+                conn.execute("CREATE INDEX t_k ON t(k, w)").unwrap();
+                conn.execute("CREATE INDEX t_w ON t(w DESC, k)").unwrap();
+                let mut insert = |count: i32, key: &str| {
+                    conn.execute(&format!(
+                        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {count})
+                         INSERT INTO t(k, w) SELECT {key}, printf('%d%0{width}d', i % 7, i) FROM n"
+                    ))
+                    .unwrap();
+                };
+                insert(old, "i * 104729 % 8999");
+                insert(new, key);
+                let case = format!("{old} and {new} entries of {width} on {page_size}: {key}");
+                assert_eq!(run(&mut conn, "PRAGMA integrity_check"), "'ok'", "{case}");
+                let count = run(
+                    &mut conn,
+                    "SELECT count(*), count(DISTINCT id), sum(k) = (SELECT sum(+k) FROM t NOT INDEXED) FROM t INDEXED BY t_k WHERE k IS NOT NULL",
+                );
+                assert_eq!(count, format!("{0},{0},1", old + new), "{case}");
+            }
+        }
+    }
+}

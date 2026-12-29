@@ -1085,6 +1085,13 @@ impl BtreePath {
     }
 
     #[inline]
+    pub(super) fn replace_last(&mut self, item: (u32, usize)) {
+        if let Some(last) = self.items[..self.len].last_mut() {
+            *last = item;
+        }
+    }
+
+    #[inline]
     fn len(&self) -> usize {
         self.len
     }
@@ -5093,34 +5100,80 @@ pub(super) fn index_rebuild_leaf_with(
     ins_idx: usize,
     new_cell: &[u8],
 ) -> SqliteResult<()> {
+    let slots = &[ins_idx as u16];
+    index_rebuild_leaf_with_all(pager, root_pgno, leaf_pgno, path, slots, |_| new_cell)?;
+    Ok(())
+}
+
+/// Put cells into a leaf page that has no room for all of them the way it is, and split it if
+/// necessary. `slots` has the places of the cells among those of the page, in ascending order, and
+/// `new_cell` returns them. Returns how many of them two pages can hold, which are there now, and
+/// at least one.
+pub(super) fn index_rebuild_leaf_with_all<'c>(
+    pager: &mut WritePager,
+    root_pgno: u32,
+    leaf_pgno: u32,
+    path: &[(u32, usize)],
+    slots: &[u16],
+    new_cell: impl Fn(usize) -> &'c [u8],
+) -> SqliteResult<usize> {
     let usable = pager.usable_size();
     let limits = pager.payload_limits();
     let page = pager.read_page(leaf_pgno)?.to_vec();
     let hdr = if leaf_pgno == 1 { HEADER_SIZE } else { 0 };
     let n_cell = usize::from(read_u16_be(&page, hdr + 3));
+    let is_ascending = slots.is_sorted() && slots.last().is_some_and(|&s| usize::from(s) <= n_cell);
     if page[hdr] != BtreePageType::IndexLeaf as u8
         || hdr + 8 + 2 * n_cell > page.len()
-        || ins_idx > n_cell
+        || !is_ascending
     {
         return Err(SqliteError::corrupt(format!(
             "page {leaf_pgno}: invalid index leaf header"
         )));
     }
-    let mut cells = Vec::with_capacity(n_cell + 1);
+    let mut old = Vec::with_capacity(n_cell);
+    let mut total = 0;
     for i in 0..n_cell {
         let (at, len, _) = inspect_index_leaf_cell(&page, leaf_pgno, usable, limits, i)?;
-        cells.push(&page[at..at + len]);
+        old.push(&page[at..at + len]);
+        total += len.max(4) + 2;
     }
-    cells.insert(ins_idx, new_cell);
-    if cells_fit(leaf_pgno, true, usable as usize, &cells) {
-        return pack_btree_page(pager, leaf_pgno, BtreePageType::IndexLeaf, 0, &cells);
+    let capacity = usable as usize - hdr - 8;
+    let mut count = 0;
+    while count < slots.len() {
+        let size = cell_storage_len(new_cell(count)) + 2;
+        if count > 0 && total + size > 2 * capacity {
+            break;
+        }
+        total += size;
+        count += 1;
     }
-    if ins_idx == n_cell && n_cell >= 2 {
+    let mut cells = Vec::with_capacity(n_cell + count);
+    let mut from = 0;
+    for (i, &slot) in slots[..count].iter().enumerate() {
+        let slot = usize::from(slot);
+        cells.extend_from_slice(&old[from..slot]);
+        cells.push(new_cell(i));
+        from = slot;
+    }
+    cells.extend_from_slice(&old[from..]);
+    if total <= capacity {
+        pack_btree_page(pager, leaf_pgno, BtreePageType::IndexLeaf, 0, &cells)?;
+        return Ok(count);
+    }
+    let mid = if usize::from(slots[0]) == n_cell && n_cell >= 2 {
         // Keys that grow all go to the end: leave the page full, or it stays half empty.
-        return index_split_leaf_at(pager, root_pgno, leaf_pgno, path, &cells, n_cell - 1);
-    }
-    let mid = choose_index_split_mid(&cells)?;
-    index_split_leaf_at(pager, root_pgno, leaf_pgno, path, &cells, mid)
+        let mut size = 0;
+        let fits = |cell: &&&[u8]| {
+            size += cell_storage_len(cell) + 2;
+            size <= capacity
+        };
+        cells.iter().take_while(fits).count().clamp(1, cells.len() - 2)
+    } else {
+        choose_index_split_mid(&cells)?
+    };
+    index_split_leaf_at(pager, root_pgno, leaf_pgno, path, &cells, mid)?;
+    Ok(count)
 }
 
 fn index_split_leaf(

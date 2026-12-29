@@ -4,7 +4,7 @@
 //! added, which is known before anything changes, whole pages of the table and of its indexes are
 //! filled at once. If not, the statement runs row by row, which also finds the right error.
 
-use xdb_sql::{stream_select_rows, Streamed};
+use xdb_sql::{feed_select_rows, stream_select_rows, Streamed};
 
 use super::leaf_updates::{needs_value, resource_error};
 use super::*;
@@ -176,6 +176,28 @@ pub(super) struct RowBatch<'a> {
 }
 
 impl RowBatch<'_> {
+    /// Can [`Self::given_row`] tell what this row was? It does not know which rowids were left to the
+    /// table.
+    #[inline]
+    fn may_be_given_back(&self, given: &[SqlValue]) -> bool {
+        (self.maker.rowid).is_none_or(|i| matches!(given[i], SqlValue::Int(_)))
+    }
+
+    /// A row that was added. Its values can already have the types that they get in the table.
+    fn given_row(&self, row: usize) -> Vec<SqlValue> {
+        let (rowid, stored) = self.rows.row(row);
+        let mut given = vec![SqlValue::Null; self.maker.width];
+        for (column, value) in self.maker.columns.iter().zip(stored) {
+            if let Source::Given(i) = column.source {
+                given[i] = value;
+            }
+        }
+        if let Some(i) = self.maker.rowid {
+            given[i] = SqlValue::Int(rowid);
+        }
+        given
+    }
+
     /// Add a row. Returns `false` if that is not possible.
     #[inline]
     fn add(&mut self, given: &[SqlValue]) -> SqliteResult<bool> {
@@ -186,9 +208,11 @@ impl RowBatch<'_> {
         if self.memory.meter.is_some() {
             let entries: usize = self.entries.iter().map(IndexBatch::size).sum();
             let size = (self.rows.size() + entries) as u64;
-            while size > self.reserved {
-                self.memory.reserve(MEMORY_STEP)?;
-                self.reserved += MEMORY_STEP;
+            if size > self.reserved {
+                // Not for each row, and never much more than there is.
+                let more = size - self.reserved + (size / 8).min(MEMORY_STEP);
+                self.memory.reserve(more)?;
+                self.reserved += more;
             }
         }
         Ok(true)
@@ -225,6 +249,7 @@ impl RowBatch<'_> {
                 cid => value(cid as usize, &key),
             });
             if !entries.push(values, rowid, self.largest_entry) {
+                self.rows.pop();
                 return false;
             }
         }
@@ -236,7 +261,70 @@ impl RowBatch<'_> {
     }
 }
 
+/// Rows of a `SELECT` on their way to a batch, or collected if it cannot take them.
+struct Feed<'b, 'a> {
+    batch: &'b mut RowBatch<'a>,
+    collected: Vec<Vec<SqlValue>>,
+    memory: ConnMemGuard,
+}
+
+impl Feed<'_, '_> {
+    fn take(&mut self, row: &[SqlValue]) -> SqliteResult<()> {
+        if !self.batch.gave_up {
+            if self.batch.may_be_given_back(row) && self.batch.add(row)? {
+                return Ok(());
+            }
+            self.batch.gave_up = true;
+            for i in 0..self.batch.rows.len() {
+                self.collect(self.batch.given_row(i))?;
+            }
+        }
+        self.collect(row.to_vec())
+    }
+
+    fn collect(&mut self, row: Vec<SqlValue>) -> SqliteResult<()> {
+        self.memory.reserve(estimate_sql_row_bytes(&row))?;
+        self.collected.push(row);
+        Ok(())
+    }
+}
+
+/// What became of [`SqliteConnection::feed_batch`].
+pub(super) enum Fed {
+    /// The batch has all rows.
+    All,
+    /// The statement does not have its rows one by one, or the batch cannot take them. These are the
+    /// number of columns and the rows. The batch is of no use any more if `true`.
+    Collected(usize, Vec<Vec<SqlValue>>, bool),
+}
+
 impl SqliteConnection {
+    /// Run a `SELECT` and add its rows to the batch while it does.
+    pub(super) fn feed_batch(
+        &mut self,
+        view: &SqliteDatabase,
+        batch: &mut RowBatch<'_>,
+        select: &SelectStmt,
+        outer_with: Option<&xdb_parser::WithClause>,
+        params: &QueryParams,
+        qopts: &QueryOptions,
+    ) -> SqliteResult<Fed> {
+        let catalog = crate::sql::live_catalog_for(view, qopts);
+        let width = batch.maker.width;
+        let mut feed = Feed {
+            batch,
+            collected: Vec::new(),
+            memory: ConnMemGuard::new(&self.pager),
+        };
+        let take = &mut |row: &[SqlValue]| feed.take(row).map_err(resource_error);
+        let rest = feed_select_rows(&catalog, select, params, qopts, outer_with, width, take)?;
+        Ok(match rest {
+            Some((columns, rows)) => Fed::Collected(columns.len(), rows, false),
+            None if feed.batch.gave_up => Fed::Collected(width, feed.collected, true),
+            None => Fed::All,
+        })
+    }
+
     /// Get ready to add the rows of `stmt` all at once. `targets` are the columns it names, with
     /// `None` for the rowid. Returns `None` if the statement or the table does not allow that.
     #[inline(never)]
@@ -321,10 +409,21 @@ impl SqliteConnection {
             return Ok(Err(None));
         }
         match streamed? {
-            Streamed::Done => Ok(self.write_batch(batch, dml)?.ok_or(None)),
+            Streamed::Done => Ok(self.write_batch(&mut batch, dml)?.ok_or(None)),
             Streamed::No if batch.rows.len() > 0 => Ok(Err(None)),
             Streamed::No => Ok(Err(Some(batch))),
         }
+    }
+
+    /// Add the rows of the batch. If that is not possible, nothing is done, and the result is the
+    /// rows as they were given.
+    pub(super) fn insert_batch(
+        &mut self,
+        mut batch: RowBatch<'_>,
+        dml: &DmlTableState,
+    ) -> SqliteResult<Result<i64, Vec<Vec<SqlValue>>>> {
+        let count = self.write_batch(&mut batch, dml)?;
+        Ok(count.ok_or_else(|| (0..batch.rows.len()).map(|i| batch.given_row(i)).collect()))
     }
 
     /// Add rows that were collected. Returns their number, or `None`, with nothing done, if that
@@ -343,7 +442,7 @@ impl SqliteConnection {
                 return Ok(None);
             }
         }
-        self.write_batch(batch, dml)
+        self.write_batch(&mut batch, dml)
     }
 
     /// The result of an `INSERT` of `count` rows.
@@ -358,9 +457,10 @@ impl SqliteConnection {
         }
     }
 
+    /// Returns `None`, with nothing written, if there are rows with the same key in a unique index.
     fn write_batch(
         &mut self,
-        mut batch: RowBatch<'_>,
+        batch: &mut RowBatch<'_>,
         dml: &DmlTableState,
     ) -> SqliteResult<Option<i64>> {
         let table = batch.maker.table;

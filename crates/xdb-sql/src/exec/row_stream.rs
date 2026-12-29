@@ -1,7 +1,9 @@
 //! `SELECT` statements whose rows go to a reader one after the other, without collecting them.
 
+use std::cell::{Cell, RefCell};
+
 use xdb_core::SqlValue;
-use xdb_parser::{Expr, FromSource, ResultColumn, SelectBody, SelectCore, SelectStmt};
+use xdb_parser::{Expr, FromSource, ResultColumn, SelectBody, SelectCore, SelectStmt, WithClause};
 
 use super::{
     collect_core_referenced_col_names, expand_result_columns, QueryExec, Relation, TableScanHint,
@@ -10,7 +12,7 @@ use crate::catalog::{QueryOptions, QueryParams, SqlCatalog};
 use crate::errors::{SqlError, SqlResult};
 use crate::eval::{
     any_in_expr, expr_contains_aggregate, expr_contains_window, is_valid_schema_name,
-    select_contains_raise, EvalScope, Part, RowExpr,
+    select_contains_raise, EvalScope, Part, RowExpr, ScopeColumn,
 };
 
 /// Takes the values of a row. The rows after it are only read if it returns `true`.
@@ -24,6 +26,67 @@ pub enum Streamed {
     /// The statement has to be run as usual, even if there were some rows. That also finds its
     /// errors.
     No,
+}
+
+/// Gets each row of a query.
+pub type FeedRow<'a> = dyn FnMut(&[SqlValue]) -> SqlResult<()> + 'a;
+
+/// Takes the rows of a query while it runs.
+pub(super) struct RowSink<'t> {
+    width: usize,
+    take: RefCell<&'t mut FeedRow<'t>>,
+    is_used: Cell<bool>,
+}
+
+impl RowSink<'_> {
+    /// Does it take rows with this many values? If so, it has to get all of them.
+    pub fn accepts(&self, width: usize) -> bool {
+        self.is_used.set(width == self.width);
+        width == self.width
+    }
+
+    pub fn take(&self, row: &[SqlValue]) -> SqlResult<()> {
+        (self.take.borrow_mut())(row)
+    }
+}
+
+/// What the reader of a query wants from it.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Wanted<'r> {
+    /// Only this many rows.
+    pub cap: Option<usize>,
+    /// The rows can go here, if the query has them one by one.
+    pub sink: Option<&'r RowSink<'r>>,
+}
+
+/// Run `stmt` and hand its rows to `take` while it runs, if that is possible and there are `width`
+/// columns. Then the result is `None`, and otherwise the columns and the rows.
+#[allow(clippy::type_complexity)]
+pub fn feed_select_rows<'t>(
+    catalog: &dyn SqlCatalog,
+    stmt: &SelectStmt,
+    params: &QueryParams,
+    options: &QueryOptions,
+    outer_with: Option<&WithClause>,
+    width: usize,
+    take: &'t mut FeedRow<'t>,
+) -> SqlResult<Option<(Vec<ScopeColumn>, Vec<Vec<SqlValue>>)>> {
+    let base = QueryExec::new(catalog, options, params);
+    let exec = match outer_with {
+        Some(with) => base.materialize_with(with, None, &[])?,
+        None => base,
+    };
+    let sink = RowSink {
+        width,
+        take: RefCell::new(take),
+        is_used: Cell::new(false),
+    };
+    let wanted = Wanted {
+        cap: None,
+        sink: Some(&sink),
+    };
+    let (columns, _, rows) = exec.execute_select_stmt_for(stmt, &[], wanted)?;
+    Ok((!sink.is_used.get()).then_some((columns, rows)))
 }
 
 /// Where a result comes from.

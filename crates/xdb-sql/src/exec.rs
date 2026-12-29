@@ -65,7 +65,8 @@ use cte::CteMap;
 use distinct::RowDedup;
 use joins::JoinedRows;
 pub use names::{expr_that_names, unique_column_names};
-pub use row_stream::{stream_select_rows, Streamed, TakeRow};
+pub use row_stream::{feed_select_rows, stream_select_rows, Streamed, TakeRow};
+use row_stream::Wanted;
 pub use updates::{columns_named, RowUpdate};
 use names::{naming_core, Found, Naming, Sources};
 use planner::expr_is_seek_const;
@@ -484,6 +485,19 @@ impl<'a> QueryExec<'a> {
         outer_scopes: &[EvalScope<'_>],
         reader_cap: Option<usize>,
     ) -> SqlResult<SelectRowsMeta> {
+        let wanted = Wanted {
+            cap: reader_cap,
+            sink: None,
+        };
+        self.execute_select_stmt_for(stmt, outer_scopes, wanted)
+    }
+
+    fn execute_select_stmt_for(
+        &self,
+        stmt: &SelectStmt,
+        outer_scopes: &[EvalScope<'_>],
+        wanted: Wanted<'_>,
+    ) -> SqlResult<SelectRowsMeta> {
         self.check_depth(self.query_depth)?;
         if !self.validate_only
             && !self.in_trigger
@@ -503,9 +517,9 @@ impl<'a> QueryExec<'a> {
         }
         if let Some(ref with) = stmt.with {
             let child = self.materialize_with(with, Some(stmt), outer_scopes)?;
-            return child.execute_select_no_with(stmt, outer_scopes, reader_cap);
+            return child.execute_select_no_with(stmt, outer_scopes, wanted);
         }
-        self.execute_select_no_with(stmt, outer_scopes, reader_cap)
+        self.execute_select_no_with(stmt, outer_scopes, wanted)
     }
 
     /// Does the statement end with `LIMIT 0`, or with a parameter that is 0?
@@ -579,8 +593,12 @@ impl<'a> QueryExec<'a> {
         &self,
         stmt: &SelectStmt,
         outer_scopes: &[EvalScope<'_>],
-        reader_cap: Option<usize>,
+        mut wanted: Wanted<'_>,
     ) -> SqlResult<SelectRowsMeta> {
+        if stmt.order_by.is_some() || stmt.order_by_all.is_some() || stmt.limit.is_some() {
+            // There is something left to do with the rows.
+            wanted.sink = None;
+        }
         match &stmt.body {
             SelectBody::Core(core) => {
                 let order_by = stmt.order_by.as_deref();
@@ -599,7 +617,7 @@ impl<'a> QueryExec<'a> {
                         order_by,
                         stmt.order_by_all.as_ref(),
                         stmt.limit.as_ref(),
-                        reader_cap,
+                        wanted,
                     )?;
                     let final_rows = self.apply_order_and_limit(
                         &out_cols,
@@ -675,7 +693,14 @@ impl<'a> QueryExec<'a> {
                 let rewritten = lifted.as_ref().map_or(&**core, |(core, _)| core);
                 let (cols, expl, rows, _) =
                     self.with_rewritten(Some(core), Some(rewritten), || {
-                        self.execute_select_core(rewritten, outer_scopes, None, None, None, None)
+                        self.execute_select_core(
+                            rewritten,
+                            outer_scopes,
+                            None,
+                            None,
+                            None,
+                            Wanted::default(),
+                        )
                     })?;
                 if let Some(b) = &mut branches {
                     b.push(self.compound_branch(&cols, Some(core)));
@@ -883,17 +908,17 @@ impl<'a> QueryExec<'a> {
         outer_order_by: Option<&[OrderingTerm]>,
         outer_order_by_all: Option<&OrderByAll>,
         outer_limit: Option<&LimitClause>,
-        reader_cap: Option<usize>,
+        wanted: Wanted<'_>,
     ) -> SqlResult<SelectCoreResult> {
         let (all, limit) = (outer_order_by_all, outer_limit);
         match self.expand_aliases(core, outer_order_by, outer_scopes)? {
             Some((expanded, terms)) => self.with_rewritten(Some(core), Some(&expanded), || {
                 let terms = terms.as_deref();
-                self.execute_expanded_core(&expanded, outer_scopes, terms, all, limit, reader_cap)
+                self.execute_expanded_core(&expanded, outer_scopes, terms, all, limit, wanted)
             }),
             None => {
                 let terms = outer_order_by;
-                self.execute_expanded_core(core, outer_scopes, terms, all, limit, reader_cap)
+                self.execute_expanded_core(core, outer_scopes, terms, all, limit, wanted)
             }
         }
     }
@@ -906,8 +931,12 @@ impl<'a> QueryExec<'a> {
         outer_order_by: Option<&[OrderingTerm]>,
         outer_order_by_all: Option<&OrderByAll>,
         outer_limit: Option<&LimitClause>,
-        reader_cap: Option<usize>,
+        wanted: Wanted<'_>,
     ) -> SqlResult<SelectCoreResult> {
+        let Wanted {
+            cap: reader_cap,
+            sink,
+        } = wanted;
         let env = self.make_env();
 
         // 0. Fast-path `SELECT count(*) FROM single_table` without decoding row payloads.
@@ -1734,9 +1763,13 @@ impl<'a> QueryExec<'a> {
                     }
                 }
             }
+            let sink = sink
+                .filter(|sink| !is_distinct && !need_order_ctx && sink.accepts(expanded.len()));
+            let mut last_row = Vec::new();
             // Values may be taken from the leaves in `free`.
             let mut project = |row: &mut [SqlValue], free: u64, pre: &PrecomputedRow| {
-                let mut out_row = Vec::with_capacity(expanded.len());
+                let mut out_row = std::mem::take(&mut last_row);
+                out_row.reserve_exact(expanded.len());
                 let is_taken = |i: usize| takes[i] & free != 0;
                 if outer_scopes.is_empty() {
                     let sc = EvalScope {
@@ -1800,6 +1833,12 @@ impl<'a> QueryExec<'a> {
                 }
                 if is_distinct && !dist_dedup.insert(&out_row, self.options)? {
                     return Ok::<_, SqlError>(false);
+                }
+                if let Some(sink) = sink {
+                    sink.take(&out_row)?;
+                    out_row.clear();
+                    last_row = out_row;
+                    return Ok(true);
                 }
                 mem.reserve(estimate_row_bytes(&out_row))?;
                 projected_rows.push(out_row);

@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::ops::Range;
 
 use xdb_core::value::{mem_compare, BuiltinCollation, Collation};
 use xdb_core::{SqlValue, TextEncoding};
@@ -17,11 +18,11 @@ use crate::format::{
 use crate::write::btree::{
     decode_record_fields, delete_index_leaf_and_next, delete_leaf_cells,
     index_bulk_load_sorted_flat, index_bulk_load_sorted_two_int, index_delete_at,
-    index_insert_with_values, index_rebuild_leaf_with, read_full_payload, BtreePath,
+    index_insert_with_values, index_rebuild_leaf_with_all, read_full_payload, BtreePath,
 };
 use crate::write::leaf_space::{self, defragment};
 use crate::write::pager::WritePager;
-use crate::write::record::{encode_two_int_record_stack, put_varint};
+use crate::write::record::{encode_two_int_record_stack, put_varint, put_varint_slice};
 use crate::write::table_batch::append_record;
 
 /// Entries for one index, or rows of a table without rowids.
@@ -34,7 +35,6 @@ pub(super) struct IndexBatch {
     /// The columns that [`prefix`] looks at.
     columns: Vec<ColumnOrder>,
     schema_format: u32,
-    record: Vec<u8>,
 }
 
 #[derive(Clone, Copy)]
@@ -66,7 +66,6 @@ impl IndexBatch {
             cells: Vec::new(),
             columns: (0..columns).map(|i| ColumnOrder::of(key_info, i)).collect(),
             schema_format,
-            record: Vec::new(),
         }
     }
 
@@ -105,15 +104,29 @@ impl IndexBatch {
         values: impl Iterator<Item = &'v SqlValue> + Clone,
         largest: usize,
     ) -> bool {
-        let mut record = std::mem::take(&mut self.record);
-        record.clear();
-        append_record(&mut record, values.clone(), self.schema_format);
-        let fits = record.len() <= largest;
-        if fits {
-            self.push_record(prefix(&self.columns, values), &record);
+        let start = self.bytes.len();
+        // Most often this is enough for the size.
+        self.bytes.push(0);
+        append_record(&mut self.bytes, values.clone(), self.schema_format);
+        let len = self.bytes.len() - start - 1;
+        if len > largest {
+            self.bytes.truncate(start);
+            return false;
         }
-        self.record = record;
-        fits
+        let mut size = [0u8; 9];
+        let size_len = put_varint_slice(len as u64, &mut size);
+        self.bytes[start] = size[0];
+        if size_len > 1 {
+            let more = size[1..size_len].iter().copied();
+            self.bytes.splice(start + 1..start + 1, more);
+        }
+        self.cells.push(Cell {
+            prefix: prefix(&self.columns, values),
+            start,
+            record: start + size_len,
+            end: self.bytes.len(),
+        });
+        true
     }
 
     /// Make records of the pairs.
@@ -213,22 +226,27 @@ impl IndexBatch {
         }
         // Only the entries next to a new one can have the same values.
         let mut slots = Vec::new();
+        let mut wanted = Wanted::default();
+        let mut path = BtreePath::new();
         let mut next = 0;
         while next < self.cells.len() {
-            let place = locate(pager, root, self.record(next), key_info)?;
+            wanted.set(self.record(next))?;
+            let place = locate(pager, root, &wanted, &path, key_info)?;
+            path = place.path;
             if place.is_there {
                 return Ok(true);
             }
             let page = Page::new(pager, place.pgno)?;
             let after = divider(pager, &place.path, Side::After)?;
-            self.slots_on(&page, &place, after.as_deref(), next, key_info, &mut slots)?;
+            let ahead = self.ahead(next, after.as_deref(), usize::MAX, key_info)?;
+            self.slots_on(&page, &place, ahead, key_info, &mut wanted, &mut slots)?;
             for (i, &slot) in slots.iter().enumerate() {
                 let record = self.record(next + i);
                 let (slot, first) = (usize::from(slot), i == 0);
                 if first || slots[i - 1] != slots[i] {
                     let before = match slot.checked_sub(1) {
                         Some(before) => Some(page.record(before)?),
-                        None => divider(pager, &place.path, Side::Before)?.map(Cow::Owned),
+                        None => divider(pager, &place.path, Side::Before)?,
                     };
                     if let Some(before) = before {
                         if same(record, &before)? {
@@ -255,56 +273,52 @@ impl IndexBatch {
         Ok(false)
     }
 
-    /// Find where the entries from `next` on go that belong on the same page as the first of
-    /// them, which is at `place`. Ends before one that is there already.
-    fn slots_on(
+    /// The entries from `next` on that belong on the same page as this one, if `after` is what
+    /// comes after that page. Those that begin more than `most` bytes later may be left out.
+    fn ahead(
         &self,
+        next: usize,
+        after: Option<&[u8]>,
+        most: usize,
+        key_info: &KeyInfo,
+    ) -> SqliteResult<Range<usize>> {
+        let most = self.cells[next].start.saturating_add(most);
+        let end = search(next + 1..self.cells.len(), true, |i| {
+            let is_ahead = self.cells[i].start <= most
+                && match after {
+                    Some(after) => {
+                        compare_records(self.record(i), after, key_info, usize::MAX)?.is_lt()
+                    }
+                    None => true,
+                };
+            Ok(match is_ahead {
+                true => Ordering::Greater,
+                false => Ordering::Less,
+            })
+        })?;
+        Ok(next..end.unwrap_or_else(|end| end))
+    }
+
+    /// Find where the entries `ahead` go on a page, if the first of them goes to `place`. Ends
+    /// before one that is there already.
+    fn slots_on<'b>(
+        &'b self,
         page: &Page<'_>,
         place: &Place,
-        after: Option<&[u8]>,
-        next: usize,
+        ahead: Range<usize>,
         key_info: &KeyInfo,
+        wanted: &mut Wanted<'b>,
         slots: &mut Vec<u16>,
     ) -> SqliteResult<()> {
-        let whole = usize::MAX;
-        // How many of them are not beyond the page?
-        let mut last = self.cells.len();
-        if let Some(after) = after {
-            let mut low = next + 1;
-            while low < last {
-                let mid = low + (last - low) / 2;
-                if compare_records(self.record(mid), after, key_info, whole)?.is_lt() {
-                    low = mid + 1;
-                } else {
-                    last = mid;
-                }
-            }
-        }
         slots.clear();
         slots.push(place.slot as u16);
         let mut slot = place.slot;
-        let mut wanted = Wanted::new(self.record(next))?;
-        for i in next + 1..last {
+        for i in ahead.skip(1) {
             wanted.set(self.record(i))?;
-            let mut high = page.cells;
             // It is often close to the one before.
-            let mut step = Some(1);
-            while slot < high {
-                let probe = match step {
-                    Some(step) => (slot + step - 1).min(high - 1),
-                    None => slot + (high - slot) / 2,
-                };
-                match wanted.compare(&page.record(probe)?, key_info)? {
-                    Ordering::Equal => return Ok(()),
-                    Ordering::Less => {
-                        high = probe;
-                        step = None;
-                    }
-                    Ordering::Greater => {
-                        slot = probe + 1;
-                        step = step.map(|step| step * 2);
-                    }
-                }
+            match wanted.find_on(page, slot, true, key_info)? {
+                Ok(_) => return Ok(()),
+                Err(place) => slot = place,
             }
             slots.push(slot as u16);
         }
@@ -327,9 +341,14 @@ impl IndexBatch {
         }
         let usable = pager.usable_size();
         let mut slots = Vec::new();
+        let mut wanted = Wanted::default();
+        let mut path = BtreePath::new();
         let mut next = 0;
         while next < self.cells.len() {
-            let place = locate(pager, root, self.record(next), key_info)?;
+            wanted.set(self.record(next))?;
+            let place = locate(pager, root, &wanted, &path, key_info)?;
+            // There may be other pages after this.
+            path = BtreePath::new();
             if place.is_there {
                 // An entry without a row was left there.
                 let record = self.record(next);
@@ -340,25 +359,17 @@ impl IndexBatch {
             }
             let after = divider(pager, &place.path, Side::After)?;
             let page = Page::new(pager, place.pgno)?;
-            self.slots_on(&page, &place, after.as_deref(), next, key_info, &mut slots)?;
-            // As many as there is room for.
-            let mut room =
-                leaf_space::free_bytes(page.data, place.pgno, usable as usize).unwrap_or(0);
-            let mut size = 0;
-            let mut count = 0;
-            while count < slots.len() {
-                let len = self.cell(next + count).len().max(4);
-                if len + 2 > room {
-                    break;
-                }
-                room -= len + 2;
-                size += len;
-                count += 1;
-            }
-            if count == 0 {
-                let cell = self.cell(next);
-                index_rebuild_leaf_with(pager, root, place.pgno, &place.path, place.slot, cell)?;
-                next += 1;
+            // One page more is all that is made at once.
+            let ahead = self.ahead(next, after.as_deref(), 2 * usable as usize, key_info)?;
+            self.slots_on(&page, &place, ahead, key_info, &mut wanted, &mut slots)?;
+            let count = slots.len();
+            let cells = (next..next + count).map(|i| self.cell(i));
+            let size: usize = cells.clone().map(|cell| cell.len().max(4)).sum();
+            let room = leaf_space::free_bytes(page.data, place.pgno, usable as usize);
+            if room.is_none_or(|room| size + 2 * count > room) {
+                let Place { pgno, path, .. } = &place;
+                let cell = |i| self.cell(next + i);
+                next += index_rebuild_leaf_with_all(pager, root, *pgno, path, &slots, cell)?;
                 continue;
             }
             let limits = pager.payload_limits();
@@ -366,8 +377,8 @@ impl IndexBatch {
             if !leaf_space::gap_holds(buf, place.pgno, size + 2 * count) {
                 defragment(buf, place.pgno, usable, limits)?;
             }
-            let cells = (next..next + count).map(|i| self.cell(i));
-            leaf_space::place_cells(buf, place.pgno, &slots[..count], cells);
+            leaf_space::place_cells(buf, place.pgno, &slots, cells);
+            path = place.path;
             next += count;
         }
         Ok(())
@@ -383,9 +394,11 @@ impl IndexBatch {
     ) -> SqliteResult<()> {
         // Pairs are only left if the index is empty.
         let mut slots = Vec::new();
+        let mut wanted = Wanted::default();
         let mut next = 0;
         while next < self.cells.len() {
-            let place = locate(pager, root, self.record(next), key_info)?;
+            wanted.set(self.record(next))?;
+            let place = locate(pager, root, &wanted, &BtreePath::new(), key_info)?;
             if !place.is_leaf {
                 let values = decode_record_fields(self.record(next), key_info)?;
                 let Place {
@@ -396,7 +409,7 @@ impl IndexBatch {
                 continue;
             }
             let page = Page::new(pager, place.pgno)?;
-            next += self.found_on(&page, place.slot, next, key_info, &mut slots)?;
+            next += self.found_on(&page, place.slot, next, key_info, &mut wanted, &mut slots)?;
             if slots.is_empty() {
                 continue;
             }
@@ -428,42 +441,26 @@ impl IndexBatch {
 
     /// Find the entries from `next` on that are on a leaf page, the first of them not before
     /// `slot`. Returns how many entries cannot be on another page, which is at least one.
-    fn found_on(
-        &self,
+    fn found_on<'b>(
+        &'b self,
         page: &Page<'_>,
         mut slot: usize,
         next: usize,
         key_info: &KeyInfo,
+        wanted: &mut Wanted<'b>,
         slots: &mut Vec<u16>,
     ) -> SqliteResult<usize> {
         slots.clear();
-        let mut wanted = Wanted::new(self.record(next))?;
         for i in next..self.cells.len() {
             wanted.set(self.record(i))?;
-            let mut high = page.cells;
             // It is often close to the one before.
-            let mut step = Some(1);
-            while slot < high {
-                let probe = match step {
-                    Some(step) => (slot + step - 1).min(high - 1),
-                    None => slot + (high - slot) / 2,
-                };
-                match wanted.compare(&page.record(probe)?, key_info)? {
-                    Ordering::Equal => {
-                        slots.push(probe as u16);
-                        slot = probe + 1;
-                        break;
-                    }
-                    Ordering::Less => {
-                        high = probe;
-                        step = None;
-                    }
-                    Ordering::Greater => {
-                        slot = probe + 1;
-                        step = step.map(|step| step * 2);
-                    }
+            slot = match wanted.find_on(page, slot, true, key_info)? {
+                Ok(found) => {
+                    slots.push(found as u16);
+                    found + 1
                 }
-            }
+                Err(place) => place,
+            };
             if slot == page.cells {
                 // Those after it are not before the end of the page.
                 let is_found = slots.last().is_some_and(|&s| usize::from(s) + 1 == slot);
@@ -699,11 +696,27 @@ fn is_empty(pager: &WritePager, root: u32) -> SqliteResult<bool> {
     Ok(page.is_leaf && page.cells == 0)
 }
 
-/// Find where `record` is or goes.
-fn locate(pager: &WritePager, root: u32, record: &[u8], key_info: &KeyInfo) -> SqliteResult<Place> {
+/// Find where a record is or goes. `before` is the way to the page of a record before it, or empty.
+fn locate(
+    pager: &WritePager,
+    root: u32,
+    wanted: &Wanted<'_>,
+    before: &BtreePath,
+    key_info: &KeyInfo,
+) -> SqliteResult<Place> {
     let mut path = BtreePath::new();
     let mut pgno = root;
-    let wanted = Wanted::new(record)?;
+    // Often it is only one page further.
+    if let Some((&(parent, slot), above)) = before.split_last() {
+        let page = Page::new(pager, parent)?;
+        if let Err(slot) = wanted.find_on(&page, slot, true, key_info)? {
+            if slot < page.cells || above.is_empty() {
+                path = *before;
+                path.replace_last((parent, slot));
+                pgno = page.child(slot)?;
+            }
+        }
+    }
     loop {
         if path.len() >= BTREE_MAX_DEPTH {
             return Err(SqliteError::corrupt(format!(
@@ -711,31 +724,51 @@ fn locate(pager: &WritePager, root: u32, record: &[u8], key_info: &KeyInfo) -> S
             )));
         }
         let page = Page::new(pager, pgno)?;
-        let (mut low, mut high) = (0, page.cells);
-        let mut is_there = false;
-        while low < high {
-            let mid = low + (high - low) / 2;
-            match wanted.compare(&page.record(mid)?, key_info)? {
-                Ordering::Equal => {
-                    (low, is_there) = (mid, true);
-                    break;
-                }
-                Ordering::Less => high = mid,
-                Ordering::Greater => low = mid + 1,
-            }
-        }
+        let found = wanted.find_on(&page, 0, false, key_info)?;
+        let is_there = found.is_ok();
+        let slot = found.unwrap_or_else(|slot| slot);
         if page.is_leaf || is_there {
             return Ok(Place {
                 pgno,
-                slot: low,
+                slot,
                 path,
                 is_there,
                 is_leaf: page.is_leaf,
             });
         }
-        path.push((pgno, low));
-        pgno = page.child(low)?;
+        path.push((pgno, slot));
+        pgno = page.child(slot)?;
     }
+}
+
+/// Search like `binary_search_by`, but `compare` tells how what is wanted compares to an element.
+/// `is_near`: it is probably close to the start.
+#[inline]
+fn search(
+    range: Range<usize>,
+    is_near: bool,
+    mut compare: impl FnMut(usize) -> SqliteResult<Ordering>,
+) -> SqliteResult<Result<usize, usize>> {
+    let (mut low, mut high) = (range.start, range.end);
+    let mut step = is_near.then_some(1);
+    while low < high {
+        let probe = match step {
+            Some(step) => (low + step - 1).min(high - 1),
+            None => low + (high - low) / 2,
+        };
+        match compare(probe)? {
+            Ordering::Equal => return Ok(Ok(probe)),
+            Ordering::Less => {
+                high = probe;
+                step = None;
+            }
+            Ordering::Greater => {
+                low = probe + 1;
+                step = step.map(|step| step * 2);
+            }
+        }
+    }
+    Ok(Err(low))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -745,7 +778,11 @@ enum Side {
 }
 
 /// The entry of an interior page right before or after the leaf page that `path` leads to.
-fn divider(pager: &WritePager, path: &BtreePath, side: Side) -> SqliteResult<Option<Vec<u8>>> {
+fn divider<'p>(
+    pager: &'p WritePager,
+    path: &BtreePath,
+    side: Side,
+) -> SqliteResult<Option<Cow<'p, [u8]>>> {
     for &(pgno, slot) in path.iter().rev() {
         let page = Page::new(pager, pgno)?;
         let cell = match side {
@@ -753,7 +790,7 @@ fn divider(pager: &WritePager, path: &BtreePath, side: Side) -> SqliteResult<Opt
             Side::After => Some(slot).filter(|&slot| slot < page.cells),
         };
         if let Some(cell) = cell {
-            return Ok(Some(page.record(cell)?.into_owned()));
+            return page.record(cell).map(Some);
         }
     }
     Ok(None)
@@ -884,20 +921,13 @@ fn compare_fields(
 }
 
 /// A record to compare with several others.
+#[derive(Default)]
 struct Wanted<'r> {
     fields: Vec<(Field<'r>, Option<i64>)>,
 }
 
 impl<'r> Wanted<'r> {
-    fn new(record: &'r [u8]) -> SqliteResult<Self> {
-        let mut wanted = Self {
-            fields: Vec::with_capacity(4),
-        };
-        wanted.set(record)?;
-        Ok(wanted)
-    }
-
-    /// Take another record.
+    /// Take this record from now on.
     #[inline]
     fn set(&mut self, record: &'r [u8]) -> SqliteResult<()> {
         self.fields.clear();
@@ -906,6 +936,20 @@ impl<'r> Wanted<'r> {
             self.fields.push((field, integer(field)));
         }
         Ok(())
+    }
+
+    /// [`search`] for this record among those of a page from number `from` on.
+    #[inline]
+    fn find_on(
+        &self,
+        page: &Page<'_>,
+        from: usize,
+        is_near: bool,
+        key_info: &KeyInfo,
+    ) -> SqliteResult<Result<usize, usize>> {
+        search(from..page.cells, is_near, |i| {
+            self.compare(&page.record(i)?, key_info)
+        })
     }
 
     /// [`compare_records`] of this one and `other`.
@@ -1005,7 +1049,8 @@ mod tests {
                 })
                 .collect();
             for (a, a_record) in &rows {
-                let wanted = Wanted::new(a_record).unwrap();
+                let mut wanted = Wanted::default();
+                wanted.set(a_record).unwrap();
                 for (b, b_record) in &rows {
                     let order = compare_records(a_record, b_record, &key_info, 3).unwrap();
                     assert_eq!(wanted.compare(b_record, &key_info).unwrap(), order);

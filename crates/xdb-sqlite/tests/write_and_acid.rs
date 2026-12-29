@@ -3549,13 +3549,17 @@ fn index_pages_stay_full_when_keys_grow() {
         ] {
             assert_eq!(one(sql).as_i64(), Some(6000), "{key} {page_size}: {sql}");
         }
-        conn.page_count()
+        let count = conn.page_count();
+        conn.execute("VACUUM").unwrap();
+        (count, conn.page_count())
     };
     for page_size in [512, 4096] {
-        let growing = pages("i", page_size);
-        let jumping = pages("i * 7919 % 6007", page_size);
-        let falling = pages("9000 - i", page_size);
-        assert!(growing * 10 < jumping * 9, "{growing} {jumping}");
+        let (growing, packed) = pages("i", page_size);
+        let (jumping, _) = pages("i * 7919 % 6007", page_size);
+        let (falling, _) = pages("9000 - i", page_size);
+        println!("{page_size}: {growing} {packed} {jumping} {falling}");
+        assert!(growing * 100 <= packed * 104, "{growing} {packed}");
+        assert!(growing < jumping, "{growing} {jumping}");
         assert!(growing * 10 < falling * 9, "{growing} {falling}");
     }
 }
