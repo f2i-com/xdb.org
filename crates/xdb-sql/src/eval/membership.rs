@@ -128,7 +128,8 @@ impl<'a> Membership<'a> {
         env: &EvalEnv<'a>,
     ) -> SqlResult<Self> {
         if matches!(operand, Expr::Vector { .. } | Expr::Subquery { .. }) {
-            let (values, affs, colls) = eval_row_vector(operand, scopes, env)?;
+            let mut large = env.large_values();
+            let (values, affs, colls) = eval_row_vector(operand, scopes, env, &mut large)?;
             let left = values.into_iter().zip(affs).zip(colls);
             let left = left.map(|((value, aff), coll)| (value, aff, coll));
             return Self::of_values(left, affinities, collations, env);

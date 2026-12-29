@@ -48,14 +48,17 @@ use super::{
 use crate::catalog::{IndexMeta, TableMeta};
 use crate::column_tests::ColumnTests;
 use crate::shared_str::SharedStr;
+use crate::utf8::Results;
 use xdb_core::value::number_to_text;
 use xdb_parser::{expr_children, ColumnRef, FromTable, JoinOperator, Name};
 
 mod in_order;
 mod nested;
+mod tuples;
 
 pub(super) use in_order::rows_to_walk;
 pub(super) use nested::{NestedJoin, NestedLookups};
+use tuples::TupleList;
 
 /// Tuple slot of a table that a `LEFT JOIN` null-extended.
 const NULL_ROW: u32 = u32::MAX;
@@ -881,12 +884,14 @@ struct JoinRun<'r, 'q, 'x, 'e> {
     scanned: u64,
     scratch: Vec<SqlValue>,
     mem: MemoryGuard<'r>,
+    /// Counts the rows of the tables until the join is done.
+    inputs: Results<'r>,
     early: Option<&'r Early>,
     /// Set if rows with equal `ORDER BY` keys have to come in another order than `FROM` order.
     ties: Option<in_order::TieOrder>,
 }
 
-impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
+impl<'r, 'q, 'e> JoinRun<'r, 'q, '_, 'e> {
     fn leaf_count(&self) -> usize {
         self.parts.len()
     }
@@ -1555,6 +1560,7 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
                 (start.unwrap_or(filtered), TableScanHint::FullScan)
             };
             self.read_leaf(leaf, &hint)?;
+            self.inputs.add_rows(&self.rows[leaf])?;
         }
     }
 
@@ -1704,7 +1710,7 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
 
     /// Tuples of the join in `FROM` order. At most `row_cap` of them, provided no `WHERE`
     /// conjunct is left for the caller to apply.
-    fn join_all(&mut self, row_cap: Option<usize>) -> SqlResult<Vec<u32>> {
+    fn join_all(&mut self, row_cap: Option<usize>) -> SqlResult<TupleList<'r>> {
         let n = self.leaf_count();
         let order = self.join_order(0);
         let in_order = order.iter().enumerate().all(|(i, &l)| i == l);
@@ -1714,7 +1720,7 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
             .unwrap_or(usize::MAX);
         let first = order[0];
         let total = self.rows[first].len();
-        let mut out: Vec<u32> = Vec::new();
+        let mut out = TupleList::new(self.exec.make_mem_guard(), 0)?;
         let mut start = 0;
         let mut batch = if cap == usize::MAX { total } else { 1 };
         while start < total && out.len() / n < cap {
@@ -1724,20 +1730,18 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
                 t[first] = (start + i) as u32;
             }
             let want = cap - out.len() / n;
-            let tuples = self.run_steps(tuples, &mut steps, want)?;
+            let tuples = self.run_steps(&tuples, &mut steps, want)?;
             if out.is_empty() {
                 out = tuples;
             } else {
-                out.extend_from_slice(&tuples);
+                out.push(tuples.as_slice())?;
             }
             start = end;
             batch = batch.saturating_mul(8);
         }
         out.truncate(cap.saturating_mul(n));
         if !in_order {
-            let mut chunks: Vec<&[u32]> = out.chunks_exact(n).collect();
-            chunks.sort_unstable();
-            out = chunks.concat();
+            out.sort_by(n, |a, b| a.cmp(b));
         }
         Ok(out)
     }
@@ -1746,14 +1750,17 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
     /// tuples come out, if there are that many.
     fn run_steps(
         &mut self,
-        mut tuples: Vec<u32>,
+        tuples: &[u32],
         Steps {
             first_filters,
             first_waiting,
             steps,
         }: &mut Steps,
         want: usize,
-    ) -> SqlResult<Vec<u32>> {
+    ) -> SqlResult<TupleList<'r>> {
+        let mut list = TupleList::new(self.exec.make_mem_guard(), tuples.len())?;
+        list.push(tuples)?;
+        let mut tuples = list;
         self.filter_tuples(&mut tuples, first_filters)?;
         let mut waiting = first_waiting.clone();
         let last = steps.len() - 1;
@@ -1765,7 +1772,7 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
             }
             if !waiting.is_empty() {
                 let more = tuples.len() / self.leaf_count() + 1;
-                let fewer = self.join_step(step, &tuples, more)?;
+                let fewer = self.join_step(step, tuples.as_slice(), more)?;
                 if fewer.len() / self.leaf_count() < more {
                     joined = Some(fewer);
                 } else {
@@ -1784,9 +1791,8 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
             };
             tuples = match joined {
                 Some(joined) => joined,
-                None => self.join_step(step, &tuples, want)?,
+                None => self.join_step(step, tuples.as_slice(), want)?,
             };
-            self.mem.reserve((tuples.len() as u64).saturating_mul(4))?;
             waiting.extend_from_slice(&step.waiting);
             if step.may_fail {
                 self.filter_tuples(&mut tuples, &waiting)?;
@@ -1798,27 +1804,27 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
         Ok(tuples)
     }
 
-    fn filter_tuples(&mut self, tuples: &mut Vec<u32>, filters: &[usize]) -> SqlResult<()> {
+    fn filter_tuples(&mut self, tuples: &mut TupleList<'_>, filters: &[usize]) -> SqlResult<()> {
         let n = self.leaf_count();
         for &ci in filters {
-            let mut out = Vec::with_capacity(tuples.len());
-            for t in tuples.chunks_exact(n) {
+            tuples.retain(n, |t| {
                 self.exec.charge_steps(1)?;
-                let keep = match &self.conjs[ci].edge {
-                    Some(e) => e.matches(self.value(t, e.left), self.value(t, e.right)),
-                    None => self.eval_conj(ci, t)?,
-                };
-                if keep {
-                    out.extend_from_slice(t);
+                match &self.conjs[ci].edge {
+                    Some(e) => Ok(e.matches(self.value(t, e.left), self.value(t, e.right))),
+                    None => self.eval_conj(ci, t),
                 }
-            }
-            *tuples = out;
+            })?;
         }
         Ok(())
     }
 
     /// Join one more table to `tuples`, stopping once `want` tuples have been produced.
-    fn join_step(&mut self, step: &mut Step, tuples: &[u32], want: usize) -> SqlResult<Vec<u32>> {
+    fn join_step(
+        &mut self,
+        step: &mut Step,
+        tuples: &[u32],
+        want: usize,
+    ) -> SqlResult<TupleList<'r>> {
         let n = self.leaf_count();
         let leaf = step.leaf;
         let n_rows = self.rows[leaf].len();
@@ -1832,7 +1838,7 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
             }));
         }
 
-        let mut out: Vec<u32> = Vec::with_capacity(tuples.len());
+        let mut out = TupleList::new(self.exec.make_mem_guard(), tuples.len())?;
         let mut candidates: Vec<u32> = Vec::new();
         let mut cur = vec![NULL_ROW; n];
         for t in tuples.chunks_exact(n) {
@@ -1877,7 +1883,7 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
                 }
                 if ok {
                     matched = true;
-                    out.extend_from_slice(&cur);
+                    out.push(&cur)?;
                     if out.len() / n >= want {
                         break;
                     }
@@ -1885,9 +1891,10 @@ impl<'q, 'e> JoinRun<'_, 'q, '_, 'e> {
             }
             if step.left_join && !matched {
                 cur[leaf] = NULL_ROW;
-                out.extend_from_slice(&cur);
+                out.push(&cur)?;
             }
         }
+        out.truncate(out.len());
         Ok(out)
     }
 
@@ -2031,18 +2038,23 @@ impl QueryExec<'_> {
             })
             .collect();
         let mut rels: Vec<Relation> = Vec::with_capacity(n);
+        let mut inputs = Results::new(self.options.meter.as_deref());
         for ((p, rel), filter) in parts.iter().zip(known).zip(&filters) {
             rels.push(match rel {
                 Some(rel) => rel,
-                None => self.eval_from_depth(
-                    p.source,
-                    filter.as_ref(),
-                    false,
-                    None,
-                    needed_col_names,
-                    outer_scopes,
-                    depth + 1,
-                )?,
+                None => {
+                    let rel = self.eval_from_depth(
+                        p.source,
+                        filter.as_ref(),
+                        false,
+                        None,
+                        needed_col_names,
+                        outer_scopes,
+                        depth + 1,
+                    )?;
+                    inputs.add_rows(&rel.rows)?;
+                    rel
+                }
             });
         }
 
@@ -2225,6 +2237,7 @@ impl QueryExec<'_> {
                 scanned: 0,
                 scratch: vec![SqlValue::Null; scope.width()],
                 mem: self.make_mem_guard(),
+                inputs,
                 early,
                 ties: None,
             };
@@ -2238,16 +2251,17 @@ impl QueryExec<'_> {
                 run.read_all()?;
                 let mut tuples = run.join_all(row_cap)?;
                 run.sort_ties(&mut tuples);
+                run.inputs.clear();
                 let where_enforced = run.where_enforced();
                 if apart && where_enforced && !tuples.is_empty() {
                     joined = Some(JoinedRows {
                         leaves: std::mem::take(&mut run.rows),
-                        tuples,
+                        tuples: tuples.into_vec(),
                         base: scope.base.clone(),
                     });
                     (Vec::new(), true)
                 } else {
-                    (run.materialize(&tuples, 0)?, where_enforced)
+                    (run.materialize(tuples.as_slice(), 0)?, where_enforced)
                 }
             }
         };

@@ -223,20 +223,21 @@ impl JoinRun<'_, '_, '_, '_> {
 
     /// Put joined rows, which are in `FROM` order, in the order a walk that was given up would
     /// have left rows with equal keys in.
-    pub(super) fn sort_ties(&self, tuples: &mut Vec<u32>) {
+    pub(super) fn sort_ties(&self, tuples: &mut TupleList<'_>) {
         let Some(TieOrder { driver, reversed }) = self.ties else {
             return;
         };
         if driver == 0 && !reversed {
             return;
         }
-        let mut sorted: Vec<&[u32]> = tuples.chunks_exact(self.leaf_count()).collect();
-        if reversed {
-            sorted.sort_by_key(|t| std::cmp::Reverse(t[driver]));
-        } else {
-            sorted.sort_by_key(|t| t[driver]);
-        }
-        *tuples = sorted.concat();
+        tuples.sort_by(self.leaf_count(), |a, b| {
+            let order = a[driver].cmp(&b[driver]);
+            if reversed {
+                order.reverse()
+            } else {
+                order
+            }
+        });
     }
 
     /// How to read `driver` in the given order, and how many of its rows at most, or `None` if
@@ -427,11 +428,11 @@ impl JoinRun<'_, '_, '_, '_> {
         }
         let may_stop = in_from_order && plan.last_filters.is_empty();
         let tuples = self.run_steps(
-            tuples,
+            &tuples,
             &mut plan.steps,
             if may_stop { want } else { usize::MAX },
         )?;
-        let mut found: Vec<&[u32]> = tuples.chunks_exact(n).collect();
+        let mut found: Vec<&[u32]> = tuples.as_slice().chunks_exact(n).collect();
         if !in_from_order {
             found.sort_unstable_by_key(|t| (t[driver], *t));
         }

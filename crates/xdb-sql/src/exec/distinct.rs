@@ -84,10 +84,10 @@ impl<'a> RowDedup<'a> {
         if self.equalities.is_some() {
             self.index.insert(hash);
         }
-        let start = self.values.len();
+        // As `estimate_row_bytes`, but before there are copies.
+        let bytes: u64 = row.clone().map(estimate_value_bytes).sum();
+        self.mem.reserve(bytes.saturating_add(64))?;
         self.values.extend(row.cloned());
-        let bytes = estimate_row_bytes(&self.values[start..]);
-        self.mem.reserve(bytes.saturating_add(32))?;
         Ok(true)
     }
 }
@@ -161,6 +161,7 @@ impl QueryExec<'_> {
         let mut rows: Vec<Vec<SqlValue>> = Vec::new();
         let mut results: Vec<PrecomputedRow> = Vec::new();
         let mut values: Vec<SqlValue> = Vec::with_capacity(computed.len());
+        let mut large = self.large_values();
         if cap == Some(0) {
             return Ok(Some((source.rel, expanded, rows, results)));
         }
@@ -188,8 +189,11 @@ impl QueryExec<'_> {
                     &all
                 };
                 values.clear();
+                large.clear();
                 for e in &computed {
-                    values.push(e.eval(scopes, env)?);
+                    let v = e.eval(scopes, env)?;
+                    large.add(&v)?;
+                    values.push(v);
                 }
             }
             // The columns first: the order makes no difference for what is the same.

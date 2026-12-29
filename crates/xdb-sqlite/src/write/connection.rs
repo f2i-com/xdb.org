@@ -27,6 +27,7 @@ use xdb_parser::{
     UpdateStmt, UpsertAction,
 };
 use xdb_sql::eval::expr_structural_eq_ci;
+use xdb_sql::utf8::LargeValues;
 use xdb_sql::{
     eval_expr, execute_select_stmt_detailed, execute_select_stmt_with_scopes,
     CatalogSubqueryRunner, EvalEnv, EvalScope, FunctionLimits, FunctionRegistry, KeptSubqueries,
@@ -8650,11 +8651,13 @@ impl SqliteConnection {
                         let mut all_simple = true;
                         let mut assigned_mask = 0u64;
                         let mut ipk_candidate: Option<SqlValue> = None;
+                        let mut large = LargeValues::new(Some(self.pager.meter().as_ref()));
                         for (tcol, item) in target_cols.iter().zip(vrow.items.iter()) {
                             let Some(val) = try_eval_simple_const_expr(item, params)? else {
                                 all_simple = false;
                                 break;
                             };
+                            large.add(&val)?;
                             match *tcol {
                                 TargetCol::Col(cid) => {
                                     if Some(cid) == table.ipk_column {
@@ -8673,6 +8676,7 @@ impl SqliteConnection {
                                 }
                             }
                         }
+                        drop(large);
                         if all_simple {
                             // Apply affinities and verify NOT NULL (fall back if violated so
                             // `ON CONFLICT` default-substitution/IGNORE/FAIL semantics run).
@@ -9013,6 +9017,7 @@ impl SqliteConnection {
                             }
                         }
                         let mut row = Vec::with_capacity(table.columns.len());
+                        let mut large = LargeValues::new(qopts.meter.as_deref());
                         for (cid, col) in table.columns.iter().enumerate() {
                             if (target_col_mask & (1u64 << cid)) != 0
                                 || col.generated.is_some()
@@ -9023,6 +9028,7 @@ impl SqliteConnection {
                                 table.definition.columns[cid].default_expr
                             {
                                 let v = eval_standalone_expr(dflt_expr, params, &qopts)?;
+                                large.add(&v)?;
                                 row.push(v);
                             } else {
                                 row.push(col.default_value.clone());
@@ -9039,6 +9045,7 @@ impl SqliteConnection {
                                 });
                                 eval_expr(item, &[], env)?
                             };
+                            large.add(&val)?;
                             match *tcol {
                                 TargetCol::Col(cid) => {
                                     if Some(cid) == table.ipk_column {
@@ -9376,6 +9383,7 @@ impl SqliteConnection {
                     if let Some(ref m) = qopts.meter {
                         m.charge_steps(vrow.items.len() as u64)?;
                     }
+                    let mut large = LargeValues::new(qopts.meter.as_deref());
                     for item in &vrow.items {
                         let val = if let Some(sv) = try_eval_simple_const_expr(item, params)? {
                             sv
@@ -9384,8 +9392,10 @@ impl SqliteConnection {
                                 .get_or_insert_with(|| EvalEnv::new(&qopts, params, &NoSubqueries));
                             eval_expr(item, &[], env)?
                         };
+                        large.add(&val)?;
                         r.push(val);
                     }
+                    large.clear();
                     if _source_mem.meter.is_some() {
                         _source_mem.reserve(estimate_sql_row_bytes(&r))?;
                     }
@@ -9529,6 +9539,7 @@ impl SqliteConnection {
             };
             // Build candidate row with defaults (skip DEFAULT expressions for targeted columns).
             let mut row = Vec::with_capacity(table.columns.len());
+            let mut large = LargeValues::new(dflt_qopts.meter.as_deref());
             for (cid, col) in table.columns.iter().enumerate() {
                 if targeted_cols[cid]
                     || col.generated.is_some()
@@ -9542,6 +9553,7 @@ impl SqliteConnection {
                         ));
                     }
                     let v = eval_standalone_expr(dflt_expr, params, &dflt_qopts)?;
+                    large.add(&v)?;
                     row.push(v);
                 } else {
                     row.push(col.default_value.clone());
@@ -12752,6 +12764,7 @@ impl SqliteConnection {
         if !dml.gen_order.is_empty() {
             // Generated columns read the other columns, so SQLite checks those types first.
             std::mem::take(&mut type_error).into_result()?;
+            let mut large = LargeValues::new(qopts.meter.as_deref());
             for &cid in &dml.gen_order {
                 if let Some(ref expr) = table.definition.columns[cid].generated {
                     row[cid] = eval_generated_column_value(
@@ -12762,12 +12775,14 @@ impl SqliteConnection {
                         row,
                         qopts,
                     )?;
+                    large.add(&row[cid])?;
                 }
             }
         }
 
         // 3. NOT NULL constraints (including WITHOUT ROWID PK columns & ON CONFLICT REPLACE DEFAULT!).
         let mut substituted_default = false;
+        let mut large = LargeValues::new(qopts.meter.as_deref());
         for (cid, col) in table.columns.iter().enumerate() {
             if (col.not_null || (table.without_rowid && col.pk > 0)) && row[cid].is_null() {
                 let eff = resolve_conflict(stmt_conflict, table.definition.columns[cid].not_null_on_error);
@@ -12782,6 +12797,7 @@ impl SqliteConnection {
                             } else {
                                 col.default_value.clone()
                             };
+                            large.add(&dflt_val)?;
                             if !dflt_val.is_null() {
                                 let coerced = if table.strict {
                                     validate_strict_value(
@@ -12817,6 +12833,7 @@ impl SqliteConnection {
         // Re-evaluate generated columns (and re-check their NOT NULL constraints) if any
         // non-generated column received a default substitution via ON CONFLICT REPLACE.
         if substituted_default && !dml.gen_order.is_empty() {
+            let mut large = LargeValues::new(qopts.meter.as_deref());
             for &cid in &dml.gen_order {
                 if let Some(ref expr) = table.definition.columns[cid].generated {
                     row[cid] = eval_generated_column_value(
@@ -12827,6 +12844,7 @@ impl SqliteConnection {
                         row,
                         qopts,
                     )?;
+                    large.add(&row[cid])?;
                 }
             }
             for &cid in &dml.gen_order {
@@ -14411,10 +14429,19 @@ impl SqliteConnection {
         let scope = [EvalScope::simple(scope_cols, &vals)];
         let eval = |env: &EvalEnv<'_>| -> SqliteResult<Vec<SqlValue>> {
             let mut out = Vec::new();
+            let mut large = LargeValues::new(env.fn_ctx.meter);
             for rc in ret {
                 match rc {
-                    ResultColumn::Star(_) => out.extend_from_slice(row),
-                    ResultColumn::Expr(re) => out.push(eval_expr(&re.expr, &scope, env)?),
+                    ResultColumn::Star(_) => {
+                        for v in row {
+                            large.push_copy(&mut out, v)?;
+                        }
+                    }
+                    ResultColumn::Expr(re) => {
+                        let v = eval_expr(&re.expr, &scope, env)?;
+                        large.add(&v)?;
+                        out.push(v);
+                    }
                 }
             }
             Ok(out)
@@ -14918,6 +14945,7 @@ impl SqliteConnection {
                 }
             }
             if !dml.gen_order.is_empty() {
+                let mut large = LargeValues::new(gen_qopts.meter.as_deref());
                 for &cid in &dml.gen_order {
                     if table.columns[cid].hidden == ColumnHiddenKind::Virtual {
                         if let Some(ref expr) = table.definition.columns[cid].generated {
@@ -14929,6 +14957,7 @@ impl SqliteConnection {
                                 &row,
                                 &gen_qopts,
                             )?;
+                            large.add(&row[cid])?;
                         }
                     }
                 }
@@ -14967,6 +14996,7 @@ impl SqliteConnection {
             }
         }
         if !dml.gen_order.is_empty() {
+            let mut large = LargeValues::new(gen_qopts.meter.as_deref());
             for &cid in &dml.gen_order {
                 if table.columns[cid].hidden == ColumnHiddenKind::Virtual {
                     if let Some(ref expr) = table.definition.columns[cid].generated {
@@ -14978,6 +15008,7 @@ impl SqliteConnection {
                             &row,
                             &gen_qopts,
                         )?;
+                        large.add(&row[cid])?;
                     }
                 }
             }
@@ -15007,6 +15038,7 @@ impl SqliteConnection {
             }
         }
         if !dml.gen_order.is_empty() {
+            let mut large = LargeValues::new(gen_qopts.meter.as_deref());
             for &cid in &dml.gen_order {
                 if let Some(ref expr) = table.definition.columns[cid].generated {
                     row[cid] = eval_generated_column_value(
@@ -15017,6 +15049,7 @@ impl SqliteConnection {
                         row,
                         &gen_qopts,
                     )?;
+                    large.add(&row[cid])?;
                 }
             }
         }
@@ -15414,9 +15447,11 @@ impl SqliteConnection {
                               scope: &[EvalScope<'_>]|
          -> Result<Vec<SqlValue>, SqlError> {
             let mut new_row = old_row.to_vec();
+            let mut large = LargeValues::new(eval_env.fn_ctx.meter);
             for sc in &stmt.set {
                 if sc.columns.len() == 1 {
                     let v = eval_expr(&sc.expr, scope, &eval_env)?;
+                    large.add(&v)?;
                     if let Some(pos) = scope_cols
                         .iter()
                         .position(|vc| vc.name.eq_ignore_ascii_case(&sc.columns[0].name))
@@ -15433,6 +15468,7 @@ impl SqliteConnection {
                     }
                     for (c, e) in sc.columns.iter().zip(items.iter()) {
                         let v = eval_expr(e, scope, &eval_env)?;
+                        large.add(&v)?;
                         if let Some(pos) = scope_cols
                             .iter()
                             .position(|vc| vc.name.eq_ignore_ascii_case(&c.name))
@@ -15821,7 +15857,15 @@ impl SqliteConnection {
     ) -> SqliteResult<Result<Vec<SqlValue>, SqlError>> {
         let t_scope = self.trigger_ctx.as_ref().map(|t| t.as_eval_scope());
         let scopes = t_scope.as_slice();
-        let values = |env: &EvalEnv<'_>| items.iter().map(|e| eval_expr(e, scopes, env)).collect();
+        let values = |env: &EvalEnv<'_>| {
+            let mut large = LargeValues::new(env.fn_ctx.meter);
+            let value = |e| {
+                let v = eval_expr(e, scopes, env)?;
+                large.add(&v)?;
+                Ok(v)
+            };
+            items.iter().map(value).collect()
+        };
         if !has_subqueries {
             return Ok(values(&EvalEnv::new(qopts, params, &NoSubqueries)));
         }
@@ -18858,11 +18902,13 @@ fn eval_virtual_columns_with_plan(
     full: &mut [SqlValue],
     qopts: &QueryOptions,
 ) -> SqliteResult<()> {
+    let mut large = LargeValues::new(qopts.meter.as_deref());
     for &cid in gen_order {
         if table.columns[cid].generated == Some(GeneratedKind::Virtual) {
             if let Some(ref expr) = table.definition.columns[cid].generated {
                 full[cid] =
                     eval_generated_column_value(table, cid, expr, scope_cols, full, qopts)?;
+                large.add(&full[cid])?;
             }
         }
     }
@@ -18973,6 +19019,7 @@ fn build_index_entry_values_fast(
     let scope = [expr_scope];
 
     let mut out = Vec::with_capacity(index.columns.len());
+    let mut large = LargeValues::new(env.fn_ctx.meter);
     for (pos, ic) in index.columns.iter().enumerate() {
         let val = if ic.cid >= 0 {
             row[ic.cid as usize].clone()
@@ -18987,6 +19034,7 @@ fn build_index_entry_values_fast(
         } else {
             SqlValue::Null
         };
+        large.add(&val)?;
         out.push(val);
     }
     Ok(Some(out))
@@ -20125,6 +20173,7 @@ fn apply_set_clauses_sql_err(
 ) -> Result<(Option<i64>, Vec<SqlValue>), SqlError> {
     let mut new_row = old_row.to_vec();
     let mut new_rowid = old_rowid;
+    let mut large = LargeValues::new(env.fn_ctx.meter);
 
     let map_assign_err = |e: SqliteError| match e {
         SqliteError::ResourceLimit(r) => SqlError::ResourceLimit(r),
@@ -20135,6 +20184,7 @@ fn apply_set_clauses_sql_err(
         if sc.columns.len() == 1 {
             let cname = &sc.columns[0].name;
             let val = eval_expr(&sc.expr, scopes, env)?;
+            large.add(&val)?;
             assign_column(table, cname, val, &mut new_rowid, &mut new_row)
                 .map_err(map_assign_err)?;
         } else if let Expr::Vector { items, .. } = &sc.expr {
@@ -20147,6 +20197,7 @@ fn apply_set_clauses_sql_err(
             }
             for (c, e) in sc.columns.iter().zip(items.iter()) {
                 let val = eval_expr(e, scopes, env)?;
+                large.add(&val)?;
                 assign_column(table, &c.name, val, &mut new_rowid, &mut new_row)
                     .map_err(map_assign_err)?;
             }
@@ -20334,11 +20385,13 @@ fn apply_set_clauses(
 ) -> SqliteResult<(Option<i64>, Vec<SqlValue>)> {
     let mut new_row = old_row.to_vec();
     let mut new_rowid = old_rowid;
+    let mut large = LargeValues::new(env.fn_ctx.meter);
 
     for sc in sets {
         if sc.columns.len() == 1 {
             let cname = &sc.columns[0].name;
             let val = eval_expr(&sc.expr, scopes, env)?;
+            large.add(&val)?;
             assign_column(table, cname, val, &mut new_rowid, &mut new_row)?;
         } else if let Expr::Vector { items, .. } = &sc.expr {
             if items.len() != sc.columns.len() {
@@ -20350,6 +20403,7 @@ fn apply_set_clauses(
             }
             for (c, e) in sc.columns.iter().zip(items.iter()) {
                 let val = eval_expr(e, scopes, env)?;
+                large.add(&val)?;
                 assign_column(table, &c.name, val, &mut new_rowid, &mut new_row)?;
             }
         } else if let Expr::Subquery { select, .. } = &sc.expr {

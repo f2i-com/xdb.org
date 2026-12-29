@@ -194,6 +194,129 @@ impl Drop for MemoryGuard<'_> {
     }
 }
 
+/// Counts results that exist at the same time, like the inputs of a join.
+///
+/// Each has been counted while it was made. One alone is free after that; any others count for as
+/// long as this exists.
+#[derive(Debug)]
+pub(crate) struct Results<'m> {
+    mem: MemoryGuard<'m>,
+    any: bool,
+}
+
+impl<'m> Results<'m> {
+    pub(crate) fn new(meter: Option<&'m dyn Meter>) -> Self {
+        Self {
+            mem: MemoryGuard::new(meter),
+            any: false,
+        }
+    }
+
+    /// Another one, with what was counted for it.
+    pub(crate) fn add(&mut self, mut result: MemoryGuard<'m>) {
+        if self.any {
+            self.mem.reserved += std::mem::take(&mut result.reserved);
+        }
+        self.any |= result.reserved > 0;
+    }
+
+    /// Another one, which is no longer counted.
+    pub(crate) fn add_rows(&mut self, rows: &[Vec<SqlValue>]) -> SqlResult<()> {
+        if self.mem.meter.is_some() {
+            if self.any {
+                let bytes = rows.iter().map(|r| estimate_row_bytes(r)).sum();
+                self.mem.reserve(bytes)?;
+            }
+            self.any |= !rows.is_empty();
+        }
+        Ok(())
+    }
+
+    /// They are gone, or part of something that is counted.
+    pub(crate) fn clear(&mut self) {
+        self.mem.release(self.mem.reserved);
+    }
+}
+
+/// Bytes from which on a text or blob is counted by itself.
+const LARGE_VALUE: usize = 64 * 1024;
+
+#[inline]
+pub(crate) fn is_large(v: &SqlValue) -> bool {
+    matches!(v, SqlValue::Text(b) | SqlValue::Blob(b) if b.len() >= LARGE_VALUE)
+}
+
+/// Counts the large values of a row, or of the arguments of a function, that is still being put
+/// together.
+///
+/// A row is counted when it is complete. That is too late if a value of many megabytes is in it a
+/// hundred times. The first large value is free as long as it is the only one.
+#[derive(Debug)]
+pub struct LargeValues<'m> {
+    mem: MemoryGuard<'m>,
+    /// The size of the first one, if it is not counted.
+    first: u64,
+}
+
+impl<'m> LargeValues<'m> {
+    #[inline]
+    pub fn new(meter: Option<&'m dyn Meter>) -> Self {
+        Self {
+            mem: MemoryGuard::new(meter),
+            first: 0,
+        }
+    }
+
+    /// Another value for the row.
+    #[inline]
+    pub fn add(&mut self, v: &SqlValue) -> SqlResult<()> {
+        match v {
+            SqlValue::Text(b) | SqlValue::Blob(b) if b.len() >= LARGE_VALUE => {
+                self.add_large(b.len() as u64)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    #[cold]
+    fn add_large(&mut self, bytes: u64) -> SqlResult<()> {
+        if self.any() {
+            return self.mem.reserve(bytes);
+        }
+        self.first = bytes;
+        Ok(())
+    }
+
+    /// Add a copy of `v` to `row`.
+    #[inline]
+    pub fn push_copy(&mut self, row: &mut Vec<SqlValue>, v: &SqlValue) -> SqlResult<()> {
+        self.add(v)?;
+        row.push(v.clone());
+        Ok(())
+    }
+
+    /// Has there been a large value?
+    #[inline]
+    pub fn any(&self) -> bool {
+        self.first > 0 || self.mem.reserved > 0
+    }
+
+    /// Count the first one as well.
+    #[inline]
+    pub(crate) fn count_first(&mut self) -> SqlResult<()> {
+        self.mem.reserve(std::mem::take(&mut self.first))
+    }
+
+    /// The row is complete, and counted or gone.
+    #[inline]
+    pub fn clear(&mut self) {
+        if self.any() {
+            self.first = 0;
+            self.mem.release(self.mem.reserved);
+        }
+    }
+}
+
 /// Conservative heap size estimate for a single [`SqlValue`].
 #[inline]
 pub fn estimate_value_bytes(v: &SqlValue) -> u64 {

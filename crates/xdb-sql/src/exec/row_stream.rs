@@ -216,6 +216,7 @@ impl QueryExec<'_> {
             .unwrap_or_default();
         let is_metered = self.options.meter.is_some();
         let mut with_rowid = Vec::new();
+        let mut large = self.large_values();
         let mut out = vec![SqlValue::Null; width];
         self.catalog.visit_table_where(
             schema,
@@ -244,11 +245,19 @@ impl QueryExec<'_> {
                 }
                 for (out, output) in out.iter_mut().zip(&outputs) {
                     match output {
-                        Output::Column(column) => out.clone_from(&row[*column]),
-                        Output::Expr(e) => *out = e.eval(&[scope_of(&rel, row)], &env)?,
+                        Output::Column(column) => {
+                            large.add(&row[*column])?;
+                            out.clone_from(&row[*column]);
+                        }
+                        Output::Expr(e) => {
+                            *out = e.eval(&[scope_of(&rel, row)], &env)?;
+                            large.add(out)?;
+                        }
                     }
                 }
-                take(&out)
+                let result = take(&out);
+                large.clear();
+                result
             },
         )?;
         Ok(Streamed::Done)

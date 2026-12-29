@@ -1068,8 +1068,11 @@ impl Groups<'_> {
             std::slice::from_ref(&row[*index])
         } else {
             key.clear();
+            let mut large = LargeValues::new(plan.env.fn_ctx.meter);
             for (input, _) in &plan.keys {
-                key.push(input.value(row, scopes, plan.env)?.0.into_owned());
+                let (v, _) = input.value(row, scopes, plan.env)?;
+                large.add(&v)?;
+                key.push(v.into_owned());
             }
             key
         };

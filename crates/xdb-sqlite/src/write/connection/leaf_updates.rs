@@ -720,8 +720,8 @@ impl<'a, 'env> LeafUpdate<'a, 'env> {
         }
         self.compute(conn)?;
         let mut new = old.clone();
-        for (value, &cid) in self.values.iter().zip(&self.set.columns) {
-            new[cid] = value.clone();
+        for (value, &cid) in self.values.iter_mut().zip(&self.set.columns) {
+            new[cid] = std::mem::replace(value, SqlValue::Null);
         }
         let mut updated = vec![false; table.columns.len()];
         self.set.columns.iter().for_each(|&cid| updated[cid] = true);

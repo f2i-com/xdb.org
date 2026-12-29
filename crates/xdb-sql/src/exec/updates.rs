@@ -10,6 +10,7 @@ use crate::catalog::TableScanHint;
 use crate::column_tests::ColumnTest;
 use crate::errors::SqlResult;
 use crate::eval::{any_in_expr, CompiledRowPred, EvalEnv, EvalScope, Part, RowExpr, ScopeColumn};
+use crate::utf8::LargeValues;
 
 /// The condition and the new values of an `UPDATE`.
 pub struct RowUpdate<'ast, 'env> {
@@ -89,8 +90,11 @@ impl<'ast, 'env> RowUpdate<'ast, 'env> {
         out: &mut Vec<SqlValue>,
     ) -> SqlResult<()> {
         out.clear();
+        let mut large = LargeValues::new(env.fn_ctx.meter);
         for value in &self.values {
-            out.push(value.eval(std::slice::from_ref(row), env)?);
+            let v = value.eval(std::slice::from_ref(row), env)?;
+            large.add(&v)?;
+            out.push(v);
         }
         Ok(())
     }

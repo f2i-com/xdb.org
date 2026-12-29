@@ -37,7 +37,7 @@ use crate::functions::{
     ResolvedFrame,
 };
 use crate::shared_str::SharedStr;
-use crate::utf8::{estimate_value_bytes, MemoryGuard};
+use crate::utf8::{estimate_value_bytes, LargeValues, MemoryGuard, Results};
 
 mod aggregate;
 mod aliases;
@@ -447,6 +447,10 @@ impl<'a> QueryExec<'a> {
         MemoryGuard::new(self.options.meter.as_deref())
     }
 
+    fn large_values(&self) -> LargeValues<'_> {
+        LargeValues::new(self.options.meter.as_deref())
+    }
+
     fn charge_steps(&self, n: u64) -> SqlResult<()> {
         if let Some(ref m) = self.options.meter {
             m.charge_steps(n)?;
@@ -729,9 +733,13 @@ impl<'a> QueryExec<'a> {
                         }
                     } else {
                         let mut vals = Vec::with_capacity(vrow.items.len());
+                        let mut large = self.large_values();
                         for item in &vrow.items {
-                            vals.push(eval_expr(item, outer_scopes, &env)?);
+                            let v = eval_expr(item, outer_scopes, &env)?;
+                            large.add(&v)?;
+                            vals.push(v);
                         }
+                        large.clear();
                         mem.reserve(estimate_row_bytes(&vals))?;
                         rows.push(vals);
                     }
@@ -1700,6 +1708,7 @@ impl<'a> QueryExec<'a> {
                     }
                 }
                 let has_meter = self.options.meter.is_some();
+                let mut large = self.large_values();
                 for (ridx, mut row) in work_rows.into_iter().enumerate() {
                     self.charge_steps(1)?;
                     let mut out_row = Vec::with_capacity(proj_plan.len());
@@ -1709,7 +1718,7 @@ impl<'a> QueryExec<'a> {
                                 out_row.push(std::mem::replace(&mut row[didx], SqlValue::Null));
                             }
                             WinProj::ColClone(didx) => {
-                                out_row.push(row[didx].clone());
+                                large.push_copy(&mut out_row, &row[didx])?;
                             }
                             WinProj::WinMove(widx) => {
                                 out_row.push(std::mem::replace(
@@ -1718,10 +1727,11 @@ impl<'a> QueryExec<'a> {
                                 ));
                             }
                             WinProj::WinClone(widx) => {
-                                out_row.push(win_cols[widx].values[ridx].clone());
+                                large.push_copy(&mut out_row, &win_cols[widx].values[ridx])?;
                             }
                         }
                     }
+                    large.clear();
                     if has_meter {
                         mem.reserve(estimate_row_bytes(&out_row))?;
                     }
@@ -1766,6 +1776,7 @@ impl<'a> QueryExec<'a> {
             let sink = sink
                 .filter(|sink| !is_distinct && !need_order_ctx && sink.accepts(expanded.len()));
             let mut last_row = Vec::new();
+            let mut large = self.large_values();
             // Values may be taken from the leaves in `free`.
             let mut project = |row: &mut [SqlValue], free: u64, pre: &PrecomputedRow| {
                 let mut out_row = std::mem::take(&mut last_row);
@@ -1788,7 +1799,7 @@ impl<'a> QueryExec<'a> {
                         compiled = compile_all(expanded.iter().map(|p| &*p.expr), &sslice, &env);
                     }
                     for (i, p) in expanded.iter().enumerate() {
-                        out_row.push(if is_taken(i) {
+                        let v = if is_taken(i) {
                             SqlValue::Null
                         } else if let Some(didx) = p.direct_col {
                             row[didx].clone()
@@ -1798,7 +1809,9 @@ impl<'a> QueryExec<'a> {
                             e.eval(&sslice, &env)?
                         } else {
                             eval_expr(&p.expr, &sslice, &env)?
-                        });
+                        };
+                        large.add(&v)?;
+                        out_row.push(v);
                     }
                 } else {
                     let mut scopes = outer_scopes.to_vec();
@@ -1814,7 +1827,7 @@ impl<'a> QueryExec<'a> {
                         is_fixed: false,
                     });
                     for (i, p) in expanded.iter().enumerate() {
-                        out_row.push(if is_taken(i) {
+                        let v = if is_taken(i) {
                             SqlValue::Null
                         } else if let Some(didx) = p.direct_col {
                             row[didx].clone()
@@ -1822,7 +1835,9 @@ impl<'a> QueryExec<'a> {
                             v
                         } else {
                             eval_expr(&p.expr, &scopes, &env)?
-                        });
+                        };
+                        large.add(&v)?;
+                        out_row.push(v);
                     }
                 }
                 // Expressions may have read these as well.
@@ -1832,14 +1847,17 @@ impl<'a> QueryExec<'a> {
                     }
                 }
                 if is_distinct && !dist_dedup.insert(&out_row, self.options)? {
+                    large.clear();
                     return Ok::<_, SqlError>(false);
                 }
                 if let Some(sink) = sink {
                     sink.take(&out_row)?;
+                    large.clear();
                     out_row.clear();
                     last_row = out_row;
                     return Ok(true);
                 }
+                large.clear();
                 mem.reserve(estimate_row_bytes(&out_row))?;
                 projected_rows.push(out_row);
                 Ok(true)
@@ -2197,6 +2215,7 @@ impl<'a> QueryExec<'a> {
 
         let has_meter = self.options.meter.is_some();
         let mut mem = self.make_mem_guard();
+        let mut large = self.large_values();
         let mut out_rows: Vec<Vec<SqlValue>> = Vec::with_capacity(64);
         let (cap, offset) = row_cap.unwrap_or((usize::MAX, 0));
         let hint = if cap == 0 { TableScanHint::Empty } else { hint };
@@ -2225,8 +2244,9 @@ impl<'a> QueryExec<'a> {
                 }
                 let mut out_row = Vec::with_capacity(proj_len);
                 for &c in &proj_cids {
-                    out_row.push(vals[c].clone());
+                    large.push_copy(&mut out_row, &vals[c])?;
                 }
+                large.clear();
                 if has_meter {
                     mem.reserve(estimate_row_bytes(&out_row))?;
                 }
@@ -2471,6 +2491,7 @@ impl<'a> QueryExec<'a> {
 
         let has_meter = self.options.meter.is_some();
         let mut mem = self.make_mem_guard();
+        let mut large = self.large_values();
         let init_cap = if has_meter {
             64
         } else if let TableScanHint::RowidRange { low, high } = &hint {
@@ -2733,7 +2754,7 @@ impl<'a> QueryExec<'a> {
                     let mut out_row = Vec::with_capacity(proj_len);
                     for item in &proj_items {
                         match *item {
-                            WinStreamProj::Col(c) => out_row.push(vals[c].clone()),
+                            WinStreamProj::Col(c) => large.push_copy(&mut out_row, &vals[c])?,
                             WinStreamProj::Win(widx) => {
                                 let val = match &accs[widx] {
                                     (
@@ -2747,6 +2768,7 @@ impl<'a> QueryExec<'a> {
                             }
                         }
                     }
+                    large.clear();
                     if has_meter {
                         mem.reserve(estimate_row_bytes(&out_row))?;
                     }
@@ -2971,6 +2993,7 @@ impl<'a> QueryExec<'a> {
         };
 
         let mut mem = self.make_mem_guard();
+        let mut large = self.large_values();
         let has_meter = self.options.meter.is_some();
         // Flat tagged lookup table for small integer keys (0..4096):
         //   0            => empty
@@ -3197,13 +3220,13 @@ impl<'a> QueryExec<'a> {
                                 } else {
                                     let mut row = Vec::with_capacity(proj_len);
                                     for &src in &proj_srcs {
-                                        match src {
-                                            JoinProjSrc::Left(c) => row.push(lvals[c].clone()),
-                                            JoinProjSrc::RightProj(p) => {
-                                                row.push(r_proj[rbase + p].clone());
-                                            }
-                                        }
+                                        let v = match src {
+                                            JoinProjSrc::Left(c) => &lvals[c],
+                                            JoinProjSrc::RightProj(p) => &r_proj[rbase + p],
+                                        };
+                                        large.push_copy(&mut row, v)?;
                                     }
+                                    large.clear();
                                     row
                                 };
                                 if has_meter {
@@ -3266,13 +3289,13 @@ impl<'a> QueryExec<'a> {
                             let rbase = ridx * r_proj_width;
                             let mut out_row = Vec::with_capacity(proj_len);
                             for &src in &proj_srcs {
-                                match src {
-                                    JoinProjSrc::Left(c) => out_row.push(lvals[c].clone()),
-                                    JoinProjSrc::RightProj(p) => {
-                                        out_row.push(r_proj[rbase + p].clone());
-                                    }
-                                }
+                                let v = match src {
+                                    JoinProjSrc::Left(c) => &lvals[c],
+                                    JoinProjSrc::RightProj(p) => &r_proj[rbase + p],
+                                };
+                                large.push_copy(&mut out_row, v)?;
                             }
+                            large.clear();
                             if has_meter {
                                 mem.reserve(estimate_row_bytes(&out_row))?;
                             }
@@ -3282,10 +3305,13 @@ impl<'a> QueryExec<'a> {
                         let mut out_row = Vec::with_capacity(proj_len);
                         for &src in &proj_srcs {
                             match src {
-                                JoinProjSrc::Left(c) => out_row.push(lvals[c].clone()),
+                                JoinProjSrc::Left(c) => {
+                                    large.push_copy(&mut out_row, &lvals[c])?;
+                                }
                                 JoinProjSrc::RightProj(_) => out_row.push(SqlValue::Null),
                             }
                         }
+                        large.clear();
                         if has_meter {
                             mem.reserve(estimate_row_bytes(&out_row))?;
                         }
@@ -4471,6 +4497,11 @@ impl<'a> QueryExec<'a> {
                     own_parts = filter.and_then(|e| self.parts_naming_tables(e));
                     filter = own_parts.as_ref();
                 }
+                let mut left_mem = self.make_mem_guard();
+                if self.options.meter.is_some() && !matches!(right.as_ref(), FromSource::Table(_)) {
+                    // There may be joins in it, and in these again.
+                    left_mem.reserve(lrel.rows.iter().map(|r| estimate_row_bytes(r)).sum())?;
+                }
                 let rrel = self.eval_from_depth(
                     right,
                     filter,
@@ -4480,6 +4511,7 @@ impl<'a> QueryExec<'a> {
                     outer_scopes,
                     depth + 1,
                 )?;
+                drop(left_mem);
                 self.eval_join(lrel, rrel, *operator, on.as_deref(), using.as_deref(), outer_scopes)
             }
         }
@@ -5448,6 +5480,7 @@ impl<'a> QueryExec<'a> {
 
             let mut group_index: HashMap<Vec<GroupKey>, usize> = HashMap::new();
             let mut key_exprs: Vec<RowExpr> = Vec::new();
+            let mut large = self.large_values();
             for (ridx, row) in rel.rows.iter().enumerate() {
                 self.charge_steps(1)?;
                 let mut key_vals = Vec::with_capacity(group_exprs.len());
@@ -5458,7 +5491,9 @@ impl<'a> QueryExec<'a> {
                         key_exprs = compile_all(group_exprs, &scopes, &env);
                     }
                     for g in &key_exprs {
-                        key_vals.push(g.eval(&scopes, &env)?);
+                        let v = g.eval(&scopes, &env)?;
+                        large.add(&v)?;
+                        key_vals.push(v);
                     }
                 } else {
                     let mut alias_vals = Vec::with_capacity(named_items.len());
@@ -5474,9 +5509,12 @@ impl<'a> QueryExec<'a> {
                         last.aliases = Some(&alias_vals);
                     }
                     for g in group_exprs {
-                        key_vals.push(eval_expr(g, &scopes, &env)?);
+                        let v = eval_expr(g, &scopes, &env)?;
+                        large.add(&v)?;
+                        key_vals.push(v);
                     }
                 }
+                large.clear();
 
                 if all_hashable {
                     let hkey: Vec<GroupKey> = key_vals
@@ -5743,8 +5781,10 @@ impl<'a> QueryExec<'a> {
             }
             let mut arg_vals = Vec::with_capacity(fcall.args.len());
             let mut jmask = 0u64;
+            let mut large = self.large_values();
             for (i, a) in inputs.args.iter().enumerate() {
                 let (v, is_j) = a.eval_tagged(&scopes_buf, env)?;
+                large.add(&v)?;
                 if is_j && i < 64 {
                     jmask |= 1u64 << i;
                 }
@@ -5752,9 +5792,12 @@ impl<'a> QueryExec<'a> {
             }
             let mut skeys = Vec::with_capacity(ob_terms.len());
             for key in &inputs.order_by {
-                skeys.push(key.eval(&scopes_buf, env)?);
+                let v = key.eval(&scopes_buf, env)?;
+                large.add(&v)?;
+                skeys.push(v);
             }
             scopes_buf.pop();
+            large.clear();
             if has_meter {
                 mem.reserve(
                     estimate_row_bytes(&arg_vals)
@@ -5901,6 +5944,7 @@ impl<'a> QueryExec<'a> {
 
         let named_windows = core.windows.as_deref().unwrap_or(&[]);
 
+        let mut results = Results::new(self.options.meter.as_deref());
         for wcall in win_calls {
             let Some(ref wref) = wcall.over else {
                 continue;
@@ -6085,6 +6129,7 @@ impl<'a> QueryExec<'a> {
             let is_cumulative_frame = resolved_frame.start_kind == FrameBoundType::UnboundedPreceding
                 && resolved_frame.end_kind == FrameBoundType::CurrentRow;
             let mut win_mem = self.make_mem_guard();
+            let mut result_mem = self.make_mem_guard();
             let has_meter = self.options.meter.is_some();
 
             // Zero-sort, zero-peer-table, zero-partition-vec fast path for single-partition
@@ -6126,7 +6171,7 @@ impl<'a> QueryExec<'a> {
                                     step_online_acc(&mut acc, row, fctx.encoding);
                                     let v = value_online_acc(&acc, &fctx)?;
                                     if has_meter {
-                                        win_mem
+                                        result_mem
                                             .reserve(estimate_value_bytes(&v).saturating_add(16))?;
                                     }
                                     vals.push(v);
@@ -6143,7 +6188,7 @@ impl<'a> QueryExec<'a> {
                                     step_online_acc(&mut acc, row, fctx.encoding);
                                     let v = value_online_acc(&acc, &fctx)?;
                                     if has_meter {
-                                        win_mem
+                                        result_mem
                                             .reserve(estimate_value_bytes(&v).saturating_add(16))?;
                                     }
                                     precomputed[ridx].push(
@@ -6155,6 +6200,7 @@ impl<'a> QueryExec<'a> {
                                 }
                             }
                         }
+                        results.add(result_mem);
                         continue;
                     }
                 }
@@ -6173,6 +6219,7 @@ impl<'a> QueryExec<'a> {
                 };
             if !part_exprs.is_empty() || (!ord_terms.is_empty() && direct_ord_col.is_none()) {
                 let eval_ord = !ord_terms.is_empty() && direct_ord_col.is_none();
+                let mut large = self.large_values();
                 for (ridx, row) in rows.iter().enumerate() {
                     self.charge_steps(1)?;
                     let (pre_slots, pre_json) = match &*sink {
@@ -6205,25 +6252,34 @@ impl<'a> QueryExec<'a> {
                     if outer_scopes.is_empty() {
                         let sslice = [sc];
                         for pe in part_exprs {
-                            pk.push(eval_expr(pe, &sslice, &env)?);
+                            let v = eval_expr(pe, &sslice, &env)?;
+                            large.add(&v)?;
+                            pk.push(v);
                         }
                         if eval_ord {
                             for ot in ord_terms {
-                                ok.push(eval_expr(&ot.expr, &sslice, &env)?);
+                                let v = eval_expr(&ot.expr, &sslice, &env)?;
+                                large.add(&v)?;
+                                ok.push(v);
                             }
                         }
                     } else {
                         let mut scopes = outer_scopes.to_vec();
                         scopes.push(sc);
                         for pe in part_exprs {
-                            pk.push(eval_expr(pe, &scopes, &env)?);
+                            let v = eval_expr(pe, &scopes, &env)?;
+                            large.add(&v)?;
+                            pk.push(v);
                         }
                         if eval_ord {
                             for ot in ord_terms {
-                                ok.push(eval_expr(&ot.expr, &scopes, &env)?);
+                                let v = eval_expr(&ot.expr, &scopes, &env)?;
+                                large.add(&v)?;
+                                ok.push(v);
                             }
                         }
                     }
+                    large.clear();
                     if has_meter {
                         if !pk.is_empty() {
                             win_mem.reserve(estimate_row_bytes(&pk))?;
@@ -6375,7 +6431,7 @@ impl<'a> QueryExec<'a> {
                             step_online_acc(&mut acc, &rows[ridx], fctx.encoding);
                             let v = value_online_acc(&acc, &fctx)?;
                             if has_meter {
-                                win_mem.reserve(estimate_value_bytes(&v).saturating_add(16))?;
+                                result_mem.reserve(estimate_value_bytes(&v).saturating_add(16))?;
                             }
                             if let Some(ref mut cb) = col_buf {
                                 cb[ridx] = v;
@@ -6488,7 +6544,7 @@ impl<'a> QueryExec<'a> {
                         }
                         let v = value_online_acc(&acc, &fctx)?;
                         if has_meter {
-                            win_mem.reserve(estimate_value_bytes(&v).saturating_add(16))?;
+                            result_mem.reserve(estimate_value_bytes(&v).saturating_add(16))?;
                         }
                         vals.push(v);
                     }
@@ -6649,7 +6705,7 @@ impl<'a> QueryExec<'a> {
                             )?;
                             if new_start == cur_start && new_end == cur_end {
                                 let v = acc.value(&fctx)?;
-                                win_mem.reserve(estimate_value_bytes(&v).saturating_add(16))?;
+                                result_mem.reserve(estimate_value_bytes(&v).saturating_add(16))?;
                                 vals.push(v);
                                 continue;
                             }
@@ -6678,7 +6734,7 @@ impl<'a> QueryExec<'a> {
                                 cur_start = 0;
                                 cur_end = 0;
                                 let v = acc.value(&fctx)?;
-                                win_mem.reserve(estimate_value_bytes(&v).saturating_add(16))?;
+                                result_mem.reserve(estimate_value_bytes(&v).saturating_add(16))?;
                                 vals.push(v);
                                 continue;
                             }
@@ -6770,7 +6826,7 @@ impl<'a> QueryExec<'a> {
                                 cur_end = new_end;
                             }
                             let v = acc.value(&fctx)?;
-                            win_mem.reserve(estimate_value_bytes(&v).saturating_add(16))?;
+                            result_mem.reserve(estimate_value_bytes(&v).saturating_add(16))?;
                             vals.push(v);
                         }
                     } else {
@@ -6810,7 +6866,7 @@ impl<'a> QueryExec<'a> {
                             }
                             let fctx = env.fn_ctx.with_collation_and_json_mask(agg_coll, 0);
                             let v = acc.finalize(&fctx)?;
-                            win_mem.reserve(estimate_value_bytes(&v).saturating_add(16))?;
+                            result_mem.reserve(estimate_value_bytes(&v).saturating_add(16))?;
                             vals.push(v);
                         }
                     }
@@ -6825,7 +6881,7 @@ impl<'a> QueryExec<'a> {
                 for (ppos, val) in results.into_iter().enumerate() {
                     let ridx = part[ppos];
                     if is_win_only {
-                        win_mem.reserve(estimate_value_bytes(&val).saturating_add(16))?;
+                        result_mem.reserve(estimate_value_bytes(&val).saturating_add(16))?;
                     }
                     if let Some(ref mut cb) = col_buf {
                         cb[ridx] = val;
@@ -6848,6 +6904,7 @@ impl<'a> QueryExec<'a> {
                     });
                 }
             }
+            results.add(result_mem);
         }
 
         Ok(())
@@ -7142,6 +7199,7 @@ impl<'a> QueryExec<'a> {
                     } else {
                         let mut key_rows: Vec<(usize, Vec<SqlValue>)> =
                             Vec::with_capacity(rows.len());
+                        let mut large = self.large_values();
                         for (ridx, row) in rows.iter().enumerate() {
                             self.charge_steps(1)?;
                             let mut keys = Vec::with_capacity(terms.len());
@@ -7157,8 +7215,10 @@ impl<'a> QueryExec<'a> {
                                         term_value(tidx, ridx, row, *needs_aliases)?
                                     }
                                 };
+                                large.add(&val)?;
                                 keys.push(val);
                             }
+                            large.clear();
                             mem.reserve(estimate_row_bytes(&keys) + 16)?;
                             key_rows.push((ridx, keys));
                         }

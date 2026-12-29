@@ -2862,8 +2862,10 @@ impl<'a> VirtualColumnPlan<'a> {
     }
 
     pub(crate) fn evaluate(&self, row: &mut [SqlValue], options: &QueryOptions) -> SqlResult<()> {
+        let mut large = xdb_sql::utf8::LargeValues::new(options.meter.as_deref());
         for &(cid, expr, aff) in &self.eval_order {
             let val = eval_generated_expr(expr, &self.scope_cols, row, aff, options)?;
+            large.add(&val)?;
             row[cid] = val;
         }
         Ok(())

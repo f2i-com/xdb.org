@@ -27,7 +27,7 @@ use crate::functions::{
     like_values, FunctionContext, GLOB_INFO, LIKE_CASE_SENSITIVE_INFO, LIKE_INFO,
 };
 use crate::shared_str::SharedStr;
-use crate::utf8::{text_bytes_in, MemoryGuard};
+use crate::utf8::{is_large, text_bytes_in, LargeValues, MemoryGuard};
 
 mod lifted;
 pub(crate) use lifted::{lifted_column, lifted_parts, with_lifted, with_values_of};
@@ -514,6 +514,52 @@ pub struct EvalEnv<'a> {
     probes: RefCell<Vec<ProbeSlot<'a>>>,
     /// How often it was looked for subqueries in operands.
     looks: Cell<u32>,
+}
+
+impl<'a> EvalEnv<'a> {
+    fn large_values(&self) -> LargeValues<'a> {
+        LargeValues::new(self.fn_ctx.meter)
+    }
+
+    /// Counts `v` for as long as the result exists, if it is large and `next`, for which it has to
+    /// wait, may have large values too. In deeply nested expressions they add up.
+    #[inline]
+    fn hold(&self, v: &SqlValue, next: &Expr) -> SqlResult<Option<MemoryGuard<'a>>> {
+        if is_large(v) && may_be_large(next) {
+            return self.count(v).map(Some);
+        }
+        Ok(None)
+    }
+
+    #[cold]
+    fn count(&self, v: &SqlValue) -> SqlResult<MemoryGuard<'a>> {
+        let mut mem = MemoryGuard::new(self.fn_ctx.meter);
+        mem.reserve(estimate_value_bytes(v))?;
+        Ok(mem)
+    }
+}
+
+/// May there be large values besides the result while `expr` is evaluated, or a computed one? Not
+/// if it is only a column, a constant or a calculation with these.
+fn may_be_large(expr: &Expr) -> bool {
+    match expr {
+        Expr::Column(_)
+        | Expr::Number(_)
+        | Expr::String(_)
+        | Expr::Blob(_)
+        | Expr::Variable(_)
+        | Expr::Null { .. }
+        | Expr::Boolean { .. } => false,
+        Expr::Unary { operand, .. } => may_be_large(operand),
+        Expr::Binary {
+            op:
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem,
+            left,
+            right,
+            ..
+        } => may_be_large(left) || may_be_large(right),
+        _ => true,
+    }
 }
 
 struct EvalDepthGuard<'a>(&'a Cell<u32>);
@@ -1386,6 +1432,7 @@ pub fn eval_expr_tagged(
             ..
         } => {
             let (s_val, _) = eval_expr_tagged(left, scopes, env)?;
+            let _held = env.hold(&s_val, right)?;
             let (p_val, _) = eval_expr_tagged(right, scopes, env)?;
             let e_val = match escape {
                 Some(esc) => Some(eval_expr(esc, scopes, env)?),
@@ -1460,9 +1507,10 @@ pub fn eval_expr_tagged(
                 || matches!(low.as_ref(), Expr::Subquery { .. })
                 || matches!(high.as_ref(), Expr::Subquery { .. });
             if has_vector_or_subq {
-                let (xvals, xaffs, mut xcolls) = eval_row_vector(operand, scopes, env)?;
-                let (lvals, laffs, mut lcolls) = eval_row_vector(low, scopes, env)?;
-                let (hvals, haffs, mut hcolls) = eval_row_vector(high, scopes, env)?;
+                let mut large = env.large_values();
+                let (xvals, xaffs, mut xcolls) = eval_row_vector(operand, scopes, env, &mut large)?;
+                let (lvals, laffs, mut lcolls) = eval_row_vector(low, scopes, env, &mut large)?;
+                let (hvals, haffs, mut hcolls) = eval_row_vector(high, scopes, env, &mut large)?;
                 if xvals.len() != lvals.len() || xvals.len() != hvals.len() {
                     return Err(SqlError::runtime("row value misused"));
                 }
@@ -1509,6 +1557,7 @@ pub fn eval_expr_tagged(
                 return Ok((out, false));
             }
             let (x, x_aff, op_coll) = eval_compare_operand(operand, scopes, env)?;
+            let _held = env.hold(&x, if may_be_large(low) { low } else { high })?;
             let (lo, lo_aff, lo_coll) = eval_compare_operand(low, scopes, env)?;
             let (hi, hi_aff, hi_coll) = eval_compare_operand(high, scopes, env)?;
             let aff_lo = comparison_affinity(x_aff, lo_aff);
@@ -1645,12 +1694,16 @@ pub fn eval_expr_tagged(
                         is_row_value_expr(&w.when) || matches!(w.when, Expr::Subquery { .. })
                     });
                 if is_vector_case {
-                    let (lvals, laffs, mut lcolls) = eval_row_vector(base_expr, scopes, env)?;
+                    let mut large = env.large_values();
+                    let (lvals, laffs, mut lcolls) =
+                        eval_row_vector(base_expr, scopes, env, &mut large)?;
                     if lvals.len() == 1 && matches!(base_expr.as_ref(), Expr::Subquery { .. }) {
                         lcolls[0] = ExprCollation::none();
                     }
                     for w in whens {
-                        let (rvals, raffs, mut rcolls) = eval_row_vector(&w.when, scopes, env)?;
+                        let mut large = env.large_values();
+                        let (rvals, raffs, mut rcolls) =
+                            eval_row_vector(&w.when, scopes, env, &mut large)?;
                         if lvals.len() != rvals.len() {
                             return Err(SqlError::runtime(format!(
                                 "row value misused: {} vs {} columns",
@@ -1679,6 +1732,7 @@ pub fn eval_expr_tagged(
                     let (base_val, base_aff, base_coll) =
                         eval_compare_operand(base_expr, scopes, env)?;
                     for w in whens {
+                        let _held = env.hold(&base_val, &w.when)?;
                         let (wv, w_aff, w_coll) = eval_compare_operand(&w.when, scopes, env)?;
                         if !base_val.is_null() && !wv.is_null() {
                             let aff = comparison_affinity(base_aff, w_aff);
@@ -1813,6 +1867,7 @@ pub fn eval_expr_tagged(
             // Explicit COLLATE on any arg overrides implicit collation (matching SQLite).
             let mut explicit_coll: Option<&Collation> = None;
             let mut implicit_coll: Option<&Collation> = None;
+            let mut large = env.large_values();
             for (idx, a) in f.args.iter().enumerate() {
                 let oc = expr_collation_ref(a, scopes);
                 if let Some(cname) = oc.name {
@@ -1824,7 +1879,11 @@ pub fn eval_expr_tagged(
                         implicit_coll = Some(env.lookup_collation(cname)?);
                     }
                 }
+                if large.any() && may_be_large(a) {
+                    large.count_first()?;
+                }
                 let (v, is_j) = eval_expr_tagged(a, scopes, env)?;
+                large.add(&v)?;
                 if idx < 64 {
                     if is_j {
                         json_mask |= 1u64 << idx;
@@ -1922,6 +1981,7 @@ fn eval_binary(
             if !lv.is_null() && !boolean_value_enc(&lv, false, enc) {
                 return Ok((SqlValue::Int(0), false));
             }
+            let _held = env.hold(&lv, right)?;
             let (rv, _) = eval_expr_tagged(right, scopes, env)?;
             if !rv.is_null() && !boolean_value_enc(&rv, false, enc) {
                 return Ok((SqlValue::Int(0), false));
@@ -1936,6 +1996,7 @@ fn eval_binary(
             if !lv.is_null() && boolean_value_enc(&lv, false, enc) {
                 return Ok((SqlValue::Int(1), false));
             }
+            let _held = env.hold(&lv, right)?;
             let (rv, _) = eval_expr_tagged(right, scopes, env)?;
             if !rv.is_null() && boolean_value_enc(&rv, false, enc) {
                 return Ok((SqlValue::Int(1), false));
@@ -1980,6 +2041,7 @@ fn eval_binary(
                 return eval_vector_compare(cop, left, right, scopes, env);
             }
             let (lv, laff, lcoll) = eval_compare_operand(left, scopes, env)?;
+            let _held = env.hold(&lv, right)?;
             let (rv, raff, rcoll) = eval_compare_operand(right, scopes, env)?;
             let cname = comparison_collation_name(lcoll.as_operand(), rcoll.as_operand());
             if laff != Some(Affinity::Text) && raff != Some(Affinity::Text) {
@@ -2016,6 +2078,7 @@ fn eval_binary(
     }
 
     let (lv, _) = eval_expr_tagged(left, scopes, env)?;
+    let _held = env.hold(&lv, right)?;
     let (rv, _) = eval_expr_tagged(right, scopes, env)?;
     binary_values(op, &lv, &rv, env)
 }
@@ -2277,6 +2340,7 @@ fn eval_row_vector(
     expr: &Expr,
     scopes: &[EvalScope<'_>],
     env: &EvalEnv<'_>,
+    large: &mut LargeValues<'_>,
 ) -> SqlResult<RowVector> {
     match expr {
         Expr::Vector { items, .. } => {
@@ -2285,6 +2349,7 @@ fn eval_row_vector(
             let mut colls = Vec::with_capacity(items.len());
             for item in items {
                 let (v, a, c) = eval_compare_operand(item, scopes, env)?;
+                large.add(&v)?;
                 vals.push(v);
                 affs.push(a);
                 colls.push(ExprCollation {
@@ -2316,7 +2381,7 @@ fn eval_row_vector(
             operand, collation, ..
         } => {
             let _ = env.lookup_collation(&collation.name)?;
-            let (vals, affs, mut colls) = eval_row_vector(operand, scopes, env)?;
+            let (vals, affs, mut colls) = eval_row_vector(operand, scopes, env, large)?;
             if colls.len() == 1 {
                 colls[0] = ExprCollation::explicit(collation.name.clone());
             }
@@ -2337,8 +2402,9 @@ fn eval_vector_compare(
     scopes: &[EvalScope<'_>],
     env: &EvalEnv<'_>,
 ) -> SqlResult<(SqlValue, bool)> {
-    let (lvals, laffs, mut lcolls) = eval_row_vector(left, scopes, env)?;
-    let (rvals, raffs, mut rcolls) = eval_row_vector(right, scopes, env)?;
+    let mut large = env.large_values();
+    let (lvals, laffs, mut lcolls) = eval_row_vector(left, scopes, env, &mut large)?;
+    let (rvals, raffs, mut rcolls) = eval_row_vector(right, scopes, env, &mut large)?;
     if lvals.len() != rvals.len() {
         return Err(SqlError::runtime(format!(
             "row value misused: {} vs {} columns",
@@ -2430,14 +2496,16 @@ fn eval_in_list(
     }
     // Row-value IN list: `(a, b) IN ((1, 2), (3, NULL))` or `(SELECT a, b) IN ((1, 2))`
     if is_row_value_expr(operand) || matches!(operand, Expr::Subquery { .. }) {
-        let (lvals, laffs, mut lcolls) = eval_row_vector(operand, scopes, env)?;
+        let mut large = env.large_values();
+        let (lvals, laffs, mut lcolls) = eval_row_vector(operand, scopes, env, &mut large)?;
         let width = lvals.len();
         if width == 1 && matches!(operand, Expr::Subquery { .. }) {
             lcolls[0] = ExprCollation::none();
         }
         let mut saw_null = false;
         for item in items {
-            let (rvals, raffs, rcolls) = eval_row_vector(item, scopes, env)?;
+            let mut large = env.large_values();
+            let (rvals, raffs, rcolls) = eval_row_vector(item, scopes, env, &mut large)?;
             if rvals.len() != width {
                 return Err(SqlError::runtime(format!(
                     "row value misused: {} vs {} columns",
@@ -2517,6 +2585,7 @@ fn eval_in_list(
     }
     let mut saw_null = false;
     for item in items {
+        let _held = env.hold(&lhs_val, item)?;
         let rv = eval_expr(item, scopes, env)?;
         if rv.is_null() {
             saw_null = true;
@@ -3110,7 +3179,7 @@ fn eval_in_select(
     let width = if let Expr::Vector { items, .. } = operand {
         items.len()
     } else if matches!(operand, Expr::Subquery { .. }) {
-        let (lvals, _, _) = eval_row_vector(operand, scopes, env)?;
+        let (lvals, _, _) = eval_row_vector(operand, scopes, env, &mut env.large_values())?;
         lvals.len()
     } else {
         1

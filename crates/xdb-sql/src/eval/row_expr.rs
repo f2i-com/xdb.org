@@ -22,6 +22,7 @@ use crate::functions::{
     ScalarFn,
     GLOB_INFO, LIKE_CASE_SENSITIVE_INFO, LIKE_INFO,
 };
+use crate::utf8::{estimate_value_bytes, is_large, MemoryGuard};
 
 /// An expression prepared for evaluation on many rows.
 ///
@@ -292,6 +293,37 @@ impl<'env> Branch<'_, 'env> {
 }
 
 impl<'env> Node<'_, 'env> {
+    /// See [`super::may_be_large`].
+    fn may_be_large(&self) -> bool {
+        match self {
+            Self::Const(_) | Self::Column { .. } | Self::JsonColumn { .. } => false,
+            Self::Unary(_, operand) => operand.may_be_large(),
+            Self::Arithmetic(_, _, operands) => {
+                operands.0.may_be_large() || operands.1.may_be_large()
+            }
+            _ => true,
+        }
+    }
+
+    /// The value of an operand for which the values in `held` have to wait.
+    #[inline]
+    fn value_after<'r, const N: usize>(
+        &'r self,
+        held: [&Cow<'_, SqlValue>; N],
+        scopes: &'r [EvalScope<'_>],
+        env: &EvalEnv<'env>,
+    ) -> SqlResult<Cow<'r, SqlValue>> {
+        let is_owned = |v: &&Cow<'_, SqlValue>| matches!(v, Cow::Owned(v) if is_large(v));
+        if held.iter().any(is_owned) && self.may_be_large() {
+            let mut mem = MemoryGuard::new(env.fn_ctx.meter);
+            for v in held.into_iter().filter(is_owned) {
+                mem.reserve(estimate_value_bytes(v))?;
+            }
+            return self.value(scopes, env);
+        }
+        self.value(scopes, env)
+    }
+
     fn value<'r>(
         &'r self,
         scopes: &'r [EvalScope<'_>],
@@ -332,7 +364,7 @@ impl<'env> Node<'_, 'env> {
             }
             Self::Binary(op, operands) => {
                 let l = operands.0.value(scopes, env)?;
-                let r = operands.1.value(scopes, env)?;
+                let r = operands.1.value_after([&l], scopes, env)?;
                 let (v, is_json) = binary_values(*op, &l, &r, env)?;
                 (Cow::Owned(v), is_json)
             }
@@ -344,7 +376,7 @@ impl<'env> Node<'_, 'env> {
                     ints.set(false);
                 }
                 let l = operands.0.value(scopes, env)?;
-                let r = operands.1.value(scopes, env)?;
+                let r = operands.1.value_after([&l], scopes, env)?;
                 plain(arith_enc(*op, &l, &r, env.options.collations.encoding()))
             }
             Self::Logic {
@@ -369,7 +401,7 @@ impl<'env> Node<'_, 'env> {
             }
             Self::Compare(op, by, operands) => {
                 let l = operands.0.value(scopes, env)?;
-                let r = operands.1.value(scopes, env)?;
+                let r = operands.1.value_after([&l], scopes, env)?;
                 plain(truth(by.test(*op, &l, &r)))
             }
             Self::TruthTest(op, want, operand) => {
@@ -383,8 +415,8 @@ impl<'env> Node<'_, 'env> {
                 high,
             } => {
                 let v = operand.value(scopes, env)?;
-                let l = low.1.value(scopes, env)?;
-                let h = high.1.value(scopes, env)?;
+                let l = low.1.value_after([&v], scopes, env)?;
+                let h = high.1.value_after([&v, &l], scopes, env)?;
                 let within = match (
                     low.0.test(CompareOp::Ge, &v, &l),
                     high.0.test(CompareOp::Le, &v, &h),
@@ -421,7 +453,7 @@ impl<'env> Node<'_, 'env> {
                 escape,
             } => {
                 let string = operands.0.value(scopes, env)?;
-                let pattern = operands.1.value(scopes, env)?;
+                let pattern = operands.1.value_after([&string], scopes, env)?;
                 let escape = match escape {
                     Some(e) => Some(e.value(scopes, env)?),
                     None => None,
@@ -546,16 +578,19 @@ impl<'env> Call<'_, 'env> {
         };
         match (self.function, self.args.as_slice()) {
             (Some(ScalarFn::Two(f)), [a, b]) => {
-                let (a, b) = (a.value(scopes, env)?, b.value(scopes, env)?);
+                let a = a.value(scopes, env)?;
+                let b = b.value_after([&a], scopes, env)?;
                 return Ok((f(&a, &b, &context(0))?, false));
             }
             (Some(ScalarFn::TwoToJson(f)), [a, b]) => {
-                let (a, b) = (a.value(scopes, env)?, b.value(scopes, env)?);
+                let a = a.value(scopes, env)?;
+                let b = b.value_after([&a], scopes, env)?;
                 return f(&a, &b, &context(0));
             }
             (Some(ScalarFn::Three(f)), [a, b, c]) => {
-                let (a, b) = (a.value(scopes, env)?, b.value(scopes, env)?);
-                let c = c.value(scopes, env)?;
+                let a = a.value(scopes, env)?;
+                let b = b.value_after([&a], scopes, env)?;
+                let c = c.value_after([&a, &b], scopes, env)?;
                 return Ok((f(&a, &b, &c, &context(0))?, false));
             }
             (_, [arg]) => {
@@ -566,14 +601,28 @@ impl<'env> Call<'_, 'env> {
         }
         let mut values = self.values.borrow_mut();
         let mut json_mask = 0;
+        let mut large = env.large_values();
         for (i, arg) in self.args.iter().enumerate() {
             if !matches!(arg, Node::Const(_)) {
+                if large.any() && arg.may_be_large() {
+                    large.count_first()?;
+                }
                 let (v, is_json) = arg.eval(scopes, env)?;
+                large.add(&v)?;
                 values[i] = v.into_owned();
                 json_mask |= u64::from(is_json) << i;
             }
         }
-        self.call(&values, context(json_mask), env)
+        let result = self.call(&values, context(json_mask), env);
+        if large.any() {
+            // Do not keep them until the next row.
+            for (value, arg) in values.iter_mut().zip(&self.args) {
+                if !matches!(arg, Node::Const(_)) {
+                    *value = SqlValue::Null;
+                }
+            }
+        }
+        result
     }
 
     fn call(
