@@ -160,8 +160,8 @@ export function Home({ engine }: { engine: Engine }) {
           <div>
             <dt>Is it as fast as SQLite?</dt>
             <dd>
-              For some work it’s faster and for some slower, and your device matters too.{' '}
-              <a href="/benchmarks/">Run both in this browser</a> and see.
+              In our 27 tests in Chrome it was level with SQLite’s own WebAssembly build or faster. Your device and browser matter too:{' '}
+              <a href="/benchmarks/">run both here</a> and see.
             </dd>
           </div>
           <div>

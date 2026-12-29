@@ -1,9 +1,9 @@
 {
-  "version": "0.1.7",
+  "version": "0.1.8",
   "sha256": {
-    "js": "cad28816f1bc0ad02b63242cefe113144282668113cd27a6173227ff140f909f",
+    "js": "ccc4edb1d0d8551a3c24aae2fcb7b561d777d266fb23a1821ddc531b4fe12580",
     "d.ts": "120c10e766fbd52af658634cd4357175f29ae42458e93764bdcf0bf22aafe581",
-    "wasm": "e5e65e136cad1e73bb53e820381f8f8fadb3f9d2e5a2785489be3a196d02af9f"
+    "wasm": "48a4e81a80e7d204d8ef2879ca1d4c053edfd8a364eb99f2966149976162fd5b"
   },
   "sqlite": {
     "package": "@sqlite.org/sqlite-wasm",
