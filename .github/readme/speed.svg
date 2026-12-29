@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 657" width="860" height="657" role="img" aria-label="How many times as fast as SQLite XDB is in 27 benchmarks" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="13">
+<rect width="860" height="657" rx="19" fill="#0b2638"/>
+<path d="M262 54V639" stroke="#a9c8d6"/><text x="262" y="46" text-anchor="middle" fill="#a9c8d6" font-size="12">Same time</text>
+<path d="M365 54V60" stroke="#a9c8d6"/><text x="365" y="46" text-anchor="middle" fill="#a9c8d6" font-size="12">2×</text>
+<path d="M468 54V60" stroke="#a9c8d6"/><text x="468" y="46" text-anchor="middle" fill="#a9c8d6" font-size="12">4×</text>
+<path d="M571 54V60" stroke="#a9c8d6"/><text x="571" y="46" text-anchor="middle" fill="#a9c8d6" font-size="12">8×</text>
+<path d="M674 54V60" stroke="#a9c8d6"/><text x="674" y="46" text-anchor="middle" fill="#a9c8d6" font-size="12">16×</text>
+<path d="M777 54V60" stroke="#a9c8d6"/><text x="777" y="46" text-anchor="middle" fill="#a9c8d6" font-size="12">32×</text>
+<text x="232" y="79" text-anchor="end" fill="#e3f3f9">The 12 piers</text><path d="M262.0 68h480.1q4 0 4 4v5q0 4 -4 4h-480.1z" fill="#7fe3f7"/><text x="753.1" y="79" fill="#a9c8d6" font-size="12">26×</text>
+<text x="232" y="100" text-anchor="end" fill="#e3f3f9">Update 2,000 rows</text><path d="M262.0 89h211.4q4 0 4 4v5q0 4 -4 4h-211.4z" fill="#7fe3f7"/><text x="484.4" y="100" fill="#a9c8d6" font-size="12">4.26×</text>
+<text x="232" y="121" text-anchor="end" fill="#e3f3f9">Count different fees</text><path d="M262.0 110h162.7q4 0 4 4v5q0 4 -4 4h-162.7z" fill="#7fe3f7"/><text x="435.7" y="121" fill="#a9c8d6" font-size="12">3.07×</text>
+<text x="232" y="142" text-anchor="end" fill="#e3f3f9">Few groups</text><path d="M262.0 131h157.3q4 0 4 4v5q0 4 -4 4h-157.3z" fill="#7fe3f7"/><text x="430.3" y="142" fill="#a9c8d6" font-size="12">2.96×</text>
+<text x="232" y="163" text-anchor="end" fill="#e3f3f9">The 14 lengths of stay</text><path d="M262.0 152h144.7q4 0 4 4v5q0 4 -4 4h-144.7z" fill="#7fe3f7"/><text x="417.7" y="163" fill="#a9c8d6" font-size="12">2.72×</text>
+<text x="232" y="184" text-anchor="end" fill="#e3f3f9">Add 1,000 rows shuffled</text><path d="M262.0 173h117.8q4 0 4 4v5q0 4 -4 4h-117.8z" fill="#7fe3f7"/><text x="390.8" y="184" fill="#a9c8d6" font-size="12">2.27×</text>
+<text x="232" y="205" text-anchor="end" fill="#e3f3f9">Running totals and places</text><path d="M262.0 194h103.4q4 0 4 4v5q0 4 -4 4h-103.4z" fill="#7fe3f7"/><text x="376.4" y="205" fill="#a9c8d6" font-size="12">2.06×</text>
+<text x="232" y="226" text-anchor="end" fill="#e3f3f9">Update 95,000 rows</text><path d="M262.0 215h80.0q4 0 4 4v5q0 4 -4 4h-80.0z" fill="#7fe3f7"/><text x="353.0" y="226" fill="#a9c8d6" font-size="12">1.76×</text>
+<text x="232" y="247" text-anchor="end" fill="#e3f3f9">Add 1,000 rows in order</text><path d="M262.0 236h78.3q4 0 4 4v5q0 4 -4 4h-78.3z" fill="#7fe3f7"/><text x="351.3" y="247" fill="#a9c8d6" font-size="12">1.74×</text>
+<text x="232" y="268" text-anchor="end" fill="#e3f3f9">Names that start with “mari”</text><path d="M262.0 257h64.0q4 0 4 4v5q0 4 -4 4h-64.0z" fill="#7fe3f7"/><text x="337.0" y="268" fill="#a9c8d6" font-size="12">1.58×</text>
+<text x="232" y="289" text-anchor="end" fill="#e3f3f9">Page 3,001, by OFFSET</text><path d="M262.0 278h56.3q4 0 4 4v5q0 4 -4 4h-56.3z" fill="#7fe3f7"/><text x="329.3" y="289" fill="#a9c8d6" font-size="12">1.50×</text>
+<text x="232" y="310" text-anchor="end" fill="#e3f3f9">Page 3,001, by position</text><path d="M262.0 299h49.1q4 0 4 4v5q0 4 -4 4h-49.1z" fill="#7fe3f7"/><text x="322.1" y="310" fill="#a9c8d6" font-size="12">1.43×</text>
+<text x="232" y="331" text-anchor="end" fill="#e3f3f9">Join on two columns</text><path d="M262.0 320h48.1q4 0 4 4v5q0 4 -4 4h-48.1z" fill="#7fe3f7"/><text x="321.1" y="331" fill="#a9c8d6" font-size="12">1.42×</text>
+<text x="232" y="352" text-anchor="end" fill="#e3f3f9">Add or update 1,000 rows</text><path d="M262.0 341h44.9q4 0 4 4v5q0 4 -4 4h-44.9z" fill="#7fe3f7"/><text x="317.9" y="352" fill="#a9c8d6" font-size="12">1.39×</text>
+<text x="232" y="373" text-anchor="end" fill="#e3f3f9">Move 250 keys</text><path d="M262.0 362h41.7q4 0 4 4v5q0 4 -4 4h-41.7z" fill="#7fe3f7"/><text x="314.7" y="373" fill="#a9c8d6" font-size="12">1.36×</text>
+<text x="232" y="394" text-anchor="end" fill="#e3f3f9">One week of arrivals</text><path d="M262.0 383h33.8q4 0 4 4v5q0 4 -4 4h-33.8z" fill="#7fe3f7"/><text x="306.8" y="394" fill="#a9c8d6" font-size="12">1.29×</text>
+<text x="232" y="415" text-anchor="end" fill="#e3f3f9">Many groups</text><path d="M262.0 404h30.3q4 0 4 4v5q0 4 -4 4h-30.3z" fill="#7fe3f7"/><text x="303.3" y="415" fill="#a9c8d6" font-size="12">1.26×</text>
+<text x="232" y="436" text-anchor="end" fill="#e3f3f9">Three pairs of values</text><path d="M262.0 425h12.8q4 0 4 4v5q0 4 -4 4h-12.8z" fill="#7fe3f7"/><text x="285.8" y="436" fill="#a9c8d6" font-size="12">1.12×</text>
+<text x="232" y="457" text-anchor="end" fill="#e3f3f9">Filter without an index</text><path d="M262.0 446h12.8q4 0 4 4v5q0 4 -4 4h-12.8z" fill="#7fe3f7"/><text x="285.8" y="457" fill="#a9c8d6" font-size="12">1.12×</text>
+<text x="232" y="478" text-anchor="end" fill="#e3f3f9">Delete two months</text><path d="M262.0 467h11.5q4 0 4 4v5q0 4 -4 4h-11.5z" fill="#7fe3f7"/><text x="284.5" y="478" fill="#a9c8d6" font-size="12">1.11×</text>
+<text x="232" y="499" text-anchor="end" fill="#e3f3f9">Update 2,000 indexed dates</text><path d="M262.0 488h7.4q4 0 4 4v5q0 4 -4 4h-7.4z" fill="#6b8fa3"/><text x="280.4" y="499" fill="#a9c8d6" font-size="12">1.08×</text>
+<text x="232" y="520" text-anchor="end" fill="#e3f3f9">Filter with an index</text><path d="M262.0 509h2.9q2.9140517108679376 0 2.9140517108679376 2.9140517108679376v7.171896578264125q0 2.9140517108679376 -2.9140517108679376 2.9140517108679376h-2.9z" fill="#6b8fa3"/><text x="274.8" y="520" fill="#a9c8d6" font-size="12">1.04×</text>
+<text x="232" y="541" text-anchor="end" fill="#e3f3f9">Find one stay</text><path d="M262.0 530h2.9q2.9140517108679376 0 2.9140517108679376 2.9140517108679376v7.171896578264125q0 2.9140517108679376 -2.9140517108679376 2.9140517108679376h-2.9z" fill="#6b8fa3"/><text x="274.8" y="541" fill="#a9c8d6" font-size="12">1.04×</text>
+<text x="232" y="562" text-anchor="end" fill="#e3f3f9">Biggest spenders</text><path d="M262.0 551h2.2q2.1961833765374195 0 2.1961833765374195 2.1961833765374195v8.607633246925161q0 2.1961833765374195 -2.1961833765374195 2.1961833765374195h-2.2z" fill="#6b8fa3"/><text x="273.4" y="562" fill="#a9c8d6" font-size="12">1.03×</text>
+<text x="232" y="583" text-anchor="end" fill="#e3f3f9">Add 300 stays</text><path d="M262.0 572h1.0q1 0 1 1v11q0 1 -1 1h-1.0z" fill="#6b8fa3"/><text x="269.0" y="583" fill="#a9c8d6" font-size="12">1.00×</text>
+<text x="232" y="604" text-anchor="end" fill="#e3f3f9">Top ten, with costly columns</text><path d="M262.0 593h1.0q1 0 1 1v11q0 1 -1 1h-1.0z" fill="#6b8fa3"/><text x="269.0" y="604" fill="#a9c8d6" font-size="12">1.00×</text>
+<text x="232" y="625" text-anchor="end" fill="#e3f3f9">Add 500 rows one by one</text><path d="M262.0 614h1.0q1 0 1 1v11q0 1 -1 1h-1.0z" fill="#6b8fa3"/><text x="269.0" y="625" fill="#a9c8d6" font-size="12">1.00×</text>
+</svg>
