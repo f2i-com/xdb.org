@@ -3353,7 +3353,12 @@ fn run_action_cold(action: ActionId, p: &mut Parser<'_>, b: usize) -> SemVal {
             list.push(take_name(p, b + 2));
             SemVal::Names(list)
         }
-        ActionId::IdListSingle => SemVal::Names(vec![take_name(p, b)]),
+        ActionId::IdListSingle => {
+            // Seldom the only one.
+            let mut list = Vec::with_capacity(4);
+            list.push(take_name(p, b));
+            SemVal::Names(list)
+        }
 
         // ── expressions ──
         ActionId::ExprColumn2 => {

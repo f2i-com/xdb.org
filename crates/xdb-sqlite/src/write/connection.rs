@@ -93,6 +93,9 @@ mod keyed_changes;
 mod leaf_deletes;
 mod leaf_upserts;
 mod leaf_updates;
+mod script_cache;
+
+use script_cache::{ParsedStmt, ScriptCache};
 
 type LazyBox<'c, T> = &'c OnceCell<Box<T>>;
 /// See [`SqliteConnection::env_now`]. Each borrows from those before it.
@@ -210,25 +213,6 @@ impl CachedFastDml {
             | Self::PointDeleteRowid { schema_gen, .. } => *schema_gen,
         }
     }
-}
-
-#[derive(Debug, Clone)]
-struct CachedParsedStmt {
-    stmt: Arc<Statement>,
-    raw_start: usize,
-    raw_end: usize,
-    /// Counted when it is first needed.
-    param_count: OnceLock<usize>,
-    /// One more than the number of the schema that all its names were found in, or 0.
-    checked_in: Arc<AtomicU64>,
-}
-
-#[derive(Debug, Clone)]
-struct CachedScript {
-    sql: String,
-    dialect: Dialect,
-    stmts: Arc<[CachedParsedStmt]>,
-    fast_dml: Option<Arc<CachedFastDml>>,
 }
 
 type SeqRowEntry = (String, SqlValue, i64, i64, Option<(usize, u32)>, bool);
@@ -476,8 +460,7 @@ pub struct SqliteConnection {
     record_scratch: Vec<u8>,
     /// Reusable scratch row buffer for single-row INSERT hot paths.
     row_scratch: Vec<SqlValue>,
-    /// Bounded LRU cache of parsed statements keyed by `(sql, dialect)`.
-    stmt_cache: Vec<CachedScript>,
+    script_cache: ScriptCache,
     /// Bounded LRU cache of parsed read-only `SELECT` statements + compiled fast plans.
     select_cache: std::sync::Mutex<Vec<CachedSelectEntry>>,
 }
@@ -572,7 +555,7 @@ impl SqliteConnection {
             last_point_leaf: None,
             record_scratch: Vec::with_capacity(256),
             row_scratch: Vec::with_capacity(16),
-            stmt_cache: Vec::new(),
+            script_cache: ScriptCache::default(),
             select_cache: std::sync::Mutex::new(Vec::new()),
         }
     }
@@ -652,7 +635,7 @@ impl SqliteConnection {
         self.cached_seq = None;
         self.seq_dirty = false;
         self.invalidate_max_rowid_cache();
-        self.stmt_cache.clear();
+        self.script_cache.clear();
         if let Ok(mut guard) = self.select_cache.lock() {
             guard.clear();
         }
@@ -3312,36 +3295,19 @@ impl SqliteConnection {
             last_insert_rowid: self.last_insert_rowid,
         };
 
-        // Fast statement-parse cache hit (reverse scan hits MRU at back on check 0!).
-        if sql.len() <= STMT_CACHE_MAX_SQL_LEN {
-            if let Some(pos) = self
-                .stmt_cache
-                .iter()
-                .rposition(|c| c.dialect == dialect && is_same_text(&c.sql, sql))
-            {
+        let want_cache = sql.len() <= script_cache::LONGEST;
+        if want_cache {
+            if let Some(script) = self.script_cache.find(sql, dialect) {
                 if !self.pager.is_noop_meter() {
                     self.pager.meter().charge_steps(1)?;
                 }
-                // Move to MRU end if not already last.
-                let last_idx = self.stmt_cache.len() - 1;
-                if pos != last_idx {
-                    let entry = self.stmt_cache.remove(pos);
-                    self.stmt_cache.push(entry);
-                }
-                // Pre-compiled single-statement DML fast path (checked BEFORE cloning `stmts`
-                // so hot INSERT/UPDATE/DELETE loops avoid extra atomic refcount traffic!).
-                if self.stmt_cache[last_idx].stmts.len() == 1
-                    && !self.query_only
-                    && self.trigger_ctx.is_none()
-                {
+                let stmts = Arc::clone(&script.stmts);
+                // Pre-compiled single-statement DML fast path.
+                if stmts.len() == 1 && !self.query_only && self.trigger_ctx.is_none() {
                     let sgen = self.pager.schema_gen();
-                    let taken = self.stmt_cache[last_idx].fast_dml.take();
-                    let fast = match taken {
+                    let fast = match script.fast_dml.take() {
                         Some(f) if f.schema_gen() == sgen => f,
-                        _ => {
-                            let stmt0 = Arc::clone(&self.stmt_cache[last_idx].stmts[0].stmt);
-                            Arc::new(self.try_build_fast_dml(&stmt0))
-                        }
+                        _ => Arc::new(self.try_build_fast_dml(&stmts[0].stmt)),
                     };
                     let fk_blocks_fast = self.foreign_keys
                         && match fast.as_ref() {
@@ -3359,14 +3325,13 @@ impl SqliteConnection {
                     } else {
                         Ok(None)
                     };
-                    if let Some(slot) = self.stmt_cache.get_mut(last_idx) {
-                        slot.fast_dml = Some(fast);
+                    if let Some(script) = self.script_cache.last_mut() {
+                        script.fast_dml = Some(fast);
                     }
                     if let Some(res) = exec_res? {
                         return Ok(res);
                     }
                 }
-                let stmts = Arc::clone(&self.stmt_cache[last_idx].stmts);
                 let mut anon_param_offset = 0usize;
                 for item in stmts.iter() {
                     let raw_stmt_sql = &sql[item.raw_start..item.raw_end];
@@ -3416,8 +3381,7 @@ impl SqliteConnection {
         };
         let mut offset = 0usize;
         let mut anon_param_offset = 0usize;
-        let want_cache = sql.len() <= STMT_CACHE_MAX_SQL_LEN;
-        let mut parsed_list: Vec<CachedParsedStmt> = Vec::new();
+        let mut parsed_list: Vec<ParsedStmt> = Vec::with_capacity(usize::from(want_cache));
         let parser_meter = if self.pager.is_noop_meter() {
             None
         } else {
@@ -3464,12 +3428,12 @@ impl SqliteConnection {
                 let own_params = param_count.get().copied();
                 let stmt_arc = Arc::new(stmt);
                 if want_cache {
-                    parsed_list.push(CachedParsedStmt {
+                    parsed_list.push(ParsedStmt {
                         stmt: Arc::clone(&stmt_arc),
                         raw_start,
                         raw_end,
                         param_count,
-                        checked_in: Arc::default(),
+                        checked_in: AtomicU64::new(0),
                     });
                 }
                 last = self.exec_one_stmt(&stmt_arc, sql, raw_stmt_sql, effective_params, dialect)?;
@@ -3484,16 +3448,8 @@ impl SqliteConnection {
             }
             offset = stmt_end;
         }
-        if want_cache && !parsed_list.is_empty() {
-            if self.stmt_cache.len() >= STMT_CACHE_MAX_ENTRIES {
-                self.stmt_cache.remove(0);
-            }
-            self.stmt_cache.push(CachedScript {
-                sql: sql.to_string(),
-                dialect,
-                stmts: Arc::from(parsed_list),
-                fast_dml: None,
-            });
+        if !parsed_list.is_empty() {
+            self.script_cache.add(sql, dialect, parsed_list);
         }
         Ok(last)
     }

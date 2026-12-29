@@ -525,7 +525,7 @@ fn prefix<'v>(columns: &[ColumnOrder], values: impl Iterator<Item = &'v SqlValue
                         zero.is_none()
                     }
                     Some(_) => {
-                        form.push_bytes(bytes, |b| b);
+                        form.push_plain_bytes(bytes);
                         true
                     }
                     None => false,
@@ -533,7 +533,7 @@ fn prefix<'v>(columns: &[ColumnOrder], values: impl Iterator<Item = &'v SqlValue
             }
             SqlValue::Blob(bytes) => {
                 form.push(4);
-                form.push_bytes(bytes, |b| b);
+                form.push_plain_bytes(bytes);
                 true
             }
         };
@@ -578,6 +578,25 @@ impl Form {
         self.bytes[self.len..self.len + len].copy_from_slice(&ordered.to_be_bytes()[..len]);
         self.len += len;
         number.abs() < (1u64 << 53) as f64
+    }
+
+    /// [`Self::push_bytes`] for bytes that have the right order.
+    #[inline]
+    fn push_plain_bytes(&mut self, mut bytes: &[u8]) {
+        // Eight at once, as long as none of them is zero.
+        while let (Some((chunk, rest)), Some(to)) = (
+            bytes.split_first_chunk::<8>(),
+            (self.bytes.get_mut(self.len..)).and_then(|to| to.first_chunk_mut::<8>()),
+        ) {
+            let n = u64::from_le_bytes(*chunk);
+            if n.wrapping_sub(0x0101_0101_0101_0101) & !n & 0x8080_8080_8080_8080 != 0 {
+                break;
+            }
+            *to = *chunk;
+            self.len += 8;
+            bytes = rest;
+        }
+        self.push_bytes(bytes, |b| b);
     }
 
     /// Ends with a byte that is less than any other one would be.

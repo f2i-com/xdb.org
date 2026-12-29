@@ -10,7 +10,9 @@ use crate::format::{
 };
 use crate::write::btree::table_append_monotonic;
 use crate::write::pager::WritePager;
-use crate::write::record::{int_serial_type, put_varint, put_varint_slice, varint_size};
+use crate::write::record::{
+    int_serial_type, put_varint, put_varint_slice, varint_size, write_int_be,
+};
 
 /// Rows with ascending rowids.
 #[derive(Default)]
@@ -178,7 +180,7 @@ pub(super) fn append_record<'v>(
     // Most often the header has one byte for its size and one for each value.
     let start = out.len();
     let header = 1 + values.clone().count();
-    out.resize(start + header, 0);
+    append_zeros(out, header);
     let mut at = start + 1;
     for value in values.clone() {
         let serial = serial_type(value, schema_format);
@@ -226,18 +228,48 @@ fn serial_type(value: &SqlValue, schema_format: u32) -> u64 {
 fn append_value(out: &mut Vec<u8>, value: &SqlValue, serial: u64) {
     match value {
         SqlValue::Null => {}
-        SqlValue::Int(i) => {
-            let len = match serial {
-                len @ 1..=4 => len as usize,
-                5 => 6,
-                6 => 8,
-                _ => 0,
-            };
-            out.extend_from_slice(&i.to_be_bytes()[8 - len..]);
-        }
+        SqlValue::Int(i) => write_int_be(*i, serial, out),
         SqlValue::Real(r) if serial == 7 => out.extend_from_slice(&r.to_bits().to_be_bytes()),
         SqlValue::Real(_) => {}
-        SqlValue::Text(bytes) | SqlValue::Blob(bytes) => out.extend_from_slice(bytes),
+        SqlValue::Text(bytes) | SqlValue::Blob(bytes) => append_bytes(out, bytes),
+    }
+}
+
+// WebAssembly has instructions to copy and to fill any number of bytes, but they take as long as
+// dozens of others. A few bytes are done sooner in pieces whose sizes are known.
+
+#[inline]
+fn append_bytes(out: &mut Vec<u8>, mut bytes: &[u8]) {
+    if bytes.len() >= 32 {
+        out.extend_from_slice(bytes);
+        return;
+    }
+    out.reserve(bytes.len());
+    while let Some((first, rest)) = bytes.split_first_chunk::<8>() {
+        out.extend_from_slice(first);
+        bytes = rest;
+    }
+    if let Some((first, rest)) = bytes.split_first_chunk::<4>() {
+        out.extend_from_slice(first);
+        bytes = rest;
+    }
+    if let Some((first, rest)) = bytes.split_first_chunk::<2>() {
+        out.extend_from_slice(first);
+        bytes = rest;
+    }
+    if let [last] = bytes {
+        out.push(*last);
+    }
+}
+
+#[inline]
+fn append_zeros(out: &mut Vec<u8>, count: usize) {
+    let end = out.len() + count;
+    if count <= 16 {
+        out.extend_from_slice(&[0; 16]);
+        out.truncate(end);
+    } else {
+        out.resize(end, 0);
     }
 }
 
@@ -250,7 +282,9 @@ mod tests {
 
     #[test]
     fn records_are_the_same_as_those_of_single_rows() {
-        let texts = [0, 1, 57, 58, 100, 8185, 8186, 9000].map(|len| "x".repeat(len));
+        let lengths = (0..40).chain([57, 58, 100, 8185, 8186, 9000]);
+        let texts = lengths.map(|len| (b'0'..b'z').cycle().take(len).map(char::from).collect());
+        let texts: Vec<String> = texts.collect();
         let mut values = vec![
             SqlValue::Null,
             SqlValue::Real(f64::NAN),

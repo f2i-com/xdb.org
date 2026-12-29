@@ -488,7 +488,7 @@ pub(crate) fn int_serial_type(i: i64) -> (u64, usize) {
 }
 
 #[inline]
-fn write_int_be(i: i64, serial_type: u64, out: &mut Vec<u8>) {
+pub(super) fn write_int_be(i: i64, serial_type: u64, out: &mut Vec<u8>) {
     let be = i.to_be_bytes();
     match serial_type {
         1 => out.push(be[7]),
