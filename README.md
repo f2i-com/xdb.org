@@ -38,12 +38,12 @@ XDB reads and writes ordinary SQLite 3 files, from Rust programs and from web pa
 
 ### JavaScript
 
-Download `xdb-0.1.8-wasm.js` and `xdb-0.1.8-wasm.wasm` from the [latest release](https://github.com/f2i-com/xdb.org/releases/latest) and put them next to each other.
+Download `xdb-0.1.9-wasm.js` and `xdb-0.1.9-wasm.wasm` from the [latest release](https://github.com/f2i-com/xdb.org/releases/latest) and put them next to each other.
 
 ```js
-import init, { WasmConnection } from './xdb-0.1.8-wasm.js'
+import init, { WasmConnection } from './xdb-0.1.9-wasm.js'
 
-await init() // In Node.js: await init({ module_or_path: readFileSync('xdb-0.1.8-wasm.wasm') })
+await init() // In Node.js: await init({ module_or_path: readFileSync('xdb-0.1.9-wasm.wasm') })
 
 const db = new WasmConnection(
   undefined, undefined, undefined, // a new database; pass the bytes of a .db file to open one
@@ -68,7 +68,7 @@ db.free()
 ### Rust
 
 ```sh
-cargo add xdb-sqlite --git https://github.com/f2i-com/xdb.org --tag v0.1.8
+cargo add xdb-sqlite --git https://github.com/f2i-com/xdb.org --tag v0.1.9
 ```
 
 ```rust
@@ -139,7 +139,7 @@ In Chrome, XDB 0.1.8 takes no longer than SQLite's own WebAssembly build in any 
 
 </details>
 
-These are medians over four rounds with the released files, all on one computer, against SQLite 3.54.1. Every call prepares its SQL again. Close results can go either way from one run to the next, and other computers and browsers give other numbers. [Run it on yours](https://xdb.org/benchmarks/): the full suite takes a minute or two.
+These are medians over four rounds with the released files, all on one computer, against SQLite 3.54.1. In a shorter run, 0.1.9 was as fast. Every call prepares its SQL again. Close results can go either way from one run to the next, and other computers and browsers give other numbers. [Run it on yours](https://xdb.org/benchmarks/): the full suite takes a minute or two.
 
 ## What works
 
@@ -185,6 +185,8 @@ guest.free()
 ```
 
 Work is counted in steps, not in seconds, so a limit means the same on a slow phone as on a fast server. The limits are for everything a connection does. Once one is reached, that connection refuses all further work, `export_bytes` too, and you open a new one.
+
+Always set a memory limit in a web page. Without one, a single query can use up the 4 GB that WebAssembly may have.
 
 ## How it is checked
 
